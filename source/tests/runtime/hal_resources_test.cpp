@@ -514,7 +514,7 @@ std::vector<uint8_t> exactTexels(const vernon::formats::Format &format, size_t t
 // images transfer in a packed layout of their own, which DepthStencilImagesReadByAspectAndRegion covers.
 TEST_P(HalResources, EveryCopyableFormatRoundTripsItsTexels) {
     for (const vernon::formats::Format &format : vernon::formats::table) {
-        if (vernon::formats::hasStencil(format.texture))
+        if (vernon::formats::hasStencil(format.texture) || format.compressed())
             continue;
         SCOPED_TRACE(std::string(format.name));
         VernonHalImage *image = createCopyableImage(format.texture);
@@ -554,6 +554,94 @@ TEST_P(HalResources, EveryCopyableFormatRoundTripsItsTexels) {
                                   size_t{2} * format.pixelBytes),
                       0)
                 << "texel row " << y;
+        EXPECT_EQ(vernonHalDestroyImage(image), VERNON_HAL_OK);
+    }
+}
+
+// Compressed images transfer whole blocks, so any bytes round-trip exactly. The image is three blocks wide and two
+// high, which leaves its second and third mips with partial blocks at their right and bottom edges.
+TEST_P(HalResources, EveryCompressedFormatRoundTripsItsBlocks) {
+    for (const vernon::formats::Format &format : vernon::formats::table) {
+        if (!format.compressed())
+            continue;
+        SCOPED_TRACE(std::string(format.name));
+        uint32_t capabilities = 0;
+        ASSERT_EQ(vernonHalDeviceGetFormatCapabilities(device_, format.texture, &capabilities), VERNON_HAL_OK)
+            << lastError();
+        EXPECT_EQ(capabilities & ~(VERNON_HAL_FORMAT_FILTERABLE | VERNON_HAL_FORMAT_COPYABLE), 0u);
+        if (!(capabilities & VERNON_HAL_FORMAT_FILTERABLE))
+            continue;
+        const uint32_t width = 3 * format.blockWidth;
+        const uint32_t height = 2 * format.blockHeight;
+        VernonImageDescriptor descriptor{};
+        descriptor.dimension = VERNON_TEXTURE_2D;
+        descriptor.extent = {width, height, 1};
+        descriptor.format = format.texture;
+        descriptor.mip_level_count = 3;
+        descriptor.array_layer_count = 1;
+        descriptor.sample_count = 1;
+        descriptor.usage = VERNON_IMAGE_SAMPLED | VERNON_IMAGE_TRANSFER_SOURCE | VERNON_IMAGE_TRANSFER_DESTINATION;
+        VernonImageDescriptor unaligned = descriptor;
+        unaligned.extent.width = width + 1;
+        VernonHalImage *image = nullptr;
+        EXPECT_NE(vernonHalCreateImage(device_, &unaligned, &image), VERNON_HAL_OK);
+        VernonImageDescriptor storage = descriptor;
+        storage.usage |= VERNON_IMAGE_STORAGE;
+        EXPECT_NE(vernonHalCreateImage(device_, &storage, &image), VERNON_HAL_OK);
+        ASSERT_EQ(vernonHalCreateImage(device_, &descriptor, &image), VERNON_HAL_OK) << lastError();
+        EXPECT_EQ(vernonHalImageGenerateMipmaps(image), VERNON_HAL_UNSUPPORTED);
+
+        const auto blocks = [](uint32_t texels, uint32_t block) { return (texels + block - 1) / block; };
+        std::vector<std::vector<uint8_t>> levels;
+        for (uint32_t mip = 0; mip < descriptor.mip_level_count; ++mip) {
+            VernonHalImageRegion level{};
+            level.mip_level = mip;
+            level.aspect = VERNON_IMAGE_ASPECT_COLOR;
+            level.width = std::max(1u, width >> mip);
+            level.height = std::max(1u, height >> mip);
+            level.depth = 1;
+            level.data_format = format.dataFormat;
+            level.data_type = format.dataType;
+            std::vector<uint8_t> bytes(size_t{blocks(level.width, format.blockWidth)} *
+                                       blocks(level.height, format.blockHeight) * format.pixelBytes);
+            uint32_t state = 0x9E3779B9u ^ (static_cast<uint32_t>(format.texture) << 4) ^ mip;
+            for (uint8_t &byte : bytes) {
+                state = state * 1664525u + 1013904223u;
+                byte = static_cast<uint8_t>(state >> 24);
+            }
+            const VernonHalImageWrite write{level, bytes.data()};
+            ASSERT_EQ(vernonHalImageWrite(image, &write, 1), VERNON_HAL_OK) << lastError();
+            std::vector<uint8_t> read(bytes.size());
+            const VernonHalImageRead full{level, read.data(), read.size()};
+            const VernonHalStatus readFull = vernonHalImageRead(image, &full, 1);
+            if (!(capabilities & VERNON_HAL_FORMAT_COPYABLE)) {
+                EXPECT_EQ(readFull, VERNON_HAL_UNSUPPORTED) << lastError();
+                break;
+            }
+            ASSERT_EQ(readFull, VERNON_HAL_OK) << lastError();
+            EXPECT_EQ(read, bytes) << "mip " << mip;
+            levels.push_back(std::move(bytes));
+        }
+        if (capabilities & VERNON_HAL_FORMAT_COPYABLE) {
+            // The region from the second block of the first mip's second row to its edge, two blocks wide.
+            VernonHalImageRegion edge{};
+            edge.aspect = VERNON_IMAGE_ASPECT_COLOR;
+            edge.offset_x = format.blockWidth;
+            edge.offset_y = format.blockHeight;
+            edge.width = 2 * format.blockWidth;
+            edge.height = format.blockHeight;
+            edge.depth = 1;
+            edge.data_format = format.dataFormat;
+            edge.data_type = format.dataType;
+            std::vector<uint8_t> part(size_t{2} * format.pixelBytes);
+            const VernonHalImageRead partial{edge, part.data(), part.size()};
+            ASSERT_EQ(vernonHalImageRead(image, &partial, 1), VERNON_HAL_OK) << lastError();
+            EXPECT_EQ(std::memcmp(part.data(), levels[0].data() + size_t{4} * format.pixelBytes, part.size()), 0);
+            VernonHalImageRegion misaligned = edge;
+            misaligned.offset_x = 1;
+            const VernonHalImageRead rejected{misaligned, part.data(), part.size()};
+            EXPECT_EQ(vernonHalImageRead(image, &rejected, 1), VERNON_HAL_INVALID_ARGUMENT);
+        }
         EXPECT_EQ(vernonHalDestroyImage(image), VERNON_HAL_OK);
     }
 }

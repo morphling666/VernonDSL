@@ -128,7 +128,10 @@ struct PlaneCopy {
     size_t transfer{};
     uint32_t plane{};
     uint32_t subresource{};
+    // Bytes of a texel, or of a block of a compressed format, whose rows are rows of blocks.
     uint32_t texelBytes{};
+    uint32_t blockWidth{1};
+    uint32_t blockHeight{1};
     // Within the copied box.
     uint32_t regionX{};
     uint32_t regionY{};
@@ -145,6 +148,9 @@ bool planCopies(ID3D12Device *device, const VernonImageDescriptor &descriptor, c
     total = 0;
     const D3D12_RESOURCE_DESC resource = image.resource->GetDesc();
     const bool depth = formats::hasDepth(descriptor.format);
+    const formats::Format &format = *formats::find(descriptor.format);
+    // A box and a footprint of a compressed format cover whole blocks, even past the edge of a small level.
+    const auto wholeBlocks = [](uint32_t size, uint32_t block) { return (size + block - 1) / block * block; };
     for (size_t index = 0; index < count; ++index) {
         const VernonHalImageRegion &region = *regions[index];
         const auto bytes = regionBytes(descriptor, region);
@@ -169,9 +175,12 @@ bool planCopies(ID3D12Device *device, const VernonImageDescriptor &descriptor, c
             copy.transfer = index;
             copy.plane = planes[which];
             copy.subresource = image.subresource(region.mip_level, region.array_layer, copy.plane);
-            copy.texelBytes = !formats::hasStencil(descriptor.format) ? static_cast<uint32_t>(*bytes / texels)
-                              : copy.plane == 0                       ? 4u
-                                                                      : 1u;
+            copy.texelBytes = format.compressed()                       ? format.pixelBytes
+                              : !formats::hasStencil(descriptor.format) ? static_cast<uint32_t>(*bytes / texels)
+                              : copy.plane == 0                         ? 4u
+                                                                        : 1u;
+            copy.blockWidth = format.blockWidth;
+            copy.blockHeight = format.blockHeight;
             if (depth) {
                 copy.regionX = region.offset_x;
                 copy.regionY = region.offset_y;
@@ -180,8 +189,8 @@ bool planCopies(ID3D12Device *device, const VernonImageDescriptor &descriptor, c
                 copy.box = {region.offset_x,
                             region.offset_y,
                             region.offset_z,
-                            region.offset_x + region.width,
-                            region.offset_y + region.height,
+                            region.offset_x + wholeBlocks(region.width, format.blockWidth),
+                            region.offset_y + wholeBlocks(region.height, format.blockHeight),
                             region.offset_z + region.depth};
             }
             device->GetCopyableFootprints(&resource, copy.subresource, 1, 0, &copy.layout, nullptr, nullptr, nullptr);
@@ -189,11 +198,11 @@ bool planCopies(ID3D12Device *device, const VernonImageDescriptor &descriptor, c
             footprint.Width = copy.box.right - copy.box.left;
             footprint.Height = copy.box.bottom - copy.box.top;
             footprint.Depth = copy.box.back - copy.box.front;
-            footprint.RowPitch = static_cast<UINT>(
-                alignUp(size_t{footprint.Width} * copy.texelBytes, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+            footprint.RowPitch = static_cast<UINT>(alignUp(
+                size_t{footprint.Width / format.blockWidth} * copy.texelBytes, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
             total = alignUp(total, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
             copy.layout.Offset = total;
-            total += size_t{footprint.RowPitch} * footprint.Height * footprint.Depth;
+            total += size_t{footprint.RowPitch} * (footprint.Height / format.blockHeight) * footprint.Depth;
             copies.push_back(copy);
         }
     }
@@ -208,17 +217,19 @@ void moveTexels(const PlaneCopy &copy, const VernonHalImageRegion &region, uint8
     const size_t hostStride = packed ? kPackedDepthStencilBytes : copy.texelBytes;
     const size_t hostOffset = packed && copy.plane == 1 ? sizeof(float) : 0;
     const size_t pitch = copy.layout.Footprint.RowPitch;
-    const size_t slice = pitch * copy.layout.Footprint.Height;
+    const size_t slice = pitch * (copy.layout.Footprint.Height / copy.blockHeight);
+    const uint32_t columns = (region.width + copy.blockWidth - 1) / copy.blockWidth;
+    const uint32_t rows = (region.height + copy.blockHeight - 1) / copy.blockHeight;
     for (uint32_t z = 0; z < region.depth; ++z)
-        for (uint32_t y = 0; y < region.height; ++y) {
+        for (uint32_t y = 0; y < rows; ++y) {
             uint8_t *row = staged + z * slice + (y + copy.regionY) * pitch + size_t{copy.regionX} * copy.texelBytes;
-            uint8_t *hostRow = host + ((size_t{z} * region.height + y) * region.width) * hostStride + hostOffset;
+            uint8_t *hostRow = host + ((size_t{z} * rows + y) * columns) * hostStride + hostOffset;
             if (hostStride == copy.texelBytes) {
-                const size_t bytes = size_t{region.width} * copy.texelBytes;
+                const size_t bytes = size_t{columns} * copy.texelBytes;
                 toStaging ? std::memcpy(row, hostRow, bytes) : std::memcpy(hostRow, row, bytes);
                 continue;
             }
-            for (uint32_t x = 0; x < region.width; ++x) {
+            for (uint32_t x = 0; x < columns; ++x) {
                 uint8_t *texel = row + size_t{x} * copy.texelBytes;
                 uint8_t *hostTexel = hostRow + x * hostStride;
                 toStaging ? std::memcpy(texel, hostTexel, copy.texelBytes)

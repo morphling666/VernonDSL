@@ -462,7 +462,10 @@ compile failure with the stated stable reason, never a runtime skip.
   storage `Texture[2d|3d|2d_array, format, read|write|read_write]` with a
   format whose `VernonFormats.def` row allows `storage`; every one is stored
   by a kernel and read back on each GPU backend that reports it
-  (`test_texture_formats_runtime.py`). Arrayed coordinates append the layer as
+  (`test_texture_formats_runtime.py`). A sampled `f32` Texture may hold a
+  block-compressed format; a hand-encoded block of every format a GPU
+  backend decodes is fetched and compared with its decoded texels (same
+  file). Arrayed coordinates append the layer as
   their last component (cube-array layers count cubes) and arrayed
   `texture_size` appends the layer count.
 - Invalid: another dimension/sample type/format/access, cube or cube-array

@@ -830,12 +830,41 @@ Render scopes:
   unorm and snorm need `GL_EXT_texture_norm16`, snorm rendering needs
   `GL_EXT_render_snorm`, ES has no BGRA formats, ES never linearly filters
   depth, and ES storage images take only the ES 3.1 formats. OpenGL storage
-  needs compute, multisampling comes from `GL_NUM_SAMPLE_COUNTS`, and copies
-  need a color-renderable format because 2D copies are framebuffer blits.
-- The table holds the uncompressed formats every backend shares. Block
-  compression has a different host layout and per-platform families (BC on
-  desktop, ETC2 and ASTC on mobile), so it is separate work.
-  `d24_unorm_s8_uint` is left out because Apple GPUs and AMD's Vulkan driver
+  needs compute, multisampling comes from `GL_NUM_SAMPLE_COUNTS`, and
+  uncompressed copies need a color-renderable format because 2D copies are
+  framebuffer blits.
+- The table also holds the block-compressed families: BC1-7 (desktop), ETC2
+  and EAC (OpenGL ES, mobile) and ASTC LDR 4x4 to 12x12 (mobile, Apple), so
+  an asset names one format and each device reports whether it decodes it. A
+  compressed row has the `BLOCK` data type, its block width and height, and
+  the bytes of one block as its pixel size; only compressed rows have blocks
+  larger than one texel. Host data is the raw blocks, row by row of blocks:
+  Vernon has no encoder, so assets are compressed offline.
+  - No backend renders to or stores into a compressed image, so compressed
+    images are never attachments or storage images and never generate mips.
+    They are 2D, cube or array images whose base extent is a multiple of the
+    block. ASTC HDR and 3D ASTC are left out, because few devices decode them.
+  - Transfer regions are block-aligned and may end in a partial block only at
+    a level's edge, where a small mip is narrower than a block. Views stay
+    identity-only, because no caller needs the unorm/sRGB reinterpretation of
+    a compressed format.
+  - Vulkan enables `textureCompressionBC`, `textureCompressionETC2` and
+    `textureCompressionASTC_LDR` when the device has them and reports a
+    family only when it is enabled. D3D12 has only BC, because ETC2 and ASTC
+    have no DXGI format. Metal reports BC with
+    `supportsBCTextureCompression` and ETC2 and ASTC on the Apple2 GPU
+    family. CPU and CUDA decode none.
+  - OpenGL allocates compressed images only with immutable storage, because
+    `glTexImage` cannot allocate a compressed level without its data. Desktop
+    OpenGL needs `GL_EXT_texture_compression_s3tc` (plus
+    `GL_EXT_texture_sRGB` for sRGB), 3.0 for RGTC, 4.2 for BPTC, 4.3 for
+    ETC2 and `GL_KHR_texture_compression_astc_ldr`; OpenGL ES has ETC2 in
+    core, ASTC from 3.2 or that extension, and BC from the
+    `GL_EXT_texture_compression_*` extensions. Desktop OpenGL reads a level
+    back whole with `glGetCompressedTexImage` and copies the region's blocks
+    out of it. OpenGL ES cannot read compressed images back, so it reports
+    them filterable but not copyable and fails reads with `UNSUPPORTED`.
+- `d24_unorm_s8_uint` is left out because Apple GPUs and AMD's Vulkan driver
   lack it, so a portable Program could not rely on it, and its packed
   depth-stencil layout differs from the float-plus-stencil layout the
   depth-stencil paths assume. `s8_uint` is left out because D3D12 has no

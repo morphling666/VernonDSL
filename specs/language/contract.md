@@ -354,9 +354,10 @@ allocation, failure, and synchronization policies remain explicit.
 storage texture is `Texture[dimension, format, access]`, where `dimension` is
 `2d`, `3d`, or `2d_array`,
 `access` is `read`, `write`, or `read_write`, and format is one whose row in
-`source/include/VernonFormats.def` allows `storage`: every color format except
-`rgb8_unorm`, `rgb32_float`, `rgb9e5_ufloat`, and the sRGB and BGRA formats.
-A device may support fewer.
+`source/include/VernonFormats.def` allows `storage`: every uncompressed color
+format except `rgb8_unorm`, `rgb32_float`, `rgb9e5_ufloat`, and the sRGB and
+BGRA formats. A device may support fewer. Block-compressed formats are only
+sampled, as `f32`.
 
 Texture queries and sampling use resource-specific operations; they are not
 ordinary TensorView loads or stores. Sampler state is separate from sampled

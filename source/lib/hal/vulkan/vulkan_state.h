@@ -195,6 +195,10 @@ struct DeviceState {
     bool shaderBufferFloat32AtomicAdd{};
     bool imageCubeArray{};
     bool shaderStorageImageExtendedFormats{};
+    // A compressed format family is enabled, and so usable, only where the device has its feature.
+    bool textureCompressionBC{};
+    bool textureCompressionETC2{};
+    bool textureCompressionASTC_LDR{};
     // VK_KHR_surface, the platform's surface extension and VK_KHR_swapchain are enabled.
     bool presentation{};
     bool portabilityEnumeration{};

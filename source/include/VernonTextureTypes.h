@@ -65,7 +65,9 @@ typedef enum VernonHalImageDataType {
     VERNON_HAL_IMAGE_DATA_INT8 = 4,
     VERNON_HAL_IMAGE_DATA_UINT16 = 5,
     VERNON_HAL_IMAGE_DATA_INT16 = 6,
-    VERNON_HAL_IMAGE_DATA_INT32 = 7
+    VERNON_HAL_IMAGE_DATA_INT32 = 7,
+    /* The compressed blocks of a block-compressed format, row by row of blocks. */
+    VERNON_HAL_IMAGE_DATA_BLOCK = 8
 } VernonHalImageDataType;
 
 typedef enum VernonImageBindingRole {

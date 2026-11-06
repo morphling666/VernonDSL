@@ -161,6 +161,12 @@ bool loadDriver(const VernonOpenGLContextCallbacks &callbacks, Driver &driver, s
             callbacks.get_proc_address(callbacks.user_data, "glTexStorage3D"));
         LOAD(texSubImage2D, "glTexSubImage2D");
         LOAD(texSubImage3D, "glTexSubImage3D");
+        driver.compressedTexSubImage2D = reinterpret_cast<decltype(driver.compressedTexSubImage2D)>(
+            callbacks.get_proc_address(callbacks.user_data, "glCompressedTexSubImage2D"));
+        driver.compressedTexSubImage3D = reinterpret_cast<decltype(driver.compressedTexSubImage3D)>(
+            callbacks.get_proc_address(callbacks.user_data, "glCompressedTexSubImage3D"));
+        driver.getCompressedTexImage = reinterpret_cast<decltype(driver.getCompressedTexImage)>(
+            callbacks.get_proc_address(callbacks.user_data, "glGetCompressedTexImage"));
         LOAD(texParameteri, "glTexParameteri");
         LOAD(generateMipmap, "glGenerateMipmap");
         LOAD(pixelStorei, "glPixelStorei");

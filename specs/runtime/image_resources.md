@@ -257,8 +257,9 @@ texture enum value, component class, pixel size, host data format and type,
 the native GL, Vulkan, D3D12, Metal and SPIR-V formats, and the baseline
 capabilities its class allows (renderable, blendable, filterable, storage,
 resolvable, multisample, copyable). Every C++ and Python consumer reads it
-(the reasons are in the [runtime design](design.md) section 12). The table
-holds every uncompressed format all backends share:
+(the reasons are in the [runtime design](design.md) section 12). A
+compressed row also gives its block width and height. The table holds every
+uncompressed format all backends share:
 
 - `float`: `r16`/`rg16`/`rgba16`/`r32`/`rg32`/`rgb32`/`rgba32_float`,
   `r11g11b10_float` and `rgb9e5_ufloat`;
@@ -270,10 +271,24 @@ holds every uncompressed format all backends share:
   `rgb10a2_uint`;
 - depth: `d16_unorm`, `d32_float` and `d32_float_s8_uint`.
 
+It also holds the block-compressed formats, each decoded only where the
+device reports it:
+
+- BC: `bc1`/`bc2`/`bc3_rgba_unorm` and `_srgb`, `bc4_r` and `bc5_rg` in
+  `_unorm` and `_snorm`, `bc6h_rgb_ufloat`, `bc6h_rgb_float`, and
+  `bc7_rgba_unorm` and `_srgb`, all in 4x4 blocks;
+- ETC2 and EAC: `etc2_rgb8`, `etc2_rgb8a1` and `etc2_rgba8` in `_unorm` and
+  `_srgb`, and `eac_r11` and `eac_rg11` in `_unorm` and `_snorm`, in 4x4
+  blocks;
+- ASTC LDR: `astc_WxH_unorm` and `_srgb` for the 4x4, 5x4, 5x5, 6x5, 6x6,
+  8x5, 8x6, 8x8, 10x5, 10x6, 10x8, 10x10, 12x10 and 12x12 blocks.
+
 Integer formats are never blendable, filterable or resolvable. `rgb9e5_ufloat`
-is only sampled and copied. Block-compressed formats, `d24_unorm_s8_uint` and
-`s8_uint` are not in the table (see the [runtime design](design.md)
-section 12).
+is only sampled and copied. Compressed formats are only sampled and copied:
+their images are 2D, cube or array images whose base extent is a multiple of
+the block, never attachments or storage, and they generate no mips.
+`d24_unorm_s8_uint` and `s8_uint` are not in the table (see the
+[runtime design](design.md) section 12).
 
 A device narrows the baseline: `vernonHalDeviceGetFormatCapabilities` reports
 the capabilities it actually supports, and Program load rejects, with
@@ -283,7 +298,13 @@ store or multisample, and blending on an integer-only attachment.
 Host image data follows the row's host data format and type, tightly packed
 row by row, with no conversion, so uploads and readbacks are exact. A packed
 format (`rgb10a2`, `r11g11b10_float`, `rgb9e5_ufloat`) transfers one `uint32`
-per texel. OpenGL ES guarantees `glReadPixels` of a color buffer only as four
+per texel. A compressed format transfers its raw blocks, row by row of
+blocks, so a region must start on a block and may end in a partial block only
+at its level's edge; OpenGL ES cannot read compressed images back. Python
+host arrays of a compressed `Texture` are `uint8` `(block rows, block
+columns, block bytes)`, with a leading layer axis for layered dimensions,
+while its `shape`, origins and regions stay in texels. OpenGL ES guarantees
+`glReadPixels` of a color buffer only as four
 components in one pair per component class: RGBA `FLOAT` for float, RGBA
 `UNSIGNED_BYTE` or `UNSIGNED_SHORT` for 8- or 16-bit unorm, RGBA `BYTE` or
 `SHORT` for snorm, and `RGBA_INTEGER` `UNSIGNED_INT` or `INT` for integers;

@@ -110,7 +110,13 @@ bool validImage(const VernonImageDescriptor &image) {
     constexpr uint32_t usages = VERNON_IMAGE_SAMPLED | VERNON_IMAGE_STORAGE | VERNON_IMAGE_COLOR_ATTACHMENT |
                                 VERNON_IMAGE_DEPTH_STENCIL_ATTACHMENT | VERNON_IMAGE_TRANSFER_SOURCE |
                                 VERNON_IMAGE_TRANSFER_DESTINATION;
-    if (!formats::find(image.format) || !validImageShape(image))
+    const formats::Format *format = formats::find(image.format);
+    if (!format || !validImageShape(image))
+        return false;
+    // D3D12 needs whole blocks at the base level, and only ASTC's sliced 3D extension stores 3D blocks.
+    if (format->compressed() && (image.dimension == VERNON_TEXTURE_3D || image.extent.width % format->blockWidth != 0 ||
+                                 image.extent.height % format->blockHeight != 0 ||
+                                 (image.usage & (VERNON_IMAGE_STORAGE | VERNON_IMAGE_COLOR_ATTACHMENT)) != 0))
         return false;
     const bool depth = formats::hasDepth(image.format);
     return image.mip_level_count != 0 && image.mip_level_count <= maximumMipLevels(image) && image.sample_count == 1 &&
@@ -134,6 +140,20 @@ std::optional<size_t> regionBytes(const VernonImageDescriptor &image, const Vern
     const size_t texel = texelBytes(image.format, region.aspect, region.data_format, region.data_type);
     if (!texel || (image.dimension != VERNON_TEXTURE_3D && (region.offset_z != 0 || region.depth != 1)))
         return std::nullopt;
+    const formats::Format &format = *formats::find(image.format);
+    if (format.compressed()) {
+        // A region covers whole blocks; only at the level's edge may its last block hang past the level.
+        const auto aligned = [&](uint32_t offset, uint32_t size, uint32_t block, uint32_t extent) {
+            const uint32_t level = (std::max)(extent >> region.mip_level, 1u);
+            return offset % block == 0 && (size % block == 0 || offset + size == level);
+        };
+        if (!aligned(region.offset_x, region.width, format.blockWidth, image.extent.width) ||
+            !aligned(region.offset_y, region.height, format.blockHeight, image.extent.height))
+            return std::nullopt;
+        const size_t blocks = size_t{(region.width + format.blockWidth - 1) / format.blockWidth} *
+                              ((region.height + format.blockHeight - 1) / format.blockHeight) * region.depth;
+        return blocks * texel;
+    }
     const size_t texels = size_t{region.width} * region.height * region.depth;
     if (texels > (std::numeric_limits<size_t>::max)() / kPackedDepthStencilBytes)
         return std::nullopt;

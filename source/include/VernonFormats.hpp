@@ -24,7 +24,11 @@ struct Format {
     uint32_t glInternalFormat;
     uint32_t glFormat;
     uint32_t glType;
+    // Texels per block; a format that is not compressed has 1 by 1 blocks of one texel.
+    uint32_t blockWidth;
+    uint32_t blockHeight;
 
+    constexpr bool compressed() const { return dataType == VERNON_HAL_IMAGE_DATA_BLOCK; }
     constexpr uint32_t aspects() const {
         return dataFormat == VERNON_HAL_IMAGE_DATA_DEPTH ? VERNON_IMAGE_ASPECT_DEPTH
                : dataFormat == VERNON_HAL_IMAGE_DATA_DEPTH_STENCIL
@@ -80,7 +84,8 @@ constexpr ComponentClass componentClass(std::string_view name) {
 } // namespace detail
 
 inline constexpr std::array table{
-#define VERNON_FORMAT(name, NAME, texture, cls, bytes, dataFormat, dataType, caps, glInternal, glFormat, glType, ...)  \
+#define VERNON_FORMAT(name, NAME, texture, cls, bytes, dataFormat, dataType, caps, glInternal, glFormat, glType,       \
+                      vulkan, dxgi, metal, spirv, blockWidth, blockHeight)                                             \
     Format{#name,                                                                                                      \
            VERNON_TEXTURE_##NAME,                                                                                      \
            detail::componentClass(cls),                                                                                \
@@ -90,7 +95,9 @@ inline constexpr std::array table{
            detail::capabilities(caps),                                                                                 \
            glInternal,                                                                                                 \
            glFormat,                                                                                                   \
-           glType},
+           glType,                                                                                                     \
+           blockWidth,                                                                                                 \
+           blockHeight},
 #include "VernonFormats.def"
 };
 
@@ -178,7 +185,11 @@ namespace detail {
 constexpr bool validTable() {
     for (size_t index = 0; index < table.size(); ++index) {
         const Format &entry = table[index];
-        if (entry.pixelBytes == 0 ||
+        // Exactly the compressed formats have blocks larger than a texel, and they are only sampled and copied.
+        constexpr uint32_t sampledOnly = VERNON_HAL_FORMAT_FILTERABLE | VERNON_HAL_FORMAT_COPYABLE;
+        if (entry.pixelBytes == 0 || entry.blockWidth == 0 || entry.blockHeight == 0 ||
+            (entry.blockWidth * entry.blockHeight > 1) != entry.compressed() ||
+            (entry.compressed() && (entry.baseline & ~sampledOnly) != 0) ||
             static_cast<uint8_t>(entry.componentClass) > static_cast<uint8_t>(ComponentClass::Snorm) ||
             (entry.baseline & invalidColumn) != 0 || find(entry.texture) != &entry || find(entry.name) != &entry)
             return false;

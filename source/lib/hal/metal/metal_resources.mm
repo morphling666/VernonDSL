@@ -177,11 +177,14 @@ Result<void, std::string> readBuffer(DeviceState &state, metal::Buffer &buffer, 
 }
 
 // One plane of an image transfer, staged at `offset` in rows of `rowPitch` bytes. Plane 1 is the stencil of a
-// depth-stencil image, which Metal copies apart from its depth.
+// depth-stencil image, which Metal copies apart from its depth. A compressed image is staged in rows of blocks:
+// `columns` and `rows` count blocks, and `texelBytes` is a block's bytes.
 struct PlaneCopy {
     size_t transfer{};
     uint32_t plane{};
     uint32_t texelBytes{};
+    uint32_t columns{};
+    uint32_t rows{};
     size_t offset{};
     size_t rowPitch{};
     size_t imagePitch{};
@@ -194,6 +197,7 @@ bool planCopies(const VernonImageDescriptor &descriptor, const VernonHalImageReg
     unsupported = false;
     total = 0;
     const bool depth = formats::hasDepth(descriptor.format);
+    const formats::Format &format = *formats::find(descriptor.format);
     for (size_t index = 0; index < count; ++index) {
         const VernonHalImageRegion &region = *regions[index];
         const auto bytes = regionBytes(descriptor, region);
@@ -217,9 +221,14 @@ bool planCopies(const VernonImageDescriptor &descriptor, const VernonHalImageReg
             PlaneCopy copy;
             copy.transfer = index;
             copy.plane = planes[which];
-            copy.texelBytes = !depth ? static_cast<uint32_t>(*bytes / texels) : copy.plane == 0 ? 4u : 1u;
-            copy.rowPitch = alignUp(size_t{region.width} * copy.texelBytes, kRowAlignment);
-            copy.imagePitch = copy.rowPitch * region.height;
+            copy.columns = (region.width + format.blockWidth - 1) / format.blockWidth;
+            copy.rows = (region.height + format.blockHeight - 1) / format.blockHeight;
+            copy.texelBytes = format.compressed() ? format.pixelBytes
+                              : !depth            ? static_cast<uint32_t>(*bytes / texels)
+                              : copy.plane == 0   ? 4u
+                                                  : 1u;
+            copy.rowPitch = alignUp(size_t{copy.columns} * copy.texelBytes, kRowAlignment);
+            copy.imagePitch = copy.rowPitch * copy.rows;
             total = alignUp(total, kRowAlignment);
             copy.offset = total;
             total += copy.imagePitch * region.depth;
@@ -237,15 +246,15 @@ void moveTexels(const PlaneCopy &copy, const VernonHalImageRegion &region, uint8
     const size_t hostStride = packed ? kPackedDepthStencilBytes : copy.texelBytes;
     const size_t hostOffset = packed && copy.plane == 1 ? sizeof(float) : 0;
     for (uint32_t z = 0; z < region.depth; ++z)
-        for (uint32_t y = 0; y < region.height; ++y) {
+        for (uint32_t y = 0; y < copy.rows; ++y) {
             uint8_t *row = staged + copy.offset + z * copy.imagePitch + y * copy.rowPitch;
-            uint8_t *hostRow = host + ((size_t{z} * region.height + y) * region.width) * hostStride + hostOffset;
+            uint8_t *hostRow = host + ((size_t{z} * copy.rows + y) * copy.columns) * hostStride + hostOffset;
             if (hostStride == copy.texelBytes) {
-                const size_t bytes = size_t{region.width} * copy.texelBytes;
+                const size_t bytes = size_t{copy.columns} * copy.texelBytes;
                 toStaging ? std::memcpy(row, hostRow, bytes) : std::memcpy(hostRow, row, bytes);
                 continue;
             }
-            for (uint32_t x = 0; x < region.width; ++x) {
+            for (uint32_t x = 0; x < copy.columns; ++x) {
                 uint8_t *texel = row + size_t{x} * copy.texelBytes;
                 uint8_t *hostTexel = hostRow + x * hostStride;
                 toStaging ? std::memcpy(texel, hostTexel, copy.texelBytes)
@@ -831,6 +840,15 @@ private:
         if (!entry || metal::pixelFormat(format) == MTLPixelFormatInvalid)
             return 0;
         uint32_t result = entry->baseline;
+        if (entry->compressed()) {
+            id<MTLDevice> device = state_.native->device;
+            const bool blockCompressed = format <= VERNON_TEXTURE_BC7_RGBA_SRGB;
+            const bool supported = blockCompressed
+                                       ? [device respondsToSelector:@selector(supportsBCTextureCompression)] &&
+                                             device.supportsBCTextureCompression
+                                       : [device supportsFamily:MTLGPUFamilyApple2];
+            return supported ? result : 0;
+        }
         const bool float32 = entry->dataType == VERNON_HAL_IMAGE_DATA_FLOAT32 && !formats::hasDepth(format);
         if (float32 && !state_.native->filters32BitFloat)
             result &= ~VERNON_HAL_FORMAT_FILTERABLE;

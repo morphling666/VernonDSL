@@ -242,6 +242,12 @@ bool DeviceState::initialize(uint32_t deviceIndex, std::string &error) {
     enabledFeatures.imageCubeArray = features.features.imageCubeArray;
     shaderStorageImageExtendedFormats = features.features.shaderStorageImageExtendedFormats == VK_TRUE;
     enabledFeatures.shaderStorageImageExtendedFormats = features.features.shaderStorageImageExtendedFormats;
+    textureCompressionBC = features.features.textureCompressionBC == VK_TRUE;
+    textureCompressionETC2 = features.features.textureCompressionETC2 == VK_TRUE;
+    textureCompressionASTC_LDR = features.features.textureCompressionASTC_LDR == VK_TRUE;
+    enabledFeatures.textureCompressionBC = features.features.textureCompressionBC;
+    enabledFeatures.textureCompressionETC2 = features.features.textureCompressionETC2;
+    enabledFeatures.textureCompressionASTC_LDR = features.features.textureCompressionASTC_LDR;
     multiDrawIndirect =
         features.features.multiDrawIndirect == VK_TRUE && features.features.drawIndirectFirstInstance == VK_TRUE;
     enabledFeatures.multiDrawIndirect = multiDrawIndirect ? VK_TRUE : VK_FALSE;
@@ -360,6 +366,9 @@ void DeviceState::shutdown() {
     portabilitySubset = false;
     imageCubeArray = false;
     shaderStorageImageExtendedFormats = false;
+    textureCompressionBC = false;
+    textureCompressionETC2 = false;
+    textureCompressionASTC_LDR = false;
     cmdBeginDebugUtilsLabel = nullptr;
     cmdEndDebugUtilsLabel = nullptr;
     cmdInsertDebugUtilsLabel = nullptr;

@@ -32,7 +32,8 @@ from pipeline_shader import (
 from vernon_dsl._formats import TEXTURE_FORMATS
 
 SIZE = 4
-COLOR_FORMATS = tuple(format for format in TEXTURE_FORMATS if format.aspects == {"color"})
+COLOR_FORMATS = tuple(format for format in TEXTURE_FORMATS if format.aspects == {"color"} and not format.compressed)
+COMPRESSED_FORMATS = tuple(format for format in TEXTURE_FORMATS if format.compressed)
 DEPTH_FORMATS = tuple(format for format in TEXTURE_FORMATS if "depth" in format.aspects)
 STORAGE_FORMATS = tuple(format for format in TEXTURE_FORMATS if format.storage)
 GRAPHICS = BackendRequirements(graphics=True)
@@ -164,6 +165,139 @@ def _literal(format: vd.TextureFormat, value: float) -> str:
     if int(value) == -(2**31):
         return "(vd.i32(-2147483647) - vd.i32(1))"
     return f"vd.{format.shader_scalar}({int(value)})"
+
+
+def _bits(*fields: tuple[int, int]) -> bytes:
+    """A little-endian bit stream of (value, width) fields, the first field in the lowest bits."""
+    stream = position = 0
+    for value, width in fields:
+        stream |= (value & ((1 << width) - 1)) << position
+        position += width
+    return stream.to_bytes(-(-position // 8), "little")
+
+
+def _bc1(index_one_rows: int = 1) -> tuple[bytes, np.ndarray]:
+    """Red endpoint 0 and blue endpoint 1 in four-color mode; the first `index_one_rows` rows pick endpoint 1."""
+    indices = sum(1 << (2 * texel) for texel in range(4 * index_one_rows))
+    expected = np.tile((1.0, 0.0, 0.0, 1.0), (4, 4, 1))
+    expected[:index_one_rows] = (0.0, 0.0, 1.0, 1.0)
+    return _bits((0xF800, 16), (0x001F, 16), (indices, 32)), expected
+
+
+def _bc4(first: int, second: int, signed: bool) -> tuple[bytes, np.ndarray]:
+    """Endpoints `first` > `second` in eight-value mode; the first row picks `second`, the others `first`."""
+    scale = 127.0 if signed else 255.0
+    values = np.full((4, 4), max(first / scale, -1.0))
+    values[0] = max(second / scale, -1.0)
+    return _bits((first, 8), (second, 8), (sum(1 << (3 * texel) for texel in range(4)), 48)), values
+
+
+def _bc6h(red: int, green: int, blue: int, signed: bool) -> tuple[bytes, np.ndarray]:
+    """Mode 11, ten untransformed bits an endpoint, with every index 0 so texels are endpoint 0 exactly."""
+
+    def half(code: int) -> float:
+        if signed:
+            magnitude = abs(code)
+            if magnitude == 0:
+                value = 0
+            elif magnitude >= 511:
+                value = 0x7FFF
+            else:
+                value = ((magnitude << 15) + 0x4000) >> 9
+            bits = (value * 31) >> 5
+            return float(np.array(bits | (0x8000 if code < 0 else 0), dtype=np.uint16).view(np.float16))
+        value = 0 if code == 0 else 0xFFFF if code == 1023 else ((code << 16) + 0x8000) >> 10
+        return float(np.array((value * 31) >> 6, dtype=np.uint16).view(np.float16))
+
+    endpoint = ((red, 10), (green, 10), (blue, 10))
+    color = (half(red), half(green), half(blue), 1.0)
+    return _bits((0b00011, 5), *endpoint, *endpoint, (0, 63)), np.tile(color, (4, 4, 1))
+
+
+def _bc7(red: int, green: int, blue: int, alpha: int) -> tuple[bytes, np.ndarray]:
+    """Mode 6 with equal endpoints of odd components, whose P-bit is 1, and every index 0."""
+    endpoint = tuple((value >> 1, 7) for value in (red, green, blue, alpha))
+    fields = [field for pair in zip(endpoint, endpoint, strict=True) for field in pair]
+    block = _bits((1 << 6, 7), *fields, (1, 1), (1, 1), (0, 63))
+    return block, np.tile(np.array((red, green, blue, alpha)) / 255.0, (4, 4, 1))
+
+
+def _eac(base: int, signed: bool) -> tuple[bytes, np.ndarray]:
+    """Multiplier 0, which counts as 1/8, with table 0 and every index 0, whose modifier is -3."""
+    if signed:
+        value = max(-1023, min(1023, base * 8 - 3)) / 1023.0
+    else:
+        value = max(0, min(2047, base * 8 + 4 - 3)) / 2047.0
+    return bytes((base & 0xFF, 0, 0, 0, 0, 0, 0, 0)), np.full((4, 4), value)
+
+
+def _etc2() -> tuple[bytes, np.ndarray]:
+    """Differential mode without overflow, both subblocks one color plus modifier table 0's +2 at index 0."""
+    red, green, blue = 255, 2, (16 << 3 | 16 >> 2) + 2
+    expected = np.tile((red / 255.0, green / 255.0, min(blue, 255) / 255.0, 1.0), (4, 4, 1))
+    return bytes((31 << 3, 0, 16 << 3, 0b10, 0, 0, 0, 0)), expected
+
+
+def _compressed_block(format: vd.TextureFormat) -> tuple[bytes, np.ndarray]:
+    """One hand-encoded block of `format` and the RGBA its top-left 4x4 texels decode to."""
+    name = format.name
+    if name.startswith("bc1"):
+        block, expected = _bc1()
+    elif name.startswith("bc2"):
+        color, expected = _bc1()
+        block = b"\xff" * 8 + color
+    elif name.startswith("bc3"):
+        color, expected = _bc1()
+        alpha, values = _bc4(128, 0, signed=False)
+        block = alpha + color
+        expected[..., 3] = values
+    elif name.startswith("bc4") or name.startswith("bc5"):
+        signed = name.endswith("snorm")
+        red, reds = _bc4(64, -127 if signed else 0, signed)
+        green, greens = _bc4(-64 if signed else 192, -127 if signed else 0, signed)
+        greens[:] = greens[1, 0]
+        green = green[:2] + bytes(6)
+        expected = np.zeros((4, 4, 4))
+        expected[..., 3] = 1.0
+        expected[..., 0] = reds
+        if name.startswith("bc5"):
+            block = red + green
+            expected[..., 1] = greens
+        else:
+            block = red
+    elif name.startswith("bc6h"):
+        signed = name == "bc6h_rgb_float"
+        block, expected = _bc6h(495, -247 if signed else 0, 462, signed)
+    elif name.startswith("bc7"):
+        block, expected = _bc7(255, 1, 129, 255)
+    elif name.startswith("eac"):
+        signed = name.endswith("snorm")
+        red, reds = _eac(64 if signed else 128, signed)
+        green, greens = _eac(-64 if signed else 192, signed)
+        expected = np.zeros((4, 4, 4))
+        expected[..., 3] = 1.0
+        expected[..., 0] = reds
+        if name.startswith("eac_rg11"):
+            block = red + green
+            expected[..., 1] = greens
+        else:
+            block = red
+    elif name.startswith("etc2_rgba8"):
+        color, expected = _etc2()
+        block = bytes((128, 0, 0, 0, 0, 0, 0, 0)) + color
+        expected[..., 3] = 128 / 255.0
+    elif name.startswith("etc2"):
+        block, expected = _etc2()
+    else:
+        # A void-extent block: one constant UNORM16 color over the whole block, which LDR decoding narrows to 8 bits.
+        color = (255, 0, 128, 64)
+        block = _bits((0x1FC, 9), (0, 1), (0b11, 2), ((1 << 52) - 1, 52), *((value * 257, 16) for value in color))
+        expected = np.tile(np.array(color) / 255.0, (4, 4, 1))
+    assert len(block) == format.channels
+    if name.endswith("srgb"):
+        color = expected[..., :3]
+        expected[..., :3] = np.where(color <= 0.04045, color / 12.92, ((color + 0.055) / 1.055) ** 2.4)
+    return block, expected
 
 
 _KERNEL_DIRECTORY = tempfile.TemporaryDirectory(prefix="vernon_storage_formats_")
@@ -319,6 +453,41 @@ class TextureFormatRuntimeTests(unittest.TestCase):
                 )
                 getattr(kernels, f"store_{format.name}")(image, grid=(1, 1, 1))
                 np.testing.assert_array_equal(image.download(), _texels(format, values))
+
+    @backend_matrix_test(GRAPHICS)
+    def test_every_compressed_format_decodes_hand_encoded_blocks(self, row: BackendRow) -> None:
+        _require_fetch_targets(self)
+        for format in COMPRESSED_FORMATS:
+            if not _supported(format, "filterable"):
+                continue
+            with self.subTest(format=format.name):
+                block, expected = _compressed_block(format)
+                texture = vd.Texture.from_numpy(np.frombuffer(block, np.uint8).reshape(1, 1, -1), format=format)
+                # Decoders round half floats and 11-bit EAC values through their own widths.
+                np.testing.assert_allclose(_fetch(texture, format), expected.reshape(SIZE * SIZE, 4), rtol=0, atol=2e-3)
+
+    def test_compressed_textures_hold_rows_and_columns_of_blocks(self) -> None:
+        format = vd.bc1_rgba_unorm
+        texture = vd.Texture.zeros(shape=(8, 12), format=format, mip_levels=3)
+        self.assertEqual(texture.shape, (8, 12))
+        self.assertEqual(texture.download().shape, (2, 3, 8))
+        block = np.arange(8, dtype=np.uint8).reshape(1, 1, 8)
+        # The third mip is 3x2 texels, which one partial block holds.
+        texture.upload(block, mip_level=2)
+        np.testing.assert_array_equal(texture.download(mip_level=2), block)
+        texture.upload(block, origin=(4, 8))
+        np.testing.assert_array_equal(texture.download(origin=(4, 8), shape=(4, 4)), block)
+        np.testing.assert_array_equal(texture.download(origin=(4, 8)), block)
+        with self.assertRaisesRegex(ValueError, "aligned to its blocks"):
+            texture.upload(block, origin=(1, 0))
+        with self.assertRaisesRegex(ValueError, "aligned to its blocks"):
+            texture.download(origin=(0, 0), shape=(2, 4))
+        with self.assertRaisesRegex(ValueError, "multiple of its 4x4 blocks"):
+            vd.Texture.zeros(shape=(6, 8), format=format)
+        with self.assertRaisesRegex(ValueError, "uncompressed color"):
+            vd.Texture.zeros(shape=(8, 8), format=format, usage=("sampled", "color_attachment"))
+        with self.assertRaisesRegex(RuntimeError, "cannot generate its mipmaps"):
+            texture.generate_mipmaps()
 
     @backend_matrix_test(GRAPHICS)
     def test_device_capabilities_narrow_the_table_baseline(self, row: BackendRow) -> None:

@@ -90,10 +90,13 @@ struct HalImage {
     uint32_t layers{1};
 
 private:
+    // A compressed format's pixelSize is the bytes of one blockWidth x blockHeight block.
     struct Layout {
         size_t pixelSize;
         VernonHalImageDataFormat format;
         VernonHalImageDataType type;
+        uint32_t blockWidth{1};
+        uint32_t blockHeight{1};
     };
     struct Region {
         uint32_t mipLevel;
@@ -111,6 +114,7 @@ private:
     static uint32_t mipExtent(uint32_t extent, uint32_t level);
     static Layout dataLayout(VernonTextureFormat format, uint32_t aspects);
     static size_t checkedByteSize(uint32_t width, uint32_t height, uint32_t depth, size_t pixelSize);
+    static size_t layerBytes(const Region &region, const Layout &layout);
     static VernonHalImageRegion layerRegion(const Region &region, uint32_t layer, const Layout &layout);
     Region parseRegion(const nb::dict &region) const;
     Region checkedRegion(Region region, const char *operation) const;

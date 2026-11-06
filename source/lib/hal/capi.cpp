@@ -1,5 +1,6 @@
 #include "VernonHal.h"
 
+#include "VernonFormats.hpp"
 #include "VernonSchedule.h"
 #include "hal/cuda/cuda_device.h"
 #include "hal/opengl/opengl_resources.h"
@@ -460,6 +461,9 @@ VernonHalStatus vernonHalImageGenerateMipmaps(VernonHalImage *image) {
     return boundary([&] {
         if (!image)
             return invalid("the image is null");
+        // Filtering blocks would need a GPU encoder, so a compressed image's levels come from the host.
+        if (vernon::formats::find(image->descriptor.format)->compressed())
+            return report(VERNON_HAL_UNSUPPORTED, "a compressed image cannot generate its mipmaps");
         auto generated = image->device->resources->generateMipmaps(*image);
         return generated.isErr() ? report(generated.error()) : VERNON_HAL_OK;
     });

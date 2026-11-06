@@ -215,7 +215,7 @@ void HalImage::upload(const nb::bytes &data, uint32_t mipLevel, uint32_t offsetX
                                          baseArrayLayer, arrayLayerCount, aspects},
                                         "upload");
     const Layout layout = dataLayout(format, region.aspects);
-    const size_t layerSize = checkedByteSize(region.width, region.height, region.depth, layout.pixelSize);
+    const size_t layerSize = layerBytes(region, layout);
     if (data.size() != layerSize * region.arrayLayerCount)
         throw std::runtime_error("HAL image upload size does not match its extent");
     std::vector<VernonHalImageWrite> writes(region.arrayLayerCount);
@@ -236,7 +236,7 @@ void HalImage::uploadRegions(const nb::list &regions) {
         const Region region = parseRegion(request);
         sources.push_back(nb::cast<nb::bytes>(request["data"]));
         const Layout layout = dataLayout(format, region.aspects);
-        const size_t layerSize = checkedByteSize(region.width, region.height, region.depth, layout.pixelSize);
+        const size_t layerSize = layerBytes(region, layout);
         if (region.arrayLayerCount > (std::numeric_limits<size_t>::max)() / layerSize ||
             sources.back().size() != layerSize * region.arrayLayerCount)
             throw std::invalid_argument("HAL image upload size does not match its region");
@@ -256,7 +256,7 @@ nb::bytes HalImage::download(uint32_t mipLevel, uint32_t offsetX, uint32_t offse
                                          downloadDepth, baseArrayLayer, arrayLayerCount, aspects},
                                         "download");
     const Layout layout = dataLayout(format, region.aspects);
-    const size_t layerSize = checkedByteSize(region.width, region.height, region.depth, layout.pixelSize);
+    const size_t layerSize = layerBytes(region, layout);
     std::string data(layerSize * region.arrayLayerCount, '\0');
     std::vector<VernonHalImageRead> reads(region.arrayLayerCount);
     for (uint32_t layer = 0; layer < region.arrayLayerCount; ++layer)
@@ -275,7 +275,7 @@ nb::list HalImage::downloadRegions(const nb::list &regions) const {
     for (nb::handle item : regions) {
         const Region region = parseRegion(nb::cast<nb::dict>(item));
         const Layout layout = dataLayout(format, region.aspects);
-        const size_t layerSize = checkedByteSize(region.width, region.height, region.depth, layout.pixelSize);
+        const size_t layerSize = layerBytes(region, layout);
         if (region.arrayLayerCount > (std::numeric_limits<size_t>::max)() / layerSize)
             throw std::overflow_error("HAL image batch download size overflows");
         destinations.emplace_back(layerSize * region.arrayLayerCount, '\0');
@@ -316,7 +316,13 @@ HalImage::Layout HalImage::dataLayout(VernonTextureFormat format, uint32_t aspec
             throw std::invalid_argument("unsupported depth/stencil transfer aspects");
     }
     return {entry->pixelBytes, static_cast<VernonHalImageDataFormat>(entry->dataFormat),
-            static_cast<VernonHalImageDataType>(entry->dataType)};
+            static_cast<VernonHalImageDataType>(entry->dataType), entry->blockWidth, entry->blockHeight};
+}
+
+size_t HalImage::layerBytes(const Region &region, const Layout &layout) {
+    return checkedByteSize((region.width + layout.blockWidth - 1) / layout.blockWidth,
+                           (region.height + layout.blockHeight - 1) / layout.blockHeight, region.depth,
+                           layout.pixelSize);
 }
 
 size_t HalImage::checkedByteSize(uint32_t width, uint32_t height, uint32_t depth, size_t pixelSize) {

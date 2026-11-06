@@ -47,8 +47,9 @@ bool anyUndefined(const uint64_t *images, size_t count);
 
 bool validImage(const VernonImageDescriptor &image);
 bool validView(const VernonImageDescriptor &image, const VernonImageViewDescriptor &view);
-// The bytes of `region`'s host data: depth and stencil together pack 8 bytes a texel. Empty when the region's data
-// layout does not match the aspects it transfers.
+// The bytes of `region`'s host data: depth and stencil together pack 8 bytes a texel, and a compressed format holds
+// whole blocks. Empty when the region's data layout does not match the aspects it transfers, or a compressed region
+// does not cover whole blocks.
 std::optional<size_t> regionBytes(const VernonImageDescriptor &image, const VernonHalImageRegion &region);
 
 // The images, by serial, whose contents a render scope reads and the attachments it writes, after the checks the

@@ -84,6 +84,8 @@ public:
         const formats::Format *entry = formats::find(format);
         if (!entry)
             return fail<uint32_t>(VERNON_HAL_INVALID_ARGUMENT, "the format is unknown");
+        if (entry->compressed())
+            return Done<uint32_t>{ok(0u)};
         return Done<uint32_t>{ok(
             entry->baseline & (VERNON_HAL_FORMAT_FILTERABLE | VERNON_HAL_FORMAT_STORAGE | VERNON_HAL_FORMAT_COPYABLE))};
     }
@@ -126,6 +128,9 @@ public:
         const formats::Format *format = formats::find(descriptor.format);
         if (!format)
             return fail<std::unique_ptr<VernonHalImage>>(VERNON_HAL_INVALID_ARGUMENT, "the image format is unknown");
+        if (format->compressed())
+            return fail<std::unique_ptr<VernonHalImage>>(VERNON_HAL_UNSUPPORTED,
+                                                         "the CPU device cannot decode compressed images");
         if (descriptor.sample_count != 1 ||
             (descriptor.usage & (VERNON_IMAGE_COLOR_ATTACHMENT | VERNON_IMAGE_DEPTH_STENCIL_ATTACHMENT)))
             return fail<std::unique_ptr<VernonHalImage>>(VERNON_HAL_UNSUPPORTED,

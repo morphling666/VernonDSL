@@ -26,6 +26,8 @@ _COLUMNS = (
     "dxgi",
     "metal",
     "spirv_storage",
+    "block_width",
+    "block_height",
 )
 _COMPONENT_CLASSES = frozenset({"float", "unorm", "snorm", "uint", "sint"})
 _CAPABILITIES = ("renderable", "blendable", "filterable", "storage", "resolvable", "multisample", "copyable")
@@ -38,6 +40,7 @@ _ELEMENT_BYTES = {
     "UINT32": ("uint32", 4),
     "INT32": ("int32", 4),
     "FLOAT32": ("float32", 4),
+    "BLOCK": ("uint8", 1),
 }
 _ASPECTS = {"DEPTH": "depth", "DEPTH_STENCIL": "depth stencil"}
 _COLOR_COMPONENTS = {"RED": 1, "RG": 2, "RGB": 3, "RGBA": 4, "BGRA": 4}
@@ -58,6 +61,8 @@ class _Row:
     pixel_bytes: int
     aspects: str
     capabilities: str
+    block_width: int
+    block_height: int
 
 
 def _string(value: str, column: str, row: str) -> str:
@@ -89,7 +94,15 @@ def _parse_row(arguments: str) -> _Row:
     element, element_bytes = _ELEMENT_BYTES[column["data_type"]]
     pixel_bytes = int(column["pixel_bytes"])
     data_format = column["data_format"]
-    if data_format in _ASPECTS:
+    block_width, block_height = int(column["block_width"]), int(column["block_height"])
+    compressed = column["data_type"] == "BLOCK"
+    if block_width < 1 or block_height < 1 or (block_width * block_height > 1) != compressed:
+        raise ValueError(f"{name}: blocks must be larger than a texel exactly when data_type is BLOCK")
+    if compressed and not set(words) <= {"filterable", "copyable"}:
+        raise ValueError(f"{name}: a compressed format is only filterable and copyable")
+    if compressed and data_format in _COLOR_COMPONENTS:
+        channels = pixel_bytes
+    elif data_format in _ASPECTS:
         channels = 1
     elif data_format in _COLOR_COMPONENTS and pixel_bytes % element_bytes == 0:
         channels = pixel_bytes // element_bytes
@@ -113,6 +126,8 @@ def _parse_row(arguments: str) -> _Row:
         pixel_bytes=pixel_bytes,
         aspects=_ASPECTS.get(data_format, "color"),
         capabilities=" ".join(word for word in _CAPABILITIES if word in words),
+        block_width=block_width,
+        block_height=block_height,
     )
 
 
@@ -156,8 +171,10 @@ def _rendered() -> str:
             f"    pixel_bytes={row.pixel_bytes},",
             f'    aspects=_words("{row.aspects}"),',
             f'    capabilities=_words("{row.capabilities}"),',
-            ")",
         ]
+        if row.block_width * row.block_height > 1:
+            lines += [f"    block_width={row.block_width},", f"    block_height={row.block_height},"]
+        lines += [")"]
     lines += ["", "TEXTURE_FORMATS = ("]
     lines += [f"    {row.name}," for row in rows]
     lines += [")", "TEXTURE_FORMATS_BY_NAME = {format.name: format for format in TEXTURE_FORMATS}", "", "__all__ = ["]

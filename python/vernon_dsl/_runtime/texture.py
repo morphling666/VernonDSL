@@ -100,6 +100,25 @@ def _checked_texture_shape(shape: tuple[int, ...], dimension: str) -> tuple[int,
     return shape
 
 
+def _checked_block_extent(shape: tuple[int, ...], format: TextureFormat, dimension: str) -> None:
+    if not format.compressed:
+        return
+    if dimension == "3d":
+        raise ValueError(f"compressed Texture format {format.name!r} has no 3d Textures")
+    if shape[-2] % format.block_height or shape[-1] % format.block_width:
+        raise ValueError(
+            f"Texture format {format.name!r} needs a shape that is a multiple of its "
+            f"{format.block_width}x{format.block_height} blocks"
+        )
+
+
+def _host_spatial_shape(shape: tuple[int, ...], format: TextureFormat) -> tuple[int, ...]:
+    """Host arrays hold a compressed format's blocks, so their spatial axes count rows and columns of blocks."""
+    if not format.compressed:
+        return shape
+    return (*shape[:-2], -(-shape[-2] // format.block_height), -(-shape[-1] // format.block_width))
+
+
 class Texture(_TextureResource):
     """GPU image resource with optional host-backed contents."""
 
@@ -127,7 +146,7 @@ class Texture(_TextureResource):
             valid = valid and array.shape[0] == _CUBE_FACES
         if dimension == "cube_array":
             valid = valid and array.shape[0] % _CUBE_FACES == 0
-        if dimension in _CUBE_DIMENSIONS:
+        if dimension in _CUBE_DIMENSIONS and not format.compressed:
             valid = valid and array.shape[1] == array.shape[2]
         expected_shape = {
             "2d": "(height, width)",
@@ -136,12 +155,15 @@ class Texture(_TextureResource):
             "2d_array": "(layers, height, width)",
             "cube_array": "(6 * cubes, size, size)",
         }[dimension]
+        if format.compressed:
+            expected_shape = expected_shape.replace("height, width", "block_rows, block_columns")
+            expected_shape = expected_shape.replace("size, size", "block_rows, block_columns")
         if channel_rank:
             expected_shape = f"{expected_shape[:-1]}, {format.channels})"
         expected = f"contiguous {format.dtype.name} {expected_shape}"
         if not isinstance(array, np.ndarray) or not valid or not array.flags.c_contiguous:
             raise ValueError(f"Texture storage must be {expected}")
-        logical_shape = self._logical_shape(array.shape, dimension, format.channels)
+        logical_shape = self._logical_shape(array.shape, dimension, format)
         layers = array.shape[0] if layered else 1
         resolved_usage = self._validate_configuration(logical_shape, format, dimension, mip_levels, usage, layers)
         self._initialize(
@@ -171,6 +193,7 @@ class Texture(_TextureResource):
         if len(shape) != expected_rank or any(value <= 0 for value in shape):
             raise ValueError(f"{dimension} Texture shape must contain {expected_rank} positive dimensions")
         _checked_layer_count(dimension, layers, shape)
+        _checked_block_extent(shape, format, dimension)
         if not isinstance(mip_levels, int) or isinstance(mip_levels, bool) or mip_levels <= 0:
             raise ValueError("Texture mip_levels must be a positive integer")
         max_mip_levels = max(shape).bit_length()
@@ -187,8 +210,10 @@ class Texture(_TextureResource):
         if "storage" in resolved_usage and not format.storage:
             raise ValueError(f"Texture format {format.name!r} does not support storage usage")
         planar = dimension in {"2d", "2d_array"}
-        if "color_attachment" in resolved_usage and (not planar or format.aspects != frozenset({"color"})):
-            raise ValueError("color_attachment usage requires a two-dimensional color Texture")
+        if "color_attachment" in resolved_usage and (
+            not planar or format.aspects != frozenset({"color"}) or format.compressed
+        ):
+            raise ValueError("color_attachment usage requires a two-dimensional uncompressed color Texture")
         if "depth_stencil_attachment" in resolved_usage and (not planar or "depth" not in format.aspects):
             raise ValueError("depth_stencil_attachment usage requires a two-dimensional depth Texture")
         if {"color_attachment", "depth_stencil_attachment"}.issubset(resolved_usage):
@@ -240,9 +265,29 @@ class Texture(_TextureResource):
         )
 
     @staticmethod
-    def _logical_shape(array_shape: tuple[int, ...], dimension: str, channels: int) -> tuple[int, ...]:
-        shape = array_shape[:-1] if channels != 1 else array_shape
-        return shape[1:] if dimension in _LAYERED_DIMENSIONS else shape
+    def _logical_shape(array_shape: tuple[int, ...], dimension: str, format: TextureFormat) -> tuple[int, ...]:
+        shape = array_shape[:-1] if format.channels != 1 else array_shape
+        shape = shape[1:] if dimension in _LAYERED_DIMENSIONS else shape
+        if format.compressed:
+            shape = (*shape[:-2], shape[-2] * format.block_height, shape[-1] * format.block_width)
+        return shape
+
+    def _host_region(
+        self, origin: tuple[int, ...], shape: tuple[int, ...], mip_shape: tuple[int, ...]
+    ) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        """Maps a texel region to the host array's region, which counts blocks for a compressed format."""
+        if not self._format.compressed:
+            return origin, shape
+        blocks = (self._format.block_height, self._format.block_width)
+        if any(start % block for start, block in zip(origin, blocks, strict=True)) or any(
+            size % block and start + size != extent
+            for start, size, extent, block in zip(origin, shape, mip_shape, blocks, strict=True)
+        ):
+            raise ValueError(f"Texture region of {self._format.name!r} must be aligned to its blocks")
+        return (
+            tuple(start // block for start, block in zip(origin, blocks, strict=True)),
+            _host_spatial_shape(shape, self._format),
+        )
 
     def _mip_shape(self, mip_level: int) -> tuple[int, ...]:
         if not isinstance(mip_level, int) or isinstance(mip_level, bool) or not 0 <= mip_level < self._mip_levels:
@@ -296,7 +341,7 @@ class Texture(_TextureResource):
         return bool(self._control.coherence.device_dirty_subresources & self._mip_region(mip_level).subresources)
 
     def _array_shape(self, mip_level: int) -> tuple[int, ...]:
-        logical = self._mip_shape(mip_level)
+        logical = _host_spatial_shape(self._mip_shape(mip_level), self._format)
         if self._layered:
             logical = (self._layers, *logical)
         return (*logical, self._format.channels) if self._format.channels != 1 else logical
@@ -322,6 +367,7 @@ class Texture(_TextureResource):
             offset_z = 0
             download_height, download_width = shape
             download_depth = 1
+        host_origin, host_shape = self._host_region(origin, shape, self._mip_shape(mip_level))
         try:
             with self._control.lock:
                 dirty_subresources = {
@@ -334,7 +380,7 @@ class Texture(_TextureResource):
             for aspects, dirty_layers in self._aspect_layer_groups(dirty_subresources, mip_level):
                 layer_groups = self._contiguous_layers(dirty_layers) if self._layered else ((0, 1),)
                 for base_layer, layer_count in layer_groups:
-                    downloaded_shape = ((layer_count, *shape) if self._layered else shape) + (
+                    downloaded_shape = ((layer_count, *host_shape) if self._layered else host_shape) + (
                         () if self._format.channels == 1 else (self._format.channels,)
                     )
                     transfer_dtype = (
@@ -372,7 +418,9 @@ class Texture(_TextureResource):
                 )
                 if mip_level == 0:
                     self._array = target
-                spatial_slices = tuple(slice(start, start + size) for start, size in zip(origin, shape, strict=True))
+                spatial_slices = tuple(
+                    slice(start, start + size) for start, size in zip(host_origin, host_shape, strict=True)
+                )
                 for base_layer, layer_count, aspects, downloaded in downloaded_groups:
                     slices = spatial_slices
                     if self._layered:
@@ -445,7 +493,9 @@ class Texture(_TextureResource):
         if format not in _TEXTURE_FORMAT_SET:
             raise ValueError("unsupported Texture format")
         layers = _checked_layer_count(dimension, array_layers, shape)
-        array_shape = (layers, *shape) if dimension in _LAYERED_DIMENSIONS else shape
+        _checked_block_extent(shape, format, dimension)
+        array_shape = _host_spatial_shape(shape, format)
+        array_shape = (layers, *array_shape) if dimension in _LAYERED_DIMENSIONS else array_shape
         array_shape = (*array_shape, format.channels) if format.channels != 1 else array_shape
         return cls(
             np.zeros(array_shape, dtype=format.dtype),
@@ -589,12 +639,16 @@ class Texture(_TextureResource):
                 f"{self._format.channels} channel(s)"
             )
         region_shape = array.shape[layer_rank : -1 if channel_rank else None]
+        host_mip_shape = _host_spatial_shape(mip_shape, self._format)
+        origin, _ = self._host_region(
+            origin, tuple(extent - start for start, extent in zip(origin, mip_shape, strict=True)), mip_shape
+        )
         if any(
             start >= extent or size > extent - start
-            for start, size, extent in zip(origin, region_shape, mip_shape, strict=True)
+            for start, size, extent in zip(origin, region_shape, host_mip_shape, strict=True)
         ):
             raise ValueError("Texture upload region exceeds the selected mip level")
-        full_region = origin == (0,) * len(mip_shape) and region_shape == mip_shape
+        full_region = origin == (0,) * len(mip_shape) and region_shape == host_mip_shape
         with self._control.host_access(self._mip_region(mip_level), "write", "Texture"):
             coherence = self._control.coherence
             if self._mip_is_device_dirty(mip_level) and not full_region:
@@ -649,13 +703,14 @@ class Texture(_TextureResource):
             )
         ):
             raise ValueError("Texture download region exceeds the selected mip level")
+        host_origin, host_shape = self._host_region(origin, shape, mip_shape)
         with self._control.host_access(self._mip_region(mip_level), "read", "Texture"):
             if self._mip_is_device_dirty(mip_level):
                 self._download_device_region(mip_level, origin, shape)
             array = self._mip_arrays.get(mip_level)
             if array is None:
                 raise RuntimeError("Texture mip level has not been initialized")
-            slices = tuple(slice(start, start + size) for start, size in zip(origin, shape, strict=True))
+            slices = tuple(slice(start, start + size) for start, size in zip(host_origin, host_shape, strict=True))
             if self._layered:
                 slices = (slice(None), *slices)
             if self._format.channels != 1:
@@ -666,6 +721,8 @@ class Texture(_TextureResource):
         return self.download()
 
     def generate_mipmaps(self) -> None:
+        if self._format.compressed:
+            raise RuntimeError(f"compressed Texture format {self._format.name!r} cannot generate its mipmaps")
         with _invocation_context() as context:
             if self._mip_levels < 2:
                 raise RuntimeError("Texture has no mip chain to generate")
@@ -754,6 +811,7 @@ class Texture(_TextureResource):
                 download_groups: list[tuple[int, int, int, frozenset[str], tuple[int, ...], np.dtype[Any]]] = []
                 for mip_level in self._dirty_mips(dirty_device):
                     shape = self._mip_shape(mip_level)
+                    host_shape = _host_spatial_shape(shape, self._format)
                     target = arrays.get(
                         mip_level,
                         np.zeros(self._array_shape(mip_level), dtype=self._format.dtype),
@@ -761,7 +819,7 @@ class Texture(_TextureResource):
                     for aspects, dirty_layers in self._aspect_layer_groups(dirty_device, mip_level):
                         layer_groups = self._contiguous_layers(dirty_layers) if self._layered else ((0, 1),)
                         for base_layer, layer_count in layer_groups:
-                            downloaded_shape = ((layer_count, *shape) if self._layered else shape) + (
+                            downloaded_shape = ((layer_count, *host_shape) if self._layered else host_shape) + (
                                 () if self._format.channels == 1 else (self._format.channels,)
                             )
                             transfer_dtype = (

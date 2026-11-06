@@ -343,6 +343,41 @@ struct OpenGLSurface final : VernonHalSurface {
     int32_t interval{-1};
 };
 
+// Compressed images need immutable storage, since glTexImage cannot allocate a compressed level without its data, and
+// glCompressedTexSubImage, which an external context may leave out.
+// Desktop OpenGL reads them back whole-level with glGetCompressedTexImage; OpenGL ES cannot read them back at all.
+uint32_t compressedFormatCapabilities(const gl::DeviceState &device, const formats::Format &entry) {
+    if (!device.driver.texStorage2D || !device.driver.texStorage3D || !device.driver.compressedTexSubImage2D ||
+        !device.driver.compressedTexSubImage3D)
+        return 0;
+    const uint32_t internal = entry.glInternalFormat;
+    const auto within = [internal](uint32_t first, uint32_t last) { return internal >= first && internal <= last; };
+    const bool embedded = device.embeddedProfile;
+    bool supported = false;
+    if (within(0x83F1, 0x83F3))
+        supported = device.hasExtension("GL_EXT_texture_compression_s3tc");
+    else if (within(0x8C4D, 0x8C4F))
+        supported = device.hasExtension("GL_EXT_texture_compression_s3tc") &&
+                    device.hasExtension(embedded ? "GL_EXT_texture_compression_s3tc_srgb" : "GL_EXT_texture_sRGB");
+    else if (within(0x8DBB, 0x8DBE))
+        supported = embedded ? device.hasExtension("GL_EXT_texture_compression_rgtc")
+                             : device.apiVersionAtLeast(3, 0) || device.hasExtension("GL_ARB_texture_compression_rgtc");
+    else if (within(0x8E8C, 0x8E8F))
+        supported = embedded ? device.hasExtension("GL_EXT_texture_compression_bptc")
+                             : device.apiVersionAtLeast(4, 2) || device.hasExtension("GL_ARB_texture_compression_bptc");
+    else if (within(0x9270, 0x9279))
+        supported = embedded || device.apiVersionAtLeast(4, 3) || device.hasExtension("GL_ARB_ES3_compatibility");
+    else if (within(0x93B0, 0x93BD) || within(0x93D0, 0x93DD))
+        supported =
+            (embedded && device.apiVersionAtLeast(3, 2)) || device.hasExtension("GL_KHR_texture_compression_astc_ldr");
+    if (!supported)
+        return 0;
+    uint32_t result = VERNON_HAL_FORMAT_FILTERABLE;
+    if (!embedded && device.driver.getCompressedTexImage)
+        result |= VERNON_HAL_FORMAT_COPYABLE;
+    return result & entry.baseline;
+}
+
 // OpenGL ES differs from desktop OpenGL in these rules: float color rendering needs ES 3.2 or an extension, 32-bit
 // float filtering and blending need extensions, 16-bit normalized formats need an extension and snorm rendering
 // another, BGRA images are not core, depth textures are never linearly filtered, and image units accept only the
@@ -461,6 +496,8 @@ public:
             return fail<uint32_t>(VERNON_HAL_INVALID_ARGUMENT, "the format is unknown");
         std::lock_guard<std::mutex> guard(access_->mutex);
         state_.makeCurrent();
+        if (entry->compressed())
+            return Done<uint32_t>{ok(compressedFormatCapabilities(state_, *entry))};
         uint32_t result = state_.embeddedProfile ? embeddedFormatCapabilities(state_, *entry) : entry->baseline;
         if (!state_.supportsCompute())
             result &= ~VERNON_HAL_FORMAT_STORAGE;
@@ -549,12 +586,29 @@ public:
         gl::Driver &driver = state_.driver;
         driver.bindTexture(target.target, target.native.name);
         driver.pixelStorei(kUnpackAlignment, 1);
+        const formats::Format &entry = *formats::find(descriptor.format);
         for (size_t index = 0; index < count; ++index) {
             const VernonHalImageRegion &region = writes[index].region;
             const TransferLayout layout = transferLayout(descriptor.format, region.aspect);
             const auto mip = static_cast<gl::Int>(region.mip_level);
             const auto x = static_cast<gl::Int>(region.offset_x);
             const auto y = static_cast<gl::Int>(region.offset_y);
+            if (entry.compressed()) {
+                const auto internal = static_cast<gl::Enum>(entry.glInternalFormat);
+                const auto bytes = static_cast<gl::Size>(*regionBytes(descriptor, region));
+                if (volumeTarget(descriptor.dimension))
+                    driver.compressedTexSubImage3D(
+                        target.target, mip, x, y, static_cast<gl::Int>(region.array_layer),
+                        static_cast<gl::Size>(region.width), static_cast<gl::Size>(region.height),
+                        static_cast<gl::Size>(region.depth), internal, bytes, writes[index].source);
+                else
+                    driver.compressedTexSubImage2D(
+                        descriptor.dimension == VERNON_TEXTURE_CUBE ? gl::kTextureCubeMapPositiveX + region.array_layer
+                                                                    : target.target,
+                        mip, x, y, static_cast<gl::Size>(region.width), static_cast<gl::Size>(region.height), internal,
+                        bytes, writes[index].source);
+                continue;
+            }
             if (volumeTarget(descriptor.dimension))
                 driver.texSubImage3D(
                     target.target, mip, x, y,
@@ -802,6 +856,9 @@ private:
         const auto internalFormat = static_cast<gl::Int>(entry->glInternalFormat);
         std::lock_guard<std::mutex> guard(access_->mutex);
         state_.makeCurrent();
+        if (entry->compressed() && !compressedFormatCapabilities(state_, *entry))
+            return fail<std::unique_ptr<OpenGLImage>>(VERNON_HAL_UNSUPPORTED,
+                                                      "the OpenGL context does not support the compressed format");
         gl::Driver &driver = state_.driver;
         driver.genTextures(1, &image->native.name);
         if (!image->native.name)
@@ -890,6 +947,8 @@ private:
         // OpenGL ES reads neither depth nor stencil with glReadPixels.
         if (state_.embeddedProfile && formats::hasDepth(descriptor.format))
             return readDepthStencil(image, region, destination);
+        if (formats::find(descriptor.format)->compressed())
+            return readCompressed(image, region, destination);
         const TransferLayout layout = transferLayout(descriptor.format, region.aspect);
         if (!layout.format || !layout.type)
             return fail(VERNON_HAL_INVALID_ARGUMENT, "the read's aspect cannot be read");
@@ -948,6 +1007,44 @@ private:
             std::memcpy(&stencil, texel + sizeof(depth), sizeof(stencil));
             storePackedDepthStencil(output + index * kPackedDepthStencilBytes, depth,
                                     static_cast<uint8_t>(stencil & 0xff));
+        }
+        return Done<void>{ok()};
+    }
+
+    // glGetCompressedTexImage returns a whole level, every layer of an array included, so the region's blocks are
+    // copied out of it.
+    Done<void> readCompressed(const OpenGLImage &image, const VernonHalImageRegion &region, void *destination) {
+        const VernonImageDescriptor &descriptor = image.descriptor;
+        if (state_.embeddedProfile || !state_.driver.getCompressedTexImage)
+            return fail(VERNON_HAL_UNSUPPORTED, "OpenGL ES cannot read a compressed image back");
+        const formats::Format &entry = *formats::find(descriptor.format);
+        const auto blocks = [](uint32_t texels, uint32_t block) { return size_t{(texels + block - 1) / block}; };
+        const size_t columns = blocks(mipExtent(descriptor.extent.width, region.mip_level), entry.blockWidth);
+        const size_t rows = blocks(mipExtent(descriptor.extent.height, region.mip_level), entry.blockHeight);
+        const bool layered = volumeTarget(descriptor.dimension);
+        const size_t layers = layered ? volumeDepth(descriptor, region.mip_level) : 1;
+        std::vector<uint8_t> level(columns * rows * layers * entry.pixelBytes);
+        const gl::Enum target = descriptor.dimension == VERNON_TEXTURE_CUBE
+                                    ? gl::kTextureCubeMapPositiveX + region.array_layer
+                                    : image.target;
+        gl::Driver &driver = state_.driver;
+        driver.bindTexture(image.target, image.native.name);
+        driver.getCompressedTexImage(target, static_cast<gl::Int>(region.mip_level), level.data());
+        driver.bindTexture(image.target, 0);
+        const size_t firstColumn = region.offset_x / entry.blockWidth;
+        const size_t firstRow = region.offset_y / entry.blockHeight;
+        const size_t rowBytes = blocks(region.width, entry.blockWidth) * entry.pixelBytes;
+        const size_t regionRows = blocks(region.height, entry.blockHeight);
+        auto *output = static_cast<uint8_t *>(destination);
+        for (size_t layer = 0; layer < region.depth; ++layer) {
+            const size_t source = layered ? region.array_layer + layer : 0;
+            for (size_t row = 0; row < regionRows; ++row) {
+                std::memcpy(output,
+                            level.data() +
+                                ((source * rows + firstRow + row) * columns + firstColumn) * entry.pixelBytes,
+                            rowBytes);
+                output += rowBytes;
+            }
         }
         return Done<void>{ok()};
     }

@@ -25,7 +25,8 @@ class TextureFormat:
     component_class: str
     element: str
     channels: int
-    """Host array channels of a texel; a packed format holds all its components in one."""
+    """Host array channels of a texel, or the bytes of a block of a compressed format; a packed format holds all its
+    components in one."""
     components: int
     """Components a shader reads and writes; the depth of a depth format."""
     integer_bits: tuple[int, ...]
@@ -33,6 +34,14 @@ class TextureFormat:
     pixel_bytes: int
     aspects: frozenset[str]
     capabilities: frozenset[str]
+    block_width: int = 1
+    """Texels per block of a compressed format along x; 1 for any other format."""
+    block_height: int = 1
+
+    @property
+    def compressed(self) -> bool:
+        """Host data holds the format's blocks, one host array element per byte, block row by block row."""
+        return self.block_width * self.block_height > 1
 
     @property
     def storage(self) -> bool:

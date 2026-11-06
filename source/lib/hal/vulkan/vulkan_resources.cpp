@@ -42,6 +42,17 @@ VkFormat vulkanFormat(VernonTextureFormat format) {
     return VK_FORMAT_UNDEFINED;
 }
 
+// Whether the device enabled the feature of `format`'s compression family; true for an uncompressed format.
+bool compressionEnabled(const vulkan::DeviceState &state, VkFormat format) {
+    if (format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && format <= VK_FORMAT_BC7_SRGB_BLOCK)
+        return state.textureCompressionBC;
+    if (format >= VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK && format <= VK_FORMAT_EAC_R11G11_SNORM_BLOCK)
+        return state.textureCompressionETC2;
+    if (format >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK && format <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK)
+        return state.textureCompressionASTC_LDR;
+    return true;
+}
+
 // A shader names any other storage format through StorageImageExtendedFormats, which needs the device feature.
 bool coreStorageFormat(VkFormat format) {
     switch (format) {
@@ -529,7 +540,7 @@ public:
         if (!formats::find(format))
             return fail<uint32_t>(VERNON_HAL_INVALID_ARGUMENT, "the format is unknown");
         const VkFormat native = vulkanFormat(format);
-        if (native == VK_FORMAT_UNDEFINED)
+        if (native == VK_FORMAT_UNDEFINED || !compressionEnabled(state_, native))
             return Done<uint32_t>{ok(0u)};
         const vulkan::Driver &api = vulkan::driver();
         VkFormatProperties properties{};
@@ -1104,7 +1115,7 @@ private:
         if (!validImage(descriptor))
             return fail<std::unique_ptr<VulkanImage>>(VERNON_HAL_INVALID_ARGUMENT, "the image descriptor is invalid");
         const VkFormat format = vulkanFormat(descriptor.format);
-        if (format == VK_FORMAT_UNDEFINED ||
+        if (format == VK_FORMAT_UNDEFINED || !compressionEnabled(state_, format) ||
             (descriptor.dimension == VERNON_TEXTURE_CUBE_ARRAY && !state_.imageCubeArray))
             return fail<std::unique_ptr<VulkanImage>>(VERNON_HAL_UNSUPPORTED, "Vulkan cannot create the image");
         const uint32_t usage = descriptor.usage;

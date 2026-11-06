@@ -269,6 +269,11 @@ struct Driver {
     void(VERNON_GL_CALL *texStorage3D)(Enum, Size, Enum, Size, Size, Size){};
     void(VERNON_GL_CALL *texSubImage2D)(Enum, Int, Int, Int, Size, Size, Enum, Enum, const void *){};
     void(VERNON_GL_CALL *texSubImage3D)(Enum, Int, Int, Int, Int, Size, Size, Size, Enum, Enum, const void *){};
+    void(VERNON_GL_CALL *compressedTexSubImage2D)(Enum, Int, Int, Int, Size, Size, Enum, Size, const void *){};
+    void(VERNON_GL_CALL *compressedTexSubImage3D)(Enum, Int, Int, Int, Int, Size, Size, Size, Enum, Size,
+                                                  const void *){};
+    // Called only on desktop OpenGL: OpenGL ES cannot read compressed images back.
+    void(VERNON_GL_CALL *getCompressedTexImage)(Enum, Int, void *){};
     void(VERNON_GL_CALL *texParameteri)(Enum, Enum, Int){};
     void(VERNON_GL_CALL *generateMipmap)(Enum){};
     void(VERNON_GL_CALL *pixelStorei)(Enum, Int){};
