@@ -14,7 +14,7 @@ class Square(vd.Module):
         self,
         source: vd.TensorView[vd.f32, (1,), vd.read],
     ) -> vd.TensorStorage:
-        output = vd.empty_like(source)
+        output = vd.storage.empty_like(source)
         square(source, output, grid=(1, 1, 1))
         return output
 

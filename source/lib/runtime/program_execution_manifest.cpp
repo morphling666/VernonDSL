@@ -1121,7 +1121,8 @@ static bool parseProgram(const nlohmann::json &value, Program &program, Diagnost
             const std::string operationTag = operation["tag"].get<std::string>();
             if (operationTag == "compute") {
                 ComputeOperation compute;
-                if (!exactObject(operation, {"tag", "workgroups"}, {}, diagnostic, nodePath + "/operation") ||
+                if (!exactObject(operation, {"tag", "workgroups"}, {"workgroup_counts"}, diagnostic,
+                                 nodePath + "/operation") ||
                     !operation["workgroups"].is_array() || operation["workgroups"].size() != 3)
                     return fail(diagnostic, "PROGRAM_OPERATION_UNSUPPORTED", "parse", nodePath + "/operation",
                                 "compute node must be a direct dispatch");
@@ -1129,6 +1130,13 @@ static bool parseProgram(const nlohmann::json &value, Program &program, Diagnost
                     if (!parseControl(operation["workgroups"][axis], compute.workgroups[axis], diagnostic,
                                       nodePath + "/operation/workgroups/" + std::to_string(axis)))
                         return false;
+                if (operation.contains("workgroup_counts")) {
+                    uint32_t argument = 0;
+                    if (!uint32Value(operation["workgroup_counts"], argument))
+                        return fail(diagnostic, "PROGRAM_OPERATION_UNSUPPORTED", "parse",
+                                    nodePath + "/operation/workgroup_counts", "workgroup counts name no argument");
+                    compute.workgroupCounts = argument;
+                }
                 node.operation = std::move(compute);
             } else if (operationTag == "graphics") {
                 GraphicsOperation graphics;
@@ -2698,6 +2706,18 @@ static bool resolveProgram(Program program, const ArtifactSystem &artifacts, Res
                                         "dispatch Value is unavailable");
                         expectedOperands.insert(control.reference);
                     }
+                }
+                if (const std::optional<uint32_t> counts = computeOperation(node).workgroupCounts) {
+                    const auto endpoint = std::find_if(stageArtifact.endpoints.begin(), stageArtifact.endpoints.end(),
+                                                       [&](const ReflectedEndpoint &e) {
+                                                           return e.tag == "resource" &&
+                                                                  e.interfaceKind == "argument" && e.index == *counts;
+                                                       });
+                    if (endpoint == stageArtifact.endpoints.end() || endpoint->type != "tensor_view<3xu32>" ||
+                        endpoint->access != "read")
+                        return fail(diagnostic, "PROGRAM_OPERATION_UNSUPPORTED", "resolve",
+                                    nodePath + "/operation/workgroup_counts",
+                                    "workgroup counts are no read-only u32 TensorView of shape (3,)");
                 }
             } else {
                 const GraphicsOperation &graphics = graphicsOperation(node);

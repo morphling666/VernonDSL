@@ -307,6 +307,31 @@ class _UnassignedSpecialization:
 _UNASSIGNED = _UnassignedSpecialization()
 
 
+def _specialization_binder(specializations: tuple[SpecializationAssignment, ...]) -> Any:
+    values = {
+        assignment.name: assignment.host_value
+        for assignment in specializations
+        if assignment.type != "type" or assignment.type_value is not None
+    }
+
+    def bound(specialization: Specialization) -> Any:
+        return values.get(specialization.name, False if specialization.type is dsl_bool else _UNASSIGNED)
+
+    return bound
+
+
+def _bind_specializations(annotation: Any, bound: Any) -> Any:
+    """`annotation` with each Specialization inside its type arguments replaced by its bound value."""
+
+    if isinstance(annotation, Specialization):
+        return bound(annotation)
+    if isinstance(annotation, TypeExpr):
+        return TypeExpr(annotation.name, tuple(_bind_specializations(item, bound) for item in annotation.arguments))
+    if isinstance(annotation, tuple):
+        return tuple(_bind_specializations(item, bound) for item in annotation)
+    return annotation
+
+
 def resolved_annotations(
     function: Any,
     specializations: tuple[SpecializationAssignment, ...] = (),
@@ -322,15 +347,7 @@ def resolved_annotations(
     parameter set from the specialized entry rather than from these annotations.
     """
 
-    values = {
-        assignment.name: assignment.host_value
-        for assignment in specializations
-        if assignment.type != "type" or assignment.type_value is not None
-    }
-
-    def bound(specialization: Specialization) -> Any:
-        return values.get(specialization.name, False if specialization.type is dsl_bool else _UNASSIGNED)
-
+    bound = _specialization_binder(specializations)
     namespace = dict(function.__globals__)
     for local_name, value in function.__globals__.items():
         if isinstance(value, Specialization):
@@ -358,10 +375,15 @@ def resolved_leaf_annotations(
     function: Any,
     specializations: tuple[SpecializationAssignment, ...] = (),
 ) -> dict[str, Any]:
-    """`resolved_annotations` with each params parameter replaced by its dotted leaves, as the entry sees it."""
+    """`resolved_annotations` with each params parameter replaced by its dotted leaves, as the entry sees it.
 
+    A params class resolves its field annotations once at decoration, so specializations its fields name are bound
+    here, per key.
+    """
+
+    bound = _specialization_binder(specializations)
     return {
-        leaf: leaf_annotation
+        leaf: _bind_specializations(leaf_annotation, bound) if leaf != name else leaf_annotation
         for name, annotation in resolved_annotations(function, specializations).items()
         for leaf, leaf_annotation in params_leaf_annotations(name, annotation)
     }

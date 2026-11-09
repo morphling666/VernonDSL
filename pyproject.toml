@@ -48,12 +48,28 @@ build = [
     "lit>=18.1.8",
 ]
 
+[dependency-groups]
+dlpack-tests = [
+    "torch>=2.7",
+]
+
 [project.scripts]
 vernon-compile-python = "vernon_dsl.cli:main"
 vernon-cook-program = "vernon_dsl.program_asset_cli:main"
 
 [tool.uv]
 package = false
+
+# The DLPack tests need CUDA torch, and PyPI's Windows wheels are CPU-only; Linux takes the same build. The lock
+# resolves every group together, so torch's CUDA must match the 12.9 toolkit numba-cuda brings, or the build extra
+# would be downgraded with it.
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu129", marker = "sys_platform != 'darwin'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cu129"
+url = "https://download.pytorch.org/whl/cu129"
+explicit = true
 
 [build-system]
 requires = [

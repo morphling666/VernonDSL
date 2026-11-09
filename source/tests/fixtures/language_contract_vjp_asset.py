@@ -43,8 +43,8 @@ class Branches:
 
 class FanOut(vd.Module):
     def forward(self, source: vd.TensorStorage) -> Branches:
-        squared = vd.empty_like(source)
-        cubed = vd.empty_like(source)
+        squared = vd.storage.empty_like(source)
+        cubed = vd.storage.empty_like(source)
         square(source, squared, grid=(1, 1, 1))
         cube(source, cubed, grid=(1, 1, 1))
         return Branches(squared, cubed)

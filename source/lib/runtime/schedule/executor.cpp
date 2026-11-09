@@ -235,6 +235,7 @@ Result<Recording, std::string> record(hal::Device &device, const LinkedSchedule 
             hal::DispatchCommand dispatch{hal::CommandKind::Dispatch, recording.executables[operation.executable].get(),
                                           operation.argumentsOffset,  operation.argumentsSize,
                                           operation.gridOffset,       tape};
+            dispatch.counts = operation.counts;
             dispatch.resultsSize = operation.resultsSize;
             for (const ResultUse &result : operation.results) {
                 if (result.slot >= schedule.slots.size() ||

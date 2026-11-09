@@ -120,7 +120,7 @@ module {
     EXPECT_FALSE(proveStrictInvocationOwnedIndex(trailingUnknown));
     EXPECT_TRUE(proveInvocationOwnedIndex(trailingUnknown));
 
-    EXPECT_FALSE(proveInvocationOwnedIndex({function.getArgument(3), casts[0], casts[2], casts[3]}));
+    EXPECT_TRUE(proveInvocationOwnedIndex({function.getArgument(3), casts[0], casts[2], casts[3]}));
     auto partialProof = proveInvocationOwnedIndex({casts[0]});
     ASSERT_TRUE(partialProof);
     EXPECT_EQ(partialProof->unitGridAxes, (SmallVector<unsigned>{1, 2}));

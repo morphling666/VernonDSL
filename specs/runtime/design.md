@@ -671,7 +671,17 @@ The context owner outlives the HAL device and Runtime. All GL allocation,
 transfer, deletion, and dispatch operations first make the associated
 context current. A context is current on one thread at a time, so a GL device
 is bound to the thread that owns its context; other backends advertise
-concurrent submission instead. A submission inserts a fence sync, which
+concurrent submission instead. The context's thread is the one that last made
+it current. A deletion on any other thread, as when Python's garbage
+collector finalizes a resource on whichever thread allocates, does not make
+the context current there, which would fail or take the context away from
+its thread; it is queued as a kind and a name and runs at the context
+thread's next operation. The device itself is destroyed on its context's
+thread, as `vernonHalDestroyDevice` requires. The Python module keeps an
+OpenGL device dropped on another thread than the one that created it, whose
+GLFW window only that thread may destroy, until that thread next creates a
+device, buffer, image or sampler, or the interpreter exits;
+`orphaned_devices_waiting()` counts them. A submission inserts a fence sync, which
 completion polls and waits on; GL itself orders later commands after it and
 defers deleting objects that pending commands use.
 

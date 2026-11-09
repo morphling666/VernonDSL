@@ -46,6 +46,7 @@ class BackendRequirements:
     compute: bool = False
     graphics: bool = False
     storage_buffers: bool = False
+    subgroups: bool = False
     storage_texture: bool = False
     non_r32_read_write_storage_images: bool = False
     device_atomics: bool = False
@@ -196,6 +197,7 @@ def probe_runtime(row: BackendRow, requirements: BackendRequirements) -> ProbeRe
         (requirements.compute, "compute"),
         (requirements.graphics, "graphics"),
         (requirements.storage_buffers, "storage_buffers"),
+        (requirements.subgroups, "subgroups"),
     ):
         if required and not capabilities[key]:
             return _unsupported(row, key)

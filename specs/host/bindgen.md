@@ -159,9 +159,10 @@ holds them as a submodule and shares the handle tables, which a second
 extension module would duplicate.
 
 `python -m vernon_dsl.bindgen check <module.py>` fails when a committed
-output differs from what the module generates. The outputs are emitted in
-the project's style rather than run through clang-format or ruff, so the
-check does not depend on tool versions.
+output differs from what the module generates. No formatter runs, so the
+check does not depend on tool versions: every C and C++ output opens with
+`/* clang-format off */` after its header line, which keeps a project's
+clang-format from reformatting it or reordering its includes.
 
 ### Application concepts
 

@@ -146,6 +146,45 @@ Made<std::array<uint32_t, 3>> gridCounts(const ComputeGrid &grid, const uint8_t 
     return Counted{ok(counts)};
 }
 
+Made<uint64_t> deviceCounts(const DeviceCounts &counts, const uint8_t *record, size_t size) {
+    const auto field = [&](uint64_t at, uint32_t bytes, int64_t absent, int64_t &value) {
+        if (at == UINT64_MAX) {
+            value = absent;
+            return true;
+        }
+        if ((bytes != 4 && bytes != 8) || at > size || bytes > size - at)
+            return false;
+        if (bytes == 4) {
+            int32_t narrow{};
+            std::memcpy(&narrow, record + at, sizeof(narrow));
+            value = narrow;
+        } else {
+            std::memcpy(&value, record + at, sizeof(value));
+        }
+        return true;
+    };
+    uint64_t address{};
+    int64_t first{};
+    int64_t stride{};
+    if (counts.address > size || sizeof(address) > size - counts.address ||
+        !field(counts.offset, counts.offsetBytes, 0, first) || !field(counts.stride, counts.strideBytes, 1, stride))
+        return Made<uint64_t>{err(std::string("its workgroup counts lie outside its record"))};
+    if (stride != 1)
+        return Made<uint64_t>{err(std::string("its workgroup counts are not contiguous"))};
+    std::memcpy(&address, record + counts.address, sizeof(address));
+    return Made<uint64_t>{ok(address + static_cast<uint64_t>(first) * sizeof(uint32_t))};
+}
+
+Made<void> checkedCounts(const DeviceCounts &counts, const uint32_t read[3]) {
+    if (!read[0] || !read[1] || !read[2])
+        return Made<void>{ok()};
+    for (unsigned axis = 0; axis < 3; ++axis)
+        if (counts.unitAxes[axis] && read[axis] != 1)
+            return Made<void>{err(std::string("its device workgroup count on axis ") + "xyz"[axis] +
+                                  " must equal 1 for its lane-exclusive stores")};
+    return Made<void>{ok()};
+}
+
 struct PassPlanner::PassCall {
     const VernonRenderPass *renderPass{};
     VernonDynamicState dynamic{};
@@ -554,9 +593,10 @@ Made<void> PassPlanner::planCompute(const PassExecutable &executable, const Pass
         return Made<void>{err(name + counts.error())};
     pass.grid = {counts.value()[0], counts.value()[1], counts.value()[2]};
     const VernonStageExecutable &stage = *executable.source().resolved->stage;
-    // A linearized grid follows the arguments, so a view axis cannot broadcast over its invocations.
+    // A linearized grid follows the arguments and device counts are read only when the dispatch runs, so a view axis
+    // cannot broadcast over the invocations of either.
     uint64_t invocations = 0;
-    if (!grid.linearized) {
+    if (!grid.linearized && grid.device == UINT32_MAX) {
         invocations = 1;
         for (uint64_t extent :
              {uint64_t{pass.grid.x}, uint64_t{pass.grid.y}, uint64_t{pass.grid.z}, uint64_t{stage.workgroupSize.x},
@@ -576,6 +616,18 @@ Made<void> PassPlanner::planCompute(const PassExecutable &executable, const Pass
                                          pass.arguments[parameter], pass.views[parameter]);
             adapted.isErr())
             return Made<void>{err(name + adapted.error())};
+    }
+    if (grid.device != UINT32_MAX) {
+        const VernonProgramArgument &argument = pass.arguments[grid.device];
+        const VernonTensorView &view = argument.tensor;
+        if (argument.kind != VERNON_PROGRAM_TENSOR || view.storage != VERNON_TENSOR_DEVICE_RESOURCE)
+            return Made<void>{err(name + "its workgroup counts are not in a device buffer")};
+        const uint64_t offset = view.resource.offset + view.byte_offset;
+        if (view.rank != 1 || (view.shape && view.shape[0] != 3) ||
+            (view.byte_strides && view.byte_strides[0] != static_cast<int64_t>(sizeof(uint32_t))) ||
+            offset % sizeof(uint32_t))
+            return Made<void>{err(name + "its workgroup counts are not three aligned, contiguous uint32_t")};
+        pass.counts = PlannedPass::IndirectCounts{view.resource, offset};
     }
     if (!grid.linearized)
         return Made<void>{ok()};
@@ -767,7 +819,7 @@ Made<void> PassPlanner::planPass(const PassCall &call, PlannedPass &pass) {
         for (size_t parameter = 0; parameter < nodeArguments.size(); ++parameter)
             draw.owners.push_back(nodeOwner(parameter));
         draw.lowered.assign(nodeArguments.size(), nullptr);
-        for (size_t parameter = 0; parameter < nodeArguments.size(); ++parameter)
+        for (uint32_t parameter = 0; parameter < nodeArguments.size(); ++parameter)
             draw.nodeParameters.emplace_back(parameter, parameter);
         draw.drawCommand = call.draw;
         if (stream.struct_size != 0) {
@@ -861,7 +913,8 @@ Made<void> PassPlanner::planPass(const PassCall &call, PlannedPass &pass) {
             if (endpoint.fixedPassParameter && *endpoint.fixedPassParameter < nodeArguments.size()) {
                 found = &nodeArguments[*endpoint.fixedPassParameter];
                 draw.owners[parameter] = nodeOwner(*endpoint.fixedPassParameter);
-                draw.nodeParameters.emplace_back(parameter, *endpoint.fixedPassParameter);
+                draw.nodeParameters.emplace_back(static_cast<uint32_t>(parameter),
+                                                 static_cast<uint32_t>(*endpoint.fixedPassParameter));
             }
             for (size_t argument = 0; !found && endpoint.parameterSlot && argument < entry.argument_count; ++argument) {
                 const uint32_t slot = entry.arguments[argument].slot;
@@ -885,7 +938,8 @@ Made<void> PassPlanner::planPass(const PassCall &call, PlannedPass &pass) {
             if (!found && endpoint.initialPassParameter && *endpoint.initialPassParameter < nodeArguments.size()) {
                 found = &nodeArguments[*endpoint.initialPassParameter];
                 draw.owners[parameter] = nodeOwner(*endpoint.initialPassParameter);
-                draw.nodeParameters.emplace_back(parameter, *endpoint.initialPassParameter);
+                draw.nodeParameters.emplace_back(static_cast<uint32_t>(parameter),
+                                                 static_cast<uint32_t>(*endpoint.initialPassParameter));
             }
             if (!found)
                 return Made<void>{err(entryName() + "no argument for Stage parameter " + std::to_string(parameter))};

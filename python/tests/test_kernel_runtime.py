@@ -391,6 +391,21 @@ def loop_control(
     output[0] = sum_odds_until_break(limit)
 
 
+@vd.kernel
+def bool_after_break(
+    output: vd.TensorView[vd.i32, (vd.dyn,), vd.write],
+    limit: vd.i32,
+) -> None:
+    total = 0
+    for i in range(8):
+        if i == limit:
+            break
+        odd = i % 2 == 1
+        if odd:
+            total += i
+    output[0] = total
+
+
 @vd.func
 def nested_loop_control_value() -> vd.i32:
     outer = 0
@@ -719,6 +734,75 @@ def workgroup_atomic_lanes(
     if lane == 0:
         vd.atomic_exchange(output, 8 + group, shared[0])
     output[group * 4 + lane] = previous
+
+
+@vd.kernel(workgroup_size=(4, 1, 1))
+def workgroup_uniform_chunks(
+    totals: vd.TensorView[vd.i32, (vd.dyn,), vd.read],
+    output: vd.TensorView[vd.i32, (vd.dyn,), vd.read_write],
+    lane_id: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("local_invocation_id")],
+    group_id: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("workgroup_id")],
+) -> None:
+    shared = vd.workgroup_storage(vd.i32, shape=(2,))
+    lane = vd.i32(lane_id[0])
+    group = vd.i32(group_id[0])
+    if lane == 0:
+        shared[0] = 0
+        shared[1] = 3
+    vd.workgroup_barrier()
+    total = vd.workgroup_uniform(totals[group])
+    done = 0
+    while done < total:
+        if lane == 0:
+            shared[0] = shared[0] + 1
+        vd.workgroup_barrier()
+        done = vd.workgroup_uniform(done + shared[1])
+        vd.workgroup_barrier()
+    output[group * 4 + lane] = shared[0]
+
+
+@vd.kernel(workgroup_size=(4, 1, 1))
+def lane_varying_chunks(
+    totals: vd.TensorView[vd.i32, (vd.dyn,), vd.read],
+    output: vd.TensorView[vd.i32, (vd.dyn,), vd.read_write],
+    lane_id: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("local_invocation_id")],
+    group_id: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("workgroup_id")],
+) -> None:
+    shared = vd.workgroup_storage(vd.i32, shape=(1,))
+    lane = vd.i32(lane_id[0])
+    group = vd.i32(group_id[0])
+    done = 0
+    while done < totals[group]:
+        vd.workgroup_barrier()
+        done = done + 1
+    shared[0] = done
+    output[group * 4 + lane] = done
+
+
+@vd.kernel(workgroup_size=(4, 1, 1))
+def branch_chain_uniformity(
+    limits: vd.TensorView[vd.i32, (vd.dyn,), vd.read],
+    output: vd.TensorView[vd.i32, (vd.dyn,), vd.read_write],
+    lane_id: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("local_invocation_id")],
+    group_id: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("workgroup_id")],
+) -> None:
+    shared = vd.workgroup_storage(vd.i32, shape=(1,))
+    lane = vd.i32(lane_id[0])
+    limit = vd.workgroup_uniform(limits[0])
+    # Each branch's result depends on both arms of the previous one, so the uniformity of `count` is a chain of 48
+    # branches whose paths double at every link.
+    count = 0
+    for k in vd.static(range(48)):
+        if k < limit:
+            count = count + 1
+    if lane == 0:
+        shared[0] = 0
+    if count > 0:
+        vd.workgroup_barrier()
+        if lane == 0:
+            shared[0] = count
+    vd.workgroup_barrier()
+    output[vd.i32(group_id[0]) * 4 + lane] = shared[0]
 
 
 @expand_backend_matrix_tests
@@ -1169,6 +1253,12 @@ class KernelTensorRuntimeTests(unittest.TestCase):
         np.testing.assert_array_equal(output.to_numpy(), np.array((16,), dtype=np.int32))
 
     @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
+    def test_bool_first_assigned_after_break_backend_parity(self, backend: BackendRow) -> None:
+        output = vd.storage.zeros(dtype=vd.i32, shape=(1,))
+        bool_after_break(output, 5)
+        np.testing.assert_array_equal(output.to_numpy(), np.array((4,), dtype=np.int32))
+
+    @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
     def test_nested_loop_control_targets_nearest_loop(self, backend: BackendRow) -> None:
         output = vd.storage.zeros(dtype=vd.i32, shape=(1,))
         nested_loop_control(output)
@@ -1217,6 +1307,22 @@ class KernelTensorRuntimeTests(unittest.TestCase):
         controls = vd.storage.from_numpy(np.array((6,), dtype=np.int32))
         range_i32_expressions(output, controls, grid=(1, 1, 1))
         np.testing.assert_array_equal(output.to_numpy(), np.array((1, 5, 3, 3, 5, 1), dtype=np.int32))
+
+    def test_workgroup_uniform_values_carry_barriers_through_loops(self) -> None:
+        vd.init(arch=vd.cpu)
+        totals = vd.storage.from_numpy(np.array((7, 0, 9), dtype=np.int32))
+        output = vd.storage.zeros(dtype=vd.i32, shape=(12,))
+        workgroup_uniform_chunks(totals, output, grid=(3, 1, 1))
+        np.testing.assert_array_equal(output.to_numpy(), np.repeat(np.array((3, 0, 3), dtype=np.int32), 4))
+
+        with self.assertRaisesRegex(Exception, "workgroup barrier is nested in a lane-varying loop"):
+            lane_varying_chunks(totals, vd.storage.zeros(dtype=vd.i32, shape=(12,)), grid=(3, 1, 1))
+
+    def test_barrier_uniformity_of_a_long_branch_chain_is_linear(self) -> None:
+        vd.init(arch=vd.cpu)
+        output = vd.storage.zeros(dtype=vd.i32, shape=(4,))
+        branch_chain_uniformity(vd.storage.from_numpy(np.array((30,), dtype=np.int32)), output, grid=(1, 1, 1))
+        np.testing.assert_array_equal(output.to_numpy(), np.full(4, 30, dtype=np.int32))
 
     def test_shared_struct_value_parameter_executes_on_cpu(self) -> None:
         vd.init(arch=vd.cpu)

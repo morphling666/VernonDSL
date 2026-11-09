@@ -31,6 +31,7 @@ struct Driver {
     PFN_vkGetPhysicalDeviceFormatProperties getPhysicalDeviceFormatProperties{};
     PFN_vkGetPhysicalDeviceImageFormatProperties getPhysicalDeviceImageFormatProperties{};
     PFN_vkGetPhysicalDeviceFeatures2 getPhysicalDeviceFeatures2{};
+    PFN_vkGetPhysicalDeviceProperties2 getPhysicalDeviceProperties2{};
     PFN_vkEnumerateDeviceExtensionProperties enumerateDeviceExtensionProperties{};
     PFN_vkCreateDevice createDevice{};
     PFN_vkGetDeviceProcAddr getDeviceProcAddr{};

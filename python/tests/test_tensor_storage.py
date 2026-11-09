@@ -79,7 +79,7 @@ class TensorStorageRuntimeTests(unittest.TestCase):
         self.assertEqual(_logical_collection_shape((tensor_value, tensor_value), tensor_type), (2,))
 
     def test_dense_owner_reports_element_and_byte_layout(self) -> None:
-        storage = vd.TensorStorage.zeros(dtype=vd.f32, shape=(2, 3))
+        storage = vd.storage.zeros(dtype=vd.f32, shape=(2, 3))
 
         self.assertEqual(storage.shape, (2, 3))
         self.assertEqual(storage.layout.element_strides, (3, 1))
@@ -88,10 +88,10 @@ class TensorStorageRuntimeTests(unittest.TestCase):
         self.assertEqual(storage.layout.byte_offset, 0)
 
     def test_partial_updates_track_only_changed_backing_ranges(self) -> None:
-        storage = vd.TensorStorage.zeros(dtype=vd.f32, shape=(5, 4))
+        storage = vd.storage.zeros(dtype=vd.f32, shape=(5, 4))
         storage.update([1, 3], np.full((2, 4), 2.0, dtype=np.float32))
 
-        one_dimensional = vd.TensorStorage.zeros(dtype=vd.f32, shape=(5,))
+        one_dimensional = vd.storage.zeros(dtype=vd.f32, shape=(5,))
         one_dimensional.update([1, 3], np.array([2.0, 3.0], dtype=np.float32))
 
         alternating_rows = storage.view(shape=(2, 4), strides=(8, 1), offset=4)
@@ -105,7 +105,7 @@ class TensorStorageRuntimeTests(unittest.TestCase):
         np.testing.assert_array_equal(storage.to_numpy(), unchanged)
 
     def test_residency_uploads_only_coalesced_dirty_ranges(self) -> None:
-        storage = vd.TensorStorage.zeros(dtype=vd.f32, shape=(5, 4))
+        storage = vd.storage.zeros(dtype=vd.f32, shape=(5, 4))
         uploads: list[tuple[int, int]] = []
         native_buffer = mock.Mock()
         native_buffer.upload_ranges.side_effect = lambda ranges: uploads.extend(
@@ -124,7 +124,7 @@ class TensorStorageRuntimeTests(unittest.TestCase):
         self.assertEqual(uploads, [(16, 16), (48, 16)])
 
     def test_partial_host_update_does_not_read_back_gpu_written_storage(self) -> None:
-        storage = vd.TensorStorage.zeros(dtype=vd.f32, shape=(8,))
+        storage = vd.storage.zeros(dtype=vd.f32, shape=(8,))
         uploads: list[tuple[int, int]] = []
         backing = bytearray(8 * np.dtype(np.float32).itemsize)
         native_buffer = mock.Mock()
@@ -156,7 +156,7 @@ class TensorStorageRuntimeTests(unittest.TestCase):
         self.assertEqual(uploads, [(4, 4), (24, 4)])
 
     def test_numpy_indexing_reads_device_writes_and_uploads_only_written_elements(self) -> None:
-        storage = vd.TensorStorage.zeros(dtype=vd.f32, shape=(4, 2))
+        storage = vd.storage.zeros(dtype=vd.f32, shape=(4, 2))
         uploads: list[tuple[int, int]] = []
         backing = bytearray(8 * np.dtype(np.float32).itemsize)
         native_buffer = mock.Mock()
@@ -204,10 +204,10 @@ class TensorStorageRuntimeTests(unittest.TestCase):
         self.assertEqual(uploads, [(0, 32)])
         np.testing.assert_array_equal(np.frombuffer(bytes(backing), dtype=np.float32), np.full((8,), 0.5))
         with self.assertRaisesRegex(TypeError, "Struct TensorStorage"):
-            vd.TensorStorage.zeros(dtype=StorageVertex, shape=(2,))[0]
+            vd.storage.zeros(dtype=StorageVertex, shape=(2,))[0]
 
     def test_fragmented_view_update_preserves_gpu_written_gaps(self) -> None:
-        storage = vd.TensorStorage.zeros(dtype=vd.f32, shape=(1024,))
+        storage = vd.storage.zeros(dtype=vd.f32, shape=(1024,))
         backing = bytearray(1024 * np.dtype(np.float32).itemsize)
         native_buffer = mock.Mock()
 
@@ -235,7 +235,7 @@ class TensorStorageRuntimeTests(unittest.TestCase):
 
     def test_large_fragmented_view_update_promotes_to_one_preserving_upload(self) -> None:
         element_count = 10_000
-        storage = vd.TensorStorage.zeros(dtype=vd.f32, shape=(element_count,))
+        storage = vd.storage.zeros(dtype=vd.f32, shape=(element_count,))
         backing = bytearray(element_count * np.dtype(np.float32).itemsize)
         uploads: list[list[tuple[int, bytes]]] = []
         native_buffer = mock.Mock()
@@ -273,7 +273,7 @@ class TensorStorageRuntimeTests(unittest.TestCase):
 
     def test_large_fragmented_view_read_uses_one_exact_batched_download(self) -> None:
         element_count = 10_000
-        storage = vd.TensorStorage.zeros(dtype=vd.f32, shape=(element_count,))
+        storage = vd.storage.zeros(dtype=vd.f32, shape=(element_count,))
         backing = bytearray(np.full((element_count,), 2.0, dtype=np.float32).tobytes())
         downloads: list[list[tuple[int, int]]] = []
         native_buffer = mock.Mock()
@@ -300,7 +300,7 @@ class TensorStorageRuntimeTests(unittest.TestCase):
 
     @backend_matrix_test(BackendRequirements(gpu=True, compute=True, storage_buffers=True))
     def test_gpu_buffer_accepts_disjoint_partial_uploads(self, backend: BackendRow) -> None:
-        storage = vd.TensorStorage.zeros(dtype=vd.f32, shape=(1024,))
+        storage = vd.storage.zeros(dtype=vd.f32, shape=(1024,))
         context = _context(vd.current_session())
         native_buffer = storage._resident_buffer(context)
         storage.update([1, 513], np.array([5.0, 7.0], dtype=np.float32))
@@ -311,7 +311,7 @@ class TensorStorageRuntimeTests(unittest.TestCase):
 
     def test_strided_and_negative_views_project_without_copying(self) -> None:
         values = np.arange(12, dtype=np.float32).reshape(3, 4)
-        storage = vd.TensorStorage.from_numpy(values)
+        storage = vd.storage.from_numpy(values)
         interleaved = storage.view(shape=(3, 2), strides=(4, 1), offset=1, access="read")
         reversed_row = storage.view(shape=(4,), strides=(-1,), offset=3, access="read")
 
@@ -321,7 +321,7 @@ class TensorStorageRuntimeTests(unittest.TestCase):
         self.assertEqual(interleaved.layout.byte_offset, 4)
 
     def test_rank_zero_view_round_trips_scalar_storage(self) -> None:
-        storage = vd.TensorStorage.from_numpy(np.array(3.0, dtype=np.float32))
+        storage = vd.storage.from_numpy(np.array(3.0, dtype=np.float32))
         view = storage.view(shape=(), strides=())
 
         self.assertEqual(view.shape, ())
@@ -338,7 +338,7 @@ class TensorStorageRuntimeTests(unittest.TestCase):
     def test_view_validation_rejects_out_of_bounds_and_defers_injectivity(self) -> None:
         binding_case = case_by_id("LANG-VIEW-003/strict-direct-binding")
         alias_case = case_by_id("LANG-VIEW-005/alias-lifetime-proof")
-        storage = vd.TensorStorage.zeros(dtype=vd.i32, shape=(8,))
+        storage = vd.storage.zeros(dtype=vd.i32, shape=(8,))
 
         with (
             contract_oracle(binding_case),
@@ -353,7 +353,7 @@ class TensorStorageRuntimeTests(unittest.TestCase):
             np.testing.assert_array_equal(overlapping_reader.to_numpy(), np.zeros((2, 2), dtype=np.int32))
 
     def test_access_modes_and_owner_lifetime_are_enforced(self) -> None:
-        storage = vd.TensorStorage.zeros(dtype=vd.f32, shape=(4,))
+        storage = vd.storage.zeros(dtype=vd.f32, shape=(4,))
         owner_ref = weakref.ref(storage)
         read_view = storage.view(shape=(4,), strides=(1,), access="read")
         write_view = storage.view(shape=(4,), strides=(1,), access="write")
@@ -382,7 +382,7 @@ class TensorStorageRuntimeTests(unittest.TestCase):
         self.assertFalse(value.flags.writeable)
 
     def test_dispatch_borrows_defer_same_dispatch_alias_validation(self) -> None:
-        storage = vd.TensorStorage.zeros(dtype=vd.f32, shape=(4, 4))
+        storage = vd.storage.zeros(dtype=vd.f32, shape=(4, 4))
         left = storage.view(shape=(4, 2), strides=(4, 1), offset=0, access="write")
         right = storage.view(shape=(4, 2), strides=(4, 1), offset=2, access="write")
         overlapping = storage.view(shape=(4, 2), strides=(4, 1), offset=1, access="read")
@@ -393,7 +393,7 @@ class TensorStorageRuntimeTests(unittest.TestCase):
             pass
 
     def test_dispatch_access_cannot_exceed_view_capability(self) -> None:
-        storage = vd.TensorStorage.zeros(dtype=vd.f32, shape=(4,))
+        storage = vd.storage.zeros(dtype=vd.f32, shape=(4,))
         reader = storage.view(shape=(4,), strides=(1,), access="read")
         writer = storage.view(shape=(4,), strides=(1,), access="write")
 
@@ -407,7 +407,7 @@ class TensorStorageRuntimeTests(unittest.TestCase):
             writer._with_access("read")
 
     def test_dispatch_scope_blocks_host_access_until_completion(self) -> None:
-        storage = vd.TensorStorage.zeros(dtype=vd.f32, shape=(4,))
+        storage = vd.storage.zeros(dtype=vd.f32, shape=(4,))
         values = np.arange(4, dtype=np.float32)
 
         with _DispatchBorrowLease([("input", storage, "read")], _TEST_CONTEXT):
@@ -447,7 +447,7 @@ class TensorStorageRuntimeTests(unittest.TestCase):
         np.testing.assert_array_equal(texture.download(), values)
 
     def test_dispatch_lease_retains_borrows_until_release(self) -> None:
-        storage = vd.TensorStorage.zeros(dtype=vd.f32, shape=(4,))
+        storage = vd.storage.zeros(dtype=vd.f32, shape=(4,))
         lease = _DispatchBorrowLease([("output", storage, "write")], _TEST_CONTEXT)
         with self.assertRaisesRegex(RuntimeError, "host mutation"):
             storage.copy_from_numpy(np.ones((4,), dtype=np.float32))
@@ -455,7 +455,7 @@ class TensorStorageRuntimeTests(unittest.TestCase):
         storage.copy_from_numpy(np.ones((4,), dtype=np.float32))
 
     def test_outstanding_dispatch_borrows_are_region_aware(self) -> None:
-        storage = vd.TensorStorage.zeros(dtype=vd.f32, shape=(8,))
+        storage = vd.storage.zeros(dtype=vd.f32, shape=(8,))
         left = storage.view(shape=(4,), strides=(1,), offset=0, access="write")
         right = storage.view(shape=(4,), strides=(1,), offset=4, access="write")
         overlap = storage.view(shape=(4,), strides=(1,), offset=2, access="write")
@@ -468,7 +468,7 @@ class TensorStorageRuntimeTests(unittest.TestCase):
                     pass
 
     def test_strided_views_use_exact_cached_byte_regions(self) -> None:
-        storage = vd.TensorStorage.zeros(dtype=vd.f32, shape=(8,))
+        storage = vd.storage.zeros(dtype=vd.f32, shape=(8,))
         even = storage.view(shape=(4,), strides=(2,), offset=0, access="read_write")
         odd = storage.view(shape=(4,), strides=(2,), offset=1, access="read_write")
         overlapping = storage.view(shape=(3,), strides=(2,), offset=2, access="read_write")
@@ -481,7 +481,7 @@ class TensorStorageRuntimeTests(unittest.TestCase):
                 _DispatchBorrowLease([("overlapping", overlapping, "read")], _TEST_CONTEXT)
 
     def test_host_claim_spans_synchronization_and_copy(self) -> None:
-        storage = vd.TensorStorage.zeros(dtype=vd.f32, shape=(4,))
+        storage = vd.storage.zeros(dtype=vd.f32, shape=(4,))
         entered = threading.Event()
         resume = threading.Event()
         original_synchronize = storage.synchronize
@@ -513,7 +513,7 @@ class TensorStorageRuntimeTests(unittest.TestCase):
         self.assertEqual(failure, [])
 
     def test_device_publication_commits_or_poison_rolls_back(self) -> None:
-        storage = vd.TensorStorage.zeros(dtype=vd.f32, shape=(4,))
+        storage = vd.storage.zeros(dtype=vd.f32, shape=(4,))
         backing = bytearray(storage.to_numpy().tobytes())
         native_buffer = mock.Mock()
         native_buffer.upload_ranges.side_effect = lambda ranges: [
@@ -546,7 +546,7 @@ class TensorStorageRuntimeTests(unittest.TestCase):
         np.testing.assert_array_equal(storage.to_numpy(), np.full((4,), 7.0, dtype=np.float32))
 
     def test_device_authority_migrates_between_session_residencies(self) -> None:
-        storage = vd.TensorStorage.zeros(dtype=vd.f32, shape=(2,))
+        storage = vd.storage.zeros(dtype=vd.f32, shape=(2,))
         backings = [bytearray(storage.to_numpy().tobytes()), bytearray(storage.to_numpy().tobytes())]
         buffers = [mock.Mock(), mock.Mock()]
         for native_buffer, backing in zip(buffers, backings, strict=True):
@@ -581,7 +581,7 @@ class TensorStorageRuntimeTests(unittest.TestCase):
         self.assertIsNotNone(storage._control.residencies.get(states[1]))
 
     def test_same_session_buffer_materialization_is_single_flight(self) -> None:
-        storage = vd.TensorStorage.zeros(dtype=vd.f32, shape=(4,))
+        storage = vd.storage.zeros(dtype=vd.f32, shape=(4,))
         native_buffer = mock.Mock()
         entered = threading.Event()
         second_started = threading.Event()
@@ -621,7 +621,7 @@ class TensorStorageRuntimeTests(unittest.TestCase):
         self.assertEqual(create_count, 1)
 
     def test_failed_materialization_flight_wakes_retry(self) -> None:
-        storage = vd.TensorStorage.zeros(dtype=vd.f32, shape=(4,))
+        storage = vd.storage.zeros(dtype=vd.f32, shape=(4,))
         native_buffer = mock.Mock()
         first_entered = threading.Event()
         second_started = threading.Event()
@@ -660,7 +660,7 @@ class TensorStorageRuntimeTests(unittest.TestCase):
         self.assertEqual(attempts, 2)
 
     def test_disjoint_existing_buffer_tickets_upload_concurrently(self) -> None:
-        storage = vd.TensorStorage.zeros(dtype=vd.f32, shape=(8,))
+        storage = vd.storage.zeros(dtype=vd.f32, shape=(8,))
         native_buffer = mock.Mock()
         state = SimpleNamespace(
             identity=63,
@@ -857,7 +857,7 @@ class TensorStorageRuntimeTests(unittest.TestCase):
     def test_raw_buffer_typed_view_accepts_aggregate_value_abi(self) -> None:
         vertex = StorageVertex(vd.Vector([1.0, 2.0, 3.0]), 4.0, vd.Vector([0.25, 0.75]))
         value = NestedRecord(vertex, (vd.f32(5.0), vd.i32(6)))
-        packed = vd.TensorStorage.from_values((value,), dtype=NestedRecord)
+        packed = vd.storage.from_values((value,), dtype=NestedRecord)
         backing = bytearray(packed.to_numpy().tobytes())
         view = vd.interop.RawBuffer.from_buffer(backing, alignment=8).typed_view(
             dtype=NestedRecord,
@@ -878,7 +878,7 @@ class TensorStorageRuntimeTests(unittest.TestCase):
         mlir = compile_source(case.source, f"{case.name}.py")
         assert_verified_ir(self, mlir, case)
         self.assertIn(case.expected, mlir)
-        storage = vd.TensorStorage.zeros(dtype=StorageVertex, shape=(4,))
+        storage = vd.storage.zeros(dtype=StorageVertex, shape=(4,))
 
         with self.subTest(case=case.id):
             self.assertEqual(storage.dtype.itemsize, 32)
@@ -914,7 +914,7 @@ class TensorStorageRuntimeTests(unittest.TestCase):
         class DeviceRecord:
             pair: vd.Tuple[vd.f32, vd.i32]
 
-        storage = vd.TensorStorage.zeros(dtype=DeviceRecord, shape=(2,))
+        storage = vd.storage.zeros(dtype=DeviceRecord, shape=(2,))
         with self.assertRaisesRegex(TypeError, "Scalar or Tensor"):
             storage.field("pair")
         with self.assertRaisesRegex(ValueError, "has no field"):
@@ -933,7 +933,7 @@ class TensorStorageRuntimeTests(unittest.TestCase):
             )
             for index in range(3)
         )
-        storage = vd.TensorStorage.from_values(values, dtype=StorageVertex)
+        storage = vd.storage.from_values(values, dtype=StorageVertex)
         round_trip = storage.to_values()
 
         self.assertEqual(storage.shape, (3,))
@@ -958,7 +958,7 @@ class TensorStorageRuntimeTests(unittest.TestCase):
     def test_nested_struct_and_tuple_storage_round_trip(self) -> None:
         vertex = StorageVertex(vd.Vector([1.0, 2.0, 3.0]), 4.0, vd.Vector([0.25, 0.75]))
         value = NestedRecord(vertex, (vd.f32(5.0), vd.i32(6)))
-        storage = vd.TensorStorage.from_values((value,), dtype=NestedRecord)
+        storage = vd.storage.from_values((value,), dtype=NestedRecord)
         actual = storage.to_values()[0]
 
         self.assertIsInstance(actual, NestedRecord)

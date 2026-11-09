@@ -285,6 +285,16 @@ device-scope barrier. Both are compute-only and accept no arguments. A target
 without a legal requested scope rejects the operation during capability
 validation.
 
+A workgroup barrier may sit only under conditions and loop bounds that every
+invocation of the workgroup evaluates alike. Validation proves this from the
+values' definitions: constants, parameters, `workgroup_id`, and loop counters
+and carried values that only combine such values. Anything loaded from storage
+or computed from a lane id counts as lane-varying. `vd.workgroup_uniform(x)`
+asserts that `x` is the same in every invocation, so a total read back from
+workgroup storage after a barrier can bound a loop that contains barriers. A
+value that does differ makes those barriers undefined. The analysis memoizes
+per value and per loop, so a long chain of unrolled branches costs linear time.
+
 ## 8. Vernon IR contract
 
 Vernon IR preserves the public TensorView term and uses one

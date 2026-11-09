@@ -98,6 +98,32 @@ struct Atan2ToSPIRVPattern final : OpConversionPattern<math::Atan2Op> {
     }
 };
 
+struct TruncToSPIRVPattern final : OpConversionPattern<math::TruncOp> {
+    using OpConversionPattern::OpConversionPattern;
+
+    LogicalResult matchAndRewrite(math::TruncOp op, OpAdaptor adaptor,
+                                  ConversionPatternRewriter &rewriter) const override {
+        Type resultType = getTypeConverter()->convertType(op.getType());
+        if (!resultType)
+            return failure();
+        FailureOr<Value> result = lowerTruncToSpirv(op.getLoc(), resultType, adaptor.getOperand(), rewriter);
+        if (failed(result))
+            return failure();
+        rewriter.replaceOp(op, *result);
+        return success();
+    }
+};
+
+struct IsFiniteToSPIRVPattern final : OpConversionPattern<math::IsFiniteOp> {
+    using OpConversionPattern::OpConversionPattern;
+
+    LogicalResult matchAndRewrite(math::IsFiniteOp op, OpAdaptor adaptor,
+                                  ConversionPatternRewriter &rewriter) const override {
+        rewriter.replaceOp(op, lowerIsFiniteToSpirv(op.getLoc(), adaptor.getOperand(), rewriter));
+        return success();
+    }
+};
+
 struct RemFToSPIRVPattern final : OpConversionPattern<arith::RemFOp> {
     using OpConversionPattern::OpConversionPattern;
 
@@ -497,7 +523,8 @@ struct ConvertGPUToSPIRVPass final : PassWrapper<ConvertGPUToSPIRVPass, Operatio
             populateMemRefToSPIRVPatterns(typeConverter, patterns);
             populateFuncToSPIRVPatterns(typeConverter, patterns);
             populateVectorToSPIRVPatterns(typeConverter, patterns);
-            patterns.add<Atan2ToSPIRVPattern, RemFToSPIRVPattern>(typeConverter, &getContext(), PatternBenefit(2));
+            patterns.add<Atan2ToSPIRVPattern, RemFToSPIRVPattern, TruncToSPIRVPattern, IsFiniteToSPIRVPattern>(
+                typeConverter, &getContext(), PatternBenefit(2));
             patterns.add<AtomicRMWToSPIRVPattern>(typeConverter, &getContext(), PatternBenefit(2));
             patterns.add<TextureIntrinsicToSPIRVPattern>(typeConverter, &getContext());
             if (usesIntegerCasStorage) {

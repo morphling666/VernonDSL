@@ -688,7 +688,7 @@ llvm::Error emitCpuAbiWrapper(llvm::Module &module, const CpuAbiWrapperMetadata 
         // `noalias` scopes inside the loop, which cover one iteration only; these cover the whole range, which the
         // vectorizer needs.
         const bool storesActiveLane = module.getFunction(VERNON_CPU_LANE_ADDRESS_SYMBOL) != nullptr ||
-                                      module.getFunction(VERNON_CPU_WORKGROUP_IS_LEADER_SYMBOL) != nullptr;
+                                      module.getFunction(VERNON_CPU_WORKGROUP_LANE_SYMBOL) != nullptr;
         llvm::SmallVector<const CpuAbiArgumentPacking *> exclusiveBuffers;
         for (const CpuAbiArgumentPacking &packing : metadata.sourceArguments)
             if (packing.kind == CpuAbiArgumentKind::TensorView && packing.tensorLeafElementSizes.size() == 1)
@@ -927,7 +927,7 @@ llvm::Error emitCpuAbiWrapper(llvm::Module &module, const CpuAbiWrapperMetadata 
 
         bool usesWorkgroupHelpers = false;
         for (const char *helper : {VERNON_CPU_WORKGROUP_ADDRESS_SYMBOL, VERNON_CPU_LANE_ADDRESS_SYMBOL,
-                                   VERNON_CPU_WORKGROUP_BARRIER_SYMBOL, VERNON_CPU_WORKGROUP_IS_LEADER_SYMBOL})
+                                   VERNON_CPU_WORKGROUP_BARRIER_SYMBOL, VERNON_CPU_WORKGROUP_LANE_SYMBOL})
             if (const llvm::Function *declared = module.getFunction(helper))
                 usesWorkgroupHelpers |= !declared->use_empty();
         if (!usesWorkgroupHelpers && !metadata.resultsSize && !metadata.requiresTextureCallbacks) {

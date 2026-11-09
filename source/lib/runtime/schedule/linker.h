@@ -34,6 +34,7 @@ struct LinkedDispatch {
     uint64_t argumentsOffset{};
     uint64_t argumentsSize{};
     uint64_t gridOffset{};
+    hal::DeviceCounts counts;
     bool unitGridAxes[3]{};
     std::vector<Extent> gridElements;
     // Their slots are linked slots.

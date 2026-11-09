@@ -22,8 +22,8 @@ class ReusedIncrementStage(vd.Module):
         grid_y: vd.u32,
         grid_z: vd.u32,
     ) -> vd.TensorStorage:
-        intermediate = vd.empty_like(source)
-        output = vd.empty_like(source)
+        intermediate = vd.storage.empty_like(source)
+        output = vd.storage.empty_like(source)
         increment(source, intermediate, grid=(grid_x, grid_y, grid_z))
         increment(intermediate, output, grid=(grid_x, grid_y, grid_z))
         return output
@@ -47,8 +47,8 @@ def consume_scalar_view(
 
 class TensorViewChain(vd.Module):
     def forward(self, source: vd.TensorView[vd.f32, (1,), vd.read]) -> vd.TensorStorage:
-        intermediate = vd.empty(dtype=vd.f32, shape=(1,))
-        output = vd.empty_like(source)
+        intermediate = vd.storage.empty(dtype=vd.f32, shape=(1,))
+        output = vd.storage.empty_like(source)
         produce_scalar(source, intermediate, grid=(1, 1, 1))
         consume_scalar_view(intermediate, output, grid=(1, 1, 1))
         return output

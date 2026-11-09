@@ -434,12 +434,17 @@ Host code may call:
 - `len` of a `str`: its length in code points, as in Python, not bytes;
 - the intrinsics:
   - `abs`, `min`, `max`, `clamp`;
-  - `sqrt`, `floor`, `pow`, `exp`, `log`;
-  - `sin`, `cos`, `acos`, `atan2`;
+  - `sqrt`, `rsqrt`, `floor`, `ceil`, `round`, `trunc`, `sign`, `fma`, `pow`,
+    `exp`, `log`;
+  - `sin`, `cos`, `tan`, `acos`, `asin`, `atan`, `atan2`, `tanh`;
+  - `isnan`, `isfinite`;
   - `dot`, `cross`, `norm`, `normalize`.
 
 Transcendental functions call the platform libm in compiled code. In Python
-mode `min` and `max` are Python's builtins.
+mode `min` and `max` are Python's builtins, and so is a bare `round`, which
+returns an int; `vd.round` or `from vernon_dsl import round` gives the
+half-to-even float of [math_intrinsics.md](../language/math_intrinsics.md).
+Python mode computes `fma` unfused.
 
 Helpers cannot call externs or `@host` functions. Device operations are
 rejected.
@@ -670,13 +675,13 @@ class Grid:
     tile: TensorStorage[i32, (2, 3)]
 
     def resize(self, rows: i32, columns: i32) -> i32:
-        self.heights = vd.zeros(dtype=f32, shape=(rows, columns))
+        self.heights = vd.storage.zeros(dtype=f32, shape=(rows, columns))
         self.heights[-1, 0] = f32(2.0)
         height, width = self.heights.shape
         return height * width
 
     def blurred_total(self) -> f32:
-        scratch = vd.zeros_like(self.heights)
+        scratch = vd.storage.zeros_like(self.heights)
         scratch.fill(f32(1.0))
         return scratch[0, 0] + self.tile.to_values()[1, 2]
 ```
@@ -692,9 +697,9 @@ elements are host memory from the module's allocator.
   parameter, a result, a Struct field, an extern argument, or used in an
   `@func` helper.
 - It is assigned only from a creation call:
-  - `vd.zeros(dtype=T, shape=(...))` and `vd.empty(dtype=T, shape=(...))`;
-  - `vd.zeros_like(s)` and `vd.empty_like(s)`;
-  - `vd.from_values(t, dtype=T)`, a copy of a `Tensor` value whose element
+  - `vd.storage.zeros(dtype=T, shape=(...))` and `vd.storage.empty(dtype=T, shape=(...))`;
+  - `vd.storage.zeros_like(s)` and `vd.storage.empty_like(s)`;
+  - `vd.storage.from_values(t, dtype=T)`, a copy of a `Tensor` value whose element
     type is `T`, at the Tensor's shape;
   - `s.copy()` or `copy.deepcopy(s)`, a copy of another storage (see
     [Copies](#copies)).

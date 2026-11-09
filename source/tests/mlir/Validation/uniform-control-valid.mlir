@@ -1,0 +1,66 @@
+// RUN: %vernon-opt --vernon-validate %s -o %t
+//
+// Barriers and collective subgroup operations under control flow every invocation of the workgroup evaluates
+// alike: parameters, the workgroup id, loop counters that combine only such values, and values asserted with
+// vernon.workgroup_uniform.
+
+module attributes {vernon.compiler_contract_version = 1 : i64, vernon.program_version = 2 : i64} {
+  func.func @asserted_bound(
+      %totals: !vernon.tensor_view<i32, [-1], "read", "device"> {
+        vernon.interface = "resource", vernon.set = 0 : i64, vernon.binding = 0 : i64
+      },
+      %group: tensor<3xi32> {vernon.interface = "input", vernon.builtin = "workgroup_id"}) attributes {
+        vernon.entry, vernon.stage = "compute", vernon.workgroup_size = array<i32: 64, 1, 1>
+      } {
+    %zero = arith.constant 0 : index
+    %one = arith.constant 1 : index
+    %group_x = tensor.extract %group[%zero] : tensor<3xi32>
+    %row = arith.index_cast %group_x : i32 to index
+    %loaded = "vernon.load"(%totals, %row) : (!vernon.tensor_view<i32, [-1], "read", "device">, index) -> i32
+    %total = "vernon.workgroup_uniform"(%loaded) : (i32) -> i32
+    %count = arith.index_cast %total : i32 to index
+    scf.for %i = %zero to %count step %one {
+      "vernon.barrier"() {ordering = "acquire_release", scope = "workgroup"} : () -> ()
+    }
+    return
+  }
+
+  func.func @uniform_while(
+      %n: i32 {vernon.interface = "input", vernon.location = 0 : i64},
+      %group: tensor<3xi32> {vernon.interface = "input", vernon.builtin = "workgroup_id"}) attributes {
+        vernon.entry, vernon.stage = "compute", vernon.workgroup_size = array<i32: 64, 1, 1>
+      } {
+    %zero = arith.constant 0 : index
+    %one = arith.constant 1 : i32
+    %first = tensor.extract %group[%zero] : tensor<3xi32>
+    %last:2 = scf.while (%counter = %first, %sum = %one) : (i32, i32) -> (i32, i32) {
+      %more = arith.cmpi ult, %counter, %n : i32
+      scf.condition(%more) %counter, %sum : i32, i32
+    } do {
+    ^bb0(%i: i32, %carried: i32):
+      "vernon.barrier"() {ordering = "acquire_release", scope = "workgroup"} : () -> ()
+      %next = arith.addi %i, %one : i32
+      %total = arith.addi %carried, %i : i32
+      scf.yield %next, %total : i32, i32
+    }
+    return
+  }
+
+  func.func @uniform_condition(
+      %n: i32 {vernon.interface = "input", vernon.location = 0 : i64},
+      %lane: tensor<3xi32> {vernon.interface = "input", vernon.builtin = "local_invocation_id"},
+      %group: tensor<3xi32> {vernon.interface = "input", vernon.builtin = "workgroup_id"}) attributes {
+        vernon.entry, vernon.stage = "compute", vernon.workgroup_size = array<i32: 32, 2, 1>
+      } {
+    %zero = arith.constant 0 : index
+    %group_x = tensor.extract %group[%zero] : tensor<3xi32>
+    %lane_x = tensor.extract %lane[%zero] : tensor<3xi32>
+    %inside = arith.cmpi ult, %group_x, %n : i32
+    scf.if %inside {
+      %sum = "vernon.subgroup_reduce"(%lane_x) {kind = "add"} : (i32) -> i32
+      %flag = arith.cmpi ugt, %lane_x, %sum : i32
+      %before = "vernon.subgroup_count"(%flag) {exclusive} : (i1) -> i32
+    }
+    return
+  }
+}

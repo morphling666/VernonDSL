@@ -167,6 +167,8 @@ struct DeviceState {
     uint64_t timestampFrequency{};
     bool tearing{};
     bool labels{};
+    // Shader Model 6.0 wave operations, which subgroup operations translate to.
+    bool waveOperations{};
     DescriptorAllocator resourceDescriptors;
     DescriptorAllocator samplerDescriptors;
     DescriptorAllocator renderTargets;
@@ -178,8 +180,10 @@ struct DeviceState {
     uint64_t submittedValue{};
     uint64_t completedValue{};
     bool lost{};
+    std::string lostReason;
 
 private:
+    void markLost();
     struct DeferredRelease {
         uint64_t value{};
         IUnknown *object{};

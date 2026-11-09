@@ -26,6 +26,7 @@
 #include "runtime/schedule/program_arguments.h"
 #include "runtime/schedule/tape.h"
 #include "runtime/schedule/vjp_plan.h"
+#include "runtime/target_binding_plan.h"
 
 #include <nlohmann/json.hpp>
 
@@ -58,7 +59,8 @@ struct VernonLinkedSchedule {
     // Per slot of the caller's record, the Program boundary slot it takes, or UINT32_MAX.
     std::vector<uint32_t> slotBoundaries;
     // Per ARGUMENT slot, the linked slot it writes with the union of its sites' accesses, and that slot's declared
-    // extents (vernonScheduleArgumentSlot).
+    // extents (vernonScheduleArgumentSlot). On a graphics device, each ARGUMENT slot's boundary, or empty when a slot
+    // is no buffer view or scalar.
     std::vector<VernonScheduleSlot> argumentSlots;
     std::vector<std::vector<int64_t>> argumentShapes;
     // Whether a GPU kernel writes an autodiff tape, and the largest per-lane stride a pullback found its forward
@@ -376,6 +378,61 @@ vernon::Result<void, std::string> adoptArguments(VernonLinkedSchedule &schedule,
     schedule.arguments = std::move(arguments);
     schedule.gridOffset = UINT64_MAX;
     return vernon::Result<void, std::string>{vernon::ok()};
+}
+
+// Describes each ARGUMENT slot of a schedule linked from `executable` on a graphics device by its boundary. A
+// read_write input takes the boundary's access, since the pass fragment gives every input slot read access.
+void describeGraphicsArguments(VernonLinkedSchedule &schedule, VernonProgramExecutable &executable) {
+    namespace program = vernon::runtime::program;
+    const program::Program *source = vernon::runtime::capi::executableProgram(executable);
+    if (!source)
+        return;
+    std::vector<VernonScheduleSlot> slots;
+    std::vector<std::vector<int64_t>> shapes;
+    for (size_t index = 0; index < schedule.linked.slots.size(); ++index) {
+        const VernonScheduleSlot &linked = schedule.linked.slots[index];
+        const uint32_t id = index < schedule.slotBoundaries.size() ? schedule.slotBoundaries[index] : UINT32_MAX;
+        const auto boundary = std::find_if(source->abi.boundarySlots.begin(), source->abi.boundarySlots.end(),
+                                           [&](const program::BoundarySlot &candidate) { return candidate.id == id; });
+        if (linked.kind != VERNON_SCHEDULE_SLOT_ARGUMENT || boundary == source->abi.boundarySlots.end() ||
+            boundary->value >= source->values.size())
+            return;
+        const program::Value &value = source->values[boundary->value];
+        const std::optional<VernonDataType> dtype = vernon::runtime::pipelineDataType(value.canonicalType.dtype);
+        if (!dtype || !value.layout)
+            return;
+        const vernon::runtime::ValueLayout layout = program::materializeValueLayout(*value.layout, value.type);
+        if (!layout.byteSize)
+            return;
+        VernonScheduleSlot described{};
+        described.dtype = *dtype;
+        described.element_size = layout.byteSize;
+        described.offset = linked.offset;
+        std::vector<int64_t> shape;
+        if (boundary->category == program::BoundaryCategory::StorageView) {
+            if (!boundary->storage || boundary->storage->descriptorKind != program::StorageDescriptorKind::Buffer)
+                return;
+            described.kind = VERNON_SCHEDULE_SLOT_BUFFER;
+            described.size = sizeof(VernonProgramArgument);
+            described.access = boundary->access == program::BoundaryAccess::Read    ? VERNON_SCHEDULE_ACCESS_READ
+                               : boundary->access == program::BoundaryAccess::Write ? VERNON_SCHEDULE_ACCESS_WRITE
+                                                                                    : VERNON_SCHEDULE_ACCESS_READ_WRITE;
+            for (const vernon::runtime::shape::Extent &extent :
+                 vernon::runtime::shape::decodeRuntimeContractShape(value.shape))
+                shape.push_back(extent.staticValue() ? static_cast<int64_t>(*extent.staticValue()) : -1);
+            described.rank = static_cast<uint32_t>(shape.size());
+        } else if (boundary->category == program::BoundaryCategory::Value && value.shape.empty() &&
+                   value.canonicalType.innerShape.empty() && layout.byteSize <= sizeof(double)) {
+            described.kind = VERNON_SCHEDULE_SLOT_SCALAR;
+            described.size = layout.byteSize;
+        } else {
+            return;
+        }
+        slots.push_back(described);
+        shapes.push_back(std::move(shape));
+    }
+    schedule.argumentSlots = std::move(slots);
+    schedule.argumentShapes = std::move(shapes);
 }
 
 // The extent `extent` names in `record`: static, or the one the caller wrote for another slot.
@@ -1667,6 +1724,7 @@ VernonLinkedSchedule *vernonScheduleLinkProgram(VernonRuntimeContext *context,
                 for (const auto &[boundary, slot] : boundarySlots)
                     if (slot < nodeSlots.size() && nodeSlots[slot] != vernon::schedule::kNoSlot)
                         schedule->slotBoundaries[nodeSlots[slot]] = boundary;
+                describeGraphicsArguments(*schedule, *descriptor->executable);
                 return schedule.release();
             }
             const std::unordered_set<uint32_t> &parameters = descriptor->executable->bindableParameterSlots;
@@ -1771,14 +1829,13 @@ const VernonScheduleSlot *vernonScheduleSlots(const VernonLinkedSchedule *schedu
 }
 
 const int64_t *vernonScheduleSlotShape(const VernonLinkedSchedule *schedule, size_t slot) {
-    if (schedule && schedule->arguments)
+    if (schedule && (schedule->arguments || !schedule->argumentSlots.empty()))
         return slot < schedule->argumentShapes.size() ? schedule->argumentShapes[slot].data() : nullptr;
     return schedule && slot < schedule->linked.shapes.size() ? schedule->linked.shapes[slot].data() : nullptr;
 }
 
 const VernonScheduleSlot *vernonScheduleArgumentSlot(const VernonLinkedSchedule *schedule, size_t slot) {
-    return schedule && schedule->arguments && slot < schedule->argumentSlots.size() ? &schedule->argumentSlots[slot]
-                                                                                    : nullptr;
+    return schedule && slot < schedule->argumentSlots.size() ? &schedule->argumentSlots[slot] : nullptr;
 }
 
 const VernonScheduleExtent *vernonScheduleSlotExtents(const VernonLinkedSchedule *schedule, size_t slot) {

@@ -67,7 +67,7 @@ class PowerBranch(vd.Module):
         self.grid = grid
 
     def forward(self, source: vd.TensorStorage) -> vd.TensorStorage:
-        output = vd.empty_like(source)
+        output = vd.storage.empty_like(source)
         if self.power == 2:
             module_square(source, output, grid=self.grid)
         else:
@@ -92,6 +92,17 @@ class FanIn(vd.Module):
         return FanInOutput(self.square(source), self.cube(source))
 
 
+class KernelAndChildRead(vd.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.square = PowerBranch(power=2, grid=(1, 1, 1))
+
+    def forward(self, source: vd.TensorStorage[vd.f32, (1,), vd.read]) -> FanInOutput:
+        cube = vd.storage.empty_like(source)
+        module_cube(source, cube)
+        return FanInOutput(self.square(source), cube)
+
+
 class AnnotatedSquare(vd.Module):
     def __init__(self) -> None:
         super().__init__()
@@ -100,14 +111,14 @@ class AnnotatedSquare(vd.Module):
         self,
         source: vd.TensorView[vd.f32, (1,), vd.read],
     ) -> vd.TensorStorage:
-        output = vd.empty_like(source)
+        output = vd.storage.empty_like(source)
         module_square(source, output)
         return output
 
 
 class ElementTypedStorage(vd.Module):
     def forward(self, source: vd.TensorStorage[vd.f32]) -> vd.TensorStorage:
-        output = vd.empty_like(source)
+        output = vd.storage.empty_like(source)
         module_square(source, output)
         return output
 
@@ -117,7 +128,7 @@ class FullyTypedStorage(vd.Module):
         self,
         source: vd.TensorStorage[vd.f32, (1,), vd.read],
     ) -> vd.TensorStorage:
-        output = vd.empty_like(source)
+        output = vd.storage.empty_like(source)
         module_copy_dynamic(source, output)
         return output
 
@@ -133,7 +144,7 @@ class AggregateCopy(vd.Module):
         self,
         source: vd.TensorView[ModulePair, (1,), vd.read],
     ) -> vd.TensorStorage:
-        output = vd.empty_like(source)
+        output = vd.storage.empty_like(source)
         module_copy_pair(source, output)
         return output
 
@@ -144,14 +155,14 @@ class ScaleByHostConstant(vd.Module):
         self.factor = np.int32(3)
 
     def forward(self, source: vd.TensorStorage) -> vd.TensorStorage:
-        output = vd.empty_like(source)
+        output = vd.storage.empty_like(source)
         module_scale(source, output, self.factor, grid=(1, 1, 1))
         return output
 
 
 class MixedGrid(vd.Module):
     def forward(self, source: vd.TensorStorage, groups_x: vd.u32) -> vd.TensorStorage:
-        output = vd.empty_like(source)
+        output = vd.storage.empty_like(source)
         module_square(source, output, grid=(groups_x, 2, 1))
         return output
 
@@ -491,6 +502,12 @@ class ModuleTests(unittest.TestCase):
             ),
         )
 
+    def test_kernel_and_child_module_reads_merge_to_read(self) -> None:
+        from vernon_dsl.program import _module_parameter_types
+
+        source = _module_parameter_types(KernelAndChildRead())["source"].storage_metadata
+        self.assertEqual(source.access, "read")
+
     def test_typed_storage_constraints_are_completed_and_validated(self) -> None:
         from vernon_dsl.program import _module_parameter_types, _parse_module_program
 
@@ -518,7 +535,7 @@ class ModuleTests(unittest.TestCase):
                 self,
                 source: vd.TensorStorage[vd.f32, (2,), vd.read],
             ) -> vd.TensorStorage:
-                output = vd.empty_like(source)
+                output = vd.storage.empty_like(source)
                 module_square(source, output)
                 return output
 
@@ -574,7 +591,7 @@ class ModuleTests(unittest.TestCase):
 
         class Ambiguous(vd.Module):
             def forward(self, source: vd.TensorStorage) -> vd.TensorStorage:
-                return vd.zeros(dtype=vd.f32, shape=(1,))
+                return vd.storage.zeros(dtype=vd.f32, shape=(1,))
 
         with self.assertRaisesRegex(TypeError, "cannot infer Module parameter 'source'"):
             _parse_module_program(Ambiguous())

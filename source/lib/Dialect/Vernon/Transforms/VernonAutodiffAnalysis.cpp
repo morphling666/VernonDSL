@@ -1437,6 +1437,11 @@ LogicalResult AutodiffAnalysisBuilder::collectOperations() {
             result.loadInfoIndices.try_emplace(operation, *loadIndex);
             result.loads.push_back(std::move(loadInfo));
         }
+        if (isSubgroupCollective(operation)) {
+            operation->emitError("autodiff does not support subgroup operations");
+            status = failure();
+            return WalkResult::interrupt();
+        }
         if (operationActive &&
             (effect == AutodiffEffectKind::Unsupported || effect == AutodiffEffectKind::ExternallyVisible)) {
             operation->emitError() << "autodiff analysis does not support active " << stringifyAutodiffEffect(effect)

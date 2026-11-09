@@ -182,6 +182,8 @@ bool loadDriver(const VernonOpenGLContextCallbacks &callbacks, Driver &driver, s
 #undef LOAD
         driver.dispatchCompute = reinterpret_cast<decltype(driver.dispatchCompute)>(
             callbacks.get_proc_address(callbacks.user_data, "glDispatchCompute"));
+        driver.dispatchComputeIndirect = reinterpret_cast<decltype(driver.dispatchComputeIndirect)>(
+            callbacks.get_proc_address(callbacks.user_data, "glDispatchComputeIndirect"));
         driver.memoryBarrier = reinterpret_cast<decltype(driver.memoryBarrier)>(
             callbacks.get_proc_address(callbacks.user_data, "glMemoryBarrier"));
         const auto optional = [&](auto &pointer, const char *name) {

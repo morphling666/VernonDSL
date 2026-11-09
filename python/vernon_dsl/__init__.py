@@ -7,7 +7,7 @@ input module. These Python objects exist for editor completion and type syntax.
 from importlib import import_module
 from typing import TYPE_CHECKING, Annotated, Any
 
-from . import _formats, ad
+from . import _formats, ad, tensor
 from ._formats import *  # noqa: F403
 from ._texture_format import TextureFormat
 from .compiler import Compiler, compile_file, compile_source
@@ -33,11 +33,14 @@ from .intrinsics import (
     acos,
     all,
     any,
+    asin,
+    atan,
     atan2,
     atomic_add,
     atomic_exchange,
     atomic_max,
     atomic_min,
+    ceil,
     clamp,
     cos,
     cross,
@@ -45,9 +48,12 @@ from .intrinsics import (
     dot,
     exp,
     floor,
+    fma,
     fragment_coord,
     front_facing,
     instance_id,
+    isfinite,
+    isnan,
     log,
     matmul,
     max,
@@ -57,18 +63,35 @@ from .intrinsics import (
     pow,
     reflect,
     resolution,
+    round,
+    rsqrt,
+    scatter,
     select,
+    sign,
     sin,
     sqrt,
+    static,
     storage_barrier,
+    subgroup_add,
+    subgroup_count,
+    subgroup_exclusive_count,
+    subgroup_lane,
+    subgroup_max,
+    subgroup_min,
+    subgroup_shuffle,
+    subgroup_size,
+    tan,
+    tanh,
     texture_load,
     texture_sample,
     texture_sample_bias,
     texture_size,
     texture_store,
+    trunc,
     vertex_id,
     workgroup_barrier,
     workgroup_storage,
+    workgroup_uniform,
 )
 from .types import (
     Feature,
@@ -172,8 +195,6 @@ if TYPE_CHECKING:
         sampler,
         vulkan,
     )
-    from .storage import empty, empty_like, from_values, zeros, zeros_like
-
 _LAZY_MODULES = frozenset({"interop", "storage"})
 _LAZY_PROGRAM_ASSET_EXPORTS = frozenset({"ProgramAssetDeclaration", "load_program", "program_asset"})
 _LAZY_RENDER_EXPORTS = frozenset(
@@ -245,7 +266,6 @@ _LAZY_RUNTIME_EXPORTS = frozenset(
         "vulkan",
     }
 )
-_LAZY_STORAGE_EXPORTS = frozenset({"empty", "empty_like", "from_values", "zeros", "zeros_like"})
 
 
 def __getattr__(name: str) -> Any:
@@ -259,8 +279,6 @@ def __getattr__(name: str) -> Any:
         value = getattr(import_module(".render", __name__), name)
     elif name in _LAZY_RUNTIME_EXPORTS:
         value = getattr(import_module(".runtime", __name__), name)
-    elif name in _LAZY_STORAGE_EXPORTS:
-        value = getattr(import_module(".storage", __name__), name)
     else:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     globals()[name] = value
@@ -286,7 +304,19 @@ __all__ = [
     "acos",
     "all",
     "any",
+    "asin",
+    "atan",
     "atan2",
+    "ceil",
+    "fma",
+    "isfinite",
+    "isnan",
+    "round",
+    "rsqrt",
+    "sign",
+    "tan",
+    "tanh",
+    "trunc",
     "atomic_add",
     "atomic_exchange",
     "atomic_max",
@@ -330,6 +360,14 @@ __all__ = [
     "TextureFormat",
     "StoreOperation",
     "storage_barrier",
+    "subgroup_add",
+    "subgroup_count",
+    "subgroup_exclusive_count",
+    "subgroup_lane",
+    "subgroup_max",
+    "subgroup_min",
+    "subgroup_shuffle",
+    "subgroup_size",
     "Tuple",
     "When",
     "attribute",
@@ -353,8 +391,6 @@ __all__ = [
     "dot",
     "draw",
     "dynamic_state",
-    "empty",
-    "empty_like",
     "enum",
     "dyn",
     "exp",
@@ -368,7 +404,6 @@ __all__ = [
     "metal",
     "fragment",
     "fragment_coord",
-    "from_values",
     "front_facing",
     "graphics_state",
     "func",
@@ -411,12 +446,15 @@ __all__ = [
     "register_external_opengl_context",
     "replace",
     "sampler",
+    "scatter",
     "select",
     "sin",
     "sqrt",
+    "static",
     "storage",
     "struct",
     "target_formats",
+    "tensor",
     "texture_sample",
     "texture_sample_bias",
     "texture_load",
@@ -435,7 +473,6 @@ __all__ = [
     "write",
     "workgroup_storage",
     "workgroup_barrier",
-    "zeros",
-    "zeros_like",
+    "workgroup_uniform",
 ]
 __all__ += _formats.__all__

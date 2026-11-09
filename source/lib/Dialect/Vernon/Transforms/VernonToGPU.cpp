@@ -666,14 +666,15 @@ struct VernonToGPUPass : public PassWrapper<VernonToGPUPass, OperationPass<Modul
 
             // A TensorView's strides are kernel parameters, so every access multiplies by them. On CUDA the body is
             // emitted twice under a uniform branch on whether every innermost stride is 1, and the first copy reads
-            // those strides as the constant 1. Both copies compute the same addresses. Kernels with barriers,
-            // workgroup storage or workgroup reductions keep one copy: their lowering assumes the body is the
-            // function's, and a second copy would reserve the workgroup storage twice.
+            // those strides as the constant 1. Both copies compute the same addresses. Workgroup storage reserved at
+            // the body's top level is reserved once, before the branch. Kernels with barriers, nested workgroup
+            // storage or workgroup reductions keep one copy: their lowering assumes the body is the function's.
             SmallVector<int64_t> unitStrideMembers;
             if (unitStrideVersions && !useSpirvStorage && metadataKernelIndex && metadataSourceIndex) {
                 bool versionable = true;
                 source.walk([&](Operation *operation) {
-                    if (isa<BarrierOp, WorkgroupAllocOp>(operation) ||
+                    if (isa<BarrierOp>(operation) ||
+                        (isa<WorkgroupAllocOp>(operation) && operation->getBlock() != &source.front()) ||
                         (isa<ReduceSumOp>(operation) && operation->hasAttr(kAccumulationStrategyAttrName)))
                         versionable = false;
                 });
@@ -703,12 +704,15 @@ struct VernonToGPUPass : public PassWrapper<VernonToGPUPass, OperationPass<Modul
                         arith::CmpIOp::create(bodyBuilder, source.getLoc(), arith::CmpIPredicate::eq, stride, one);
                     allUnit = allUnit ? arith::AndIOp::create(bodyBuilder, source.getLoc(), allUnit, unit) : unit;
                 }
+                for (Operation &operation : source.front())
+                    if (isa<WorkgroupAllocOp>(operation))
+                        bodyBuilder.clone(operation, mapping);
                 unitStrides = scf::IfOp::create(bodyBuilder, source.getLoc(), allUnit, /*withElseRegion=*/true);
                 for (Region *region : {&unitStrides.getThenRegion(), &unitStrides.getElseRegion()}) {
                     OpBuilder branchBuilder = OpBuilder::atBlockTerminator(&region->front());
                     IRMapping branchMapping = mapping;
                     for (Operation &operation : source.front())
-                        if (!isa<func::ReturnOp>(operation))
+                        if (!isa<func::ReturnOp, WorkgroupAllocOp>(operation))
                             branchBuilder.clone(operation, branchMapping);
                 }
                 gpu::ReturnOp::create(bodyBuilder, source.getLoc());

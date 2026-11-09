@@ -21,6 +21,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/ErrorHandling.h"
 
 #include <limits>
@@ -275,6 +276,8 @@ LogicalResult StoreOp::verify() {
         return emitOpError("cannot store through a read-only TensorView");
     if (getIndices().size() != type.getShape().size())
         return emitOpError("requires one index per TensorView dimension");
+    if (getDistinct() && type.getAddressSpace() != "device")
+        return emitOpError("distinct requires a device TensorView");
     return getValue().getType() == type.getElementType() ? success()
                                                          : emitOpError("value type must match the element type");
 }
@@ -392,6 +395,26 @@ LogicalResult BarrierOp::verify() {
         return emitOpError("barrier ordering must be acquire, release, acquire_release, or sequential");
     if (getScope() != "workgroup" && getScope() != "device")
         return emitOpError("barrier scope must be workgroup or device");
+    return success();
+}
+
+std::optional<SubgroupReduction> mlir::vernon::parseSubgroupReduction(StringRef kind) {
+    return llvm::StringSwitch<std::optional<SubgroupReduction>>(kind)
+        .Case("add", SubgroupReduction::Add)
+        .Case("min", SubgroupReduction::Min)
+        .Case("max", SubgroupReduction::Max)
+        .Case("umin", SubgroupReduction::UMin)
+        .Case("umax", SubgroupReduction::UMax)
+        .Default(std::nullopt);
+}
+
+LogicalResult SubgroupReduceOp::verify() {
+    const std::optional<SubgroupReduction> reduction = parseSubgroupReduction(getKind());
+    if (!reduction)
+        return emitOpError("subgroup reduction kind must be add, min, max, umin, or umax");
+    if ((*reduction == SubgroupReduction::UMin || *reduction == SubgroupReduction::UMax) &&
+        !getValue().getType().isInteger())
+        return emitOpError("unsigned subgroup reductions take integers");
     return success();
 }
 

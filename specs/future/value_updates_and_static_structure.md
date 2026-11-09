@@ -1,8 +1,15 @@
 # Local Value updates and static structure
 
-Status: proposal. Nothing here is current language, compiler, or autodiff
-contract. Accepted parts move into `language/contract.md`,
+Status: proposal. Accepted parts move into `language/contract.md`,
 `language/tensor_view.md`, and `autodiff/contract.md` before implementation.
+Accepted so far, with `.at[...]` kept as the update spelling instead of
+Part A's assignment sugar: the in-place lowering of Part A
+([`../compiler/local_value_lowering.md`](../compiler/local_value_lowering.md)),
+Part B's view loads and constructors
+([`../language/subtensor_values.md`](../language/subtensor_values.md)), and
+Part C's static `range` loops
+([`../language/static_loops.md`](../language/static_loops.md)). The rest is
+not current contract.
 
 ## 0. Problem
 
@@ -30,7 +37,7 @@ categories (Value, Storage, Resource) and keeps Tensor an immutable Value.
 | Part | Feature | Semantic change |
 | --- | --- | --- |
 | A | `a[i, j] = v`, `a.field = v` on local Values | Sugar for rebinding to a functionally updated Value |
-| B | Leading-index and static-slice access on Values and views; `vd.zeros`, `vd.eye`, row construction | New Value operations; view loads of sub-Tensors |
+| B | Leading-index and static-slice access on Values and views; `vd.tensor.zeros`, `vd.tensor.eye`, row construction | New Value operations; view loads of sub-Tensors |
 | C | `vd.static(...)` loops, branches and locals; constant-Value specializations | Explicit compile-time expansion before typing |
 | D | Sparsity | Moved to `sparse_tensors.md` |
 | E | Autodiff | Rules for insert, extract and slice; a replay residual policy for Value code |
@@ -138,8 +145,8 @@ Plus the existing extract op and Struct `with_field`. Lowering guarantees:
 
 ### 3.2 Construction
 
-- `vd.zeros(T, shape)`, `vd.full(T, shape, value)` and `vd.eye(T, n)` are
-  Value constructors with compile-time shapes.
+- `vd.tensor.zeros(T, shape)`, `vd.tensor.full(T, shape, value)` and
+  `vd.tensor.eye(T, n)` are Value constructors with compile-time shapes.
 - `vd.Matrix([r0, r1, ...])` and `vd.Tensor([...])` accept computed Values of
   equal shape as elements, not only literals. The result shape is the outer
   count followed by the element shape.

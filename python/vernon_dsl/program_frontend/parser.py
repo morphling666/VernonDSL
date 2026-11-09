@@ -292,11 +292,11 @@ def _lower_forward_function(
         resource_sources = []
         for result_name in result_names:
             resource_sources.append(str(operand_names.index(result_name)) if result_name in operand_names else "-1")
-        from ..operation_graph import DispatchControlKind
+        from ..operation_graph import DeviceGrid, DispatchControlKind
 
         static_grid: list[int] = []
         grid_controls: list[str] = []
-        for component in node.grid:
+        for component in () if isinstance(node.grid, DeviceGrid) else node.grid:
             if component.kind is DispatchControlKind.STATIC:
                 if component.static_value is None:
                     raise RuntimeError("static dispatch control has no value")
@@ -312,7 +312,7 @@ def _lower_forward_function(
             grid_controls.append(str(next(index for index, argument in enumerate(arguments) if argument.name == ssa)))
         compute_attributes: list[tuple[str, str]] = [
             ("callee", _quoted(node.name)),
-            ("grid", _i64_array(tuple(static_grid))),
+            ("grid", _i64_array(tuple(static_grid) or (1, 1, 1))),
             ("operand_names", _string_array(operand_names)),
             ("result_names", _string_array(result_names)),
             (
@@ -328,6 +328,10 @@ def _lower_forward_function(
         ]
         if any(control != "-1" for control in grid_controls):
             compute_attributes.append(("vernon_program.grid_control_arguments", _i64_array(grid_controls)))
+        if isinstance(node.grid, DeviceGrid):
+            if node.grid.parameter not in operand_names:
+                raise RuntimeError("device workgroup counts are not a Program value of the kernel call")
+            compute_attributes.append(("grid_counts", _quoted(node.grid.parameter)))
         operations.append(
             MlirOperation(
                 node.id,

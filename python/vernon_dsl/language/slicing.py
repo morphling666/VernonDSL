@@ -107,6 +107,9 @@ def _plan_axis(subscript: ast.expr, index: ast.expr | None, extent: int | None) 
             raise SelectionError(subscript, "a dyn axis is selected by an index or a window i:i+n, not as a whole")
         return AxisRange(0, 1, extent)
     if not isinstance(index, ast.Slice):
+        literal = constant_integer(index)
+        if literal is not None and extent is not None and not -extent <= literal < extent:
+            raise SelectionError(index, f"index {literal} is outside an axis of extent {extent}")
         return AxisIndex(index)
     step = 1 if index.step is None else constant_integer(index.step)
     if step is None or step == 0:

@@ -210,6 +210,28 @@ def integer_extremum(emitter: NumericEmitter, minimum: bool, left: Value, right:
     return _select(emitter, picked, left, right)
 
 
+def sign_value(emitter: NumericEmitter, value: Value) -> Value:
+    """1 above zero, -1 below it, else 0, as numpy's sign; a NaN stays NaN. The operand reaches the result only
+    through the NaN select, so the derivative is 0 at every number, zero included."""
+
+    value_type = value.type
+    mask = _mask_type(value_type)
+    zero = _constant(emitter, 0.0 if value_type.is_float else 0, value_type)
+    one = _constant(emitter, 1.0 if value_type.is_float else 1, value_type)
+    if not value_type.is_float:
+        if element_type(value_type).name == "u32":
+            positive = _emit(emitter, "arith.cmpi ugt,", (value, zero), value_type, mask)
+            return _select(emitter, positive, one, zero)
+        positive = _emit(emitter, "arith.cmpi sgt,", (value, zero), value_type, mask)
+        negative = _emit(emitter, "arith.cmpi slt,", (value, zero), value_type, mask)
+        return _select(emitter, positive, one, _select(emitter, negative, _constant(emitter, -1, value_type), zero))
+    positive = _emit(emitter, "arith.cmpf ogt,", (value, zero), value_type, mask)
+    negative = _emit(emitter, "arith.cmpf olt,", (value, zero), value_type, mask)
+    unordered = _emit(emitter, "arith.cmpf uno,", (value, value), value_type, mask)
+    rest = _select(emitter, negative, _constant(emitter, -1.0, value_type), _select(emitter, unordered, value, zero))
+    return _select(emitter, positive, one, rest)
+
+
 def reduce_bool(emitter: NumericEmitter, any_true: bool, value: Value, constant) -> Value:
     """any() or all() of a bool or a bool Tensor."""
 

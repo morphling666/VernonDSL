@@ -10,9 +10,14 @@ class VernonProgram_Op<string mnemonic, list<Trait> traits = []>
 
 def VernonProgram_ComputeOp : VernonProgram_Op<"compute"> {
   let summary = "Invoke a custom compute implementation";
+  let description = [{
+    `grid` holds the static workgroup counts. A dispatch whose counts the
+    device reads when it runs names the operand that holds them in
+    `grid_counts` instead, and its `grid` is [1, 1, 1].
+  }];
   let arguments = (ins Variadic<AnyType>:$arguments, StrAttr:$callee,
                        DenseI64ArrayAttr:$grid, StrArrayAttr:$operand_names,
-                       StrArrayAttr:$result_names);
+                       StrArrayAttr:$result_names, OptionalAttr<StrAttr>:$grid_counts);
   let results = (outs Variadic<AnyType>:$results);
   let hasVerifier = 1;
 }

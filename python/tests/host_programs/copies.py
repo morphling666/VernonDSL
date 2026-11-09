@@ -41,7 +41,7 @@ class Shelf:
         self.names["bb"] = 2
         self.spare.tags.append(5)
         self.indexed[3] = Part()
-        self.heights = vd.zeros(dtype=f32, shape=(count,))
+        self.heights = vd.storage.zeros(dtype=f32, shape=(count,))
         self.heights[0] = 2.5
         return len(self.parts)
 

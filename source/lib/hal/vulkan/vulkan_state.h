@@ -193,6 +193,8 @@ struct DeviceState {
     // multiDrawIndirect and drawIndirectFirstInstance are enabled, which device draw streams need.
     bool multiDrawIndirect{};
     bool shaderBufferFloat32AtomicAdd{};
+    // Compute shaders have the basic, arithmetic, ballot and shuffle subgroup operations.
+    bool computeSubgroups{};
     bool imageCubeArray{};
     bool shaderStorageImageExtendedFormats{};
     // A compressed format family is enabled, and so usable, only where the device has its feature.

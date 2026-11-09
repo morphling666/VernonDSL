@@ -24,6 +24,7 @@ add_mlir_library(
     VernonLowerGPUTensors.cpp
     VernonLowerMulOverflowChecks.cpp
     VernonLowerSynchronization.cpp
+    VernonPromoteLocalTensors.cpp
     VernonAggregateStorage.cpp
     VernonSharedValuePatterns.cpp
     VernonSpecializeKernelConstants.cpp
@@ -58,6 +59,7 @@ add_mlir_library(
     MLIRMathDialect
     MLIRMemRefToLLVM
     MLIRMemRefDialect
+    MLIRNVVMDialect
     MLIRSCFToControlFlow
     MLIRSCFDialect
     MLIRSCFTransforms

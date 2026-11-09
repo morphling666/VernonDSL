@@ -467,7 +467,7 @@ TEST(CpuWorkgroupHelpers, FailHardOutsideActiveWorkgroup) {
     EXPECT_DEATH_IF_SUPPORTED((void)vernonCpuWorkgroupAddress(0, 4, 4, 0), "vernonCpuWorkgroupAddress called outside");
     EXPECT_DEATH_IF_SUPPORTED((void)vernonCpuLaneAddress(0, 4, 4, 0), "vernonCpuLaneAddress called outside");
     EXPECT_DEATH_IF_SUPPORTED(vernonCpuWorkgroupBarrier(0), "vernonCpuWorkgroupBarrier called outside");
-    EXPECT_DEATH_IF_SUPPORTED((void)vernonCpuWorkgroupIsLeader(), "vernonCpuWorkgroupIsLeader called outside");
+    EXPECT_DEATH_IF_SUPPORTED((void)vernonCpuWorkgroupLane(), "vernonCpuWorkgroupLane called outside");
 }
 
 } // namespace

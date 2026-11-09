@@ -6,6 +6,7 @@
 #endif
 
 #include <algorithm>
+#include <cstdio>
 #include <limits>
 #include <utility>
 
@@ -44,6 +45,13 @@ void queryCapabilities(DeviceState &state) {
         SUCCEEDED(factory->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearing, sizeof(tearing))))
         state.tearing = tearing != FALSE;
     release(factory);
+    D3D12_FEATURE_DATA_SHADER_MODEL shaderModel{D3D_SHADER_MODEL_6_0};
+    D3D12_FEATURE_DATA_D3D12_OPTIONS1 options1{};
+    state.waveOperations =
+        SUCCEEDED(state.device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &shaderModel, sizeof(shaderModel))) &&
+        shaderModel.HighestShaderModel >= D3D_SHADER_MODEL_6_0 &&
+        SUCCEEDED(state.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &options1, sizeof(options1))) &&
+        options1.WaveOps;
 }
 
 } // namespace
@@ -229,6 +237,17 @@ void DeviceState::shutdown() {
     submittedValue = 0;
     completedValue = 0;
     lost = false;
+    lostReason.clear();
+}
+
+void DeviceState::markLost() {
+    if (lost)
+        return;
+    lost = true;
+    char reason[96];
+    std::snprintf(reason, sizeof(reason), "the D3D12 device was removed (reason 0x%08lx)",
+                  static_cast<unsigned long>(device->GetDeviceRemovedReason()));
+    lostReason = reason;
 }
 
 bool DeviceState::createMipmapPipelines(std::string &error) {
@@ -380,7 +399,7 @@ bool DeviceState::flushUploads(std::string &error) {
 bool DeviceState::execute(ID3D12CommandList *const *lists, uint32_t count, uint64_t &value, std::string &error) {
     value = 0;
     if (lost) {
-        error = "the D3D12 device was removed";
+        error = lostReason;
         return false;
     }
     if (!flushUploads(error))
@@ -388,7 +407,7 @@ bool DeviceState::execute(ID3D12CommandList *const *lists, uint32_t count, uint6
     queue->ExecuteCommandLists(count, lists);
     value = ++submittedValue;
     if (!check(queue->Signal(fence, value), "ID3D12CommandQueue::Signal", error)) {
-        lost = true;
+        markLost();
         return false;
     }
     return true;
@@ -396,7 +415,7 @@ bool DeviceState::execute(ID3D12CommandList *const *lists, uint32_t count, uint6
 
 bool DeviceState::retire(uint64_t through, std::string &error) {
     if (lost) {
-        error = "the D3D12 device was removed";
+        error = lostReason;
         return false;
     }
     if (through > completedValue && fence->GetCompletedValue() < through) {
@@ -407,8 +426,8 @@ bool DeviceState::retire(uint64_t through, std::string &error) {
     // A removed device reports every fence value as reached.
     const uint64_t reached = fence->GetCompletedValue();
     if (reached == (std::numeric_limits<uint64_t>::max)()) {
-        lost = true;
-        error = "the D3D12 device was removed";
+        markLost();
+        error = lostReason;
         return false;
     }
     completedValue = (std::max)(completedValue, reached);

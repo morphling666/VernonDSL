@@ -52,6 +52,12 @@ def test_committed_outputs_are_current() -> None:
     assert check(SAMPLE / "tally.py", GENERATED) == []
 
 
+def test_c_outputs_turn_clang_format_off() -> None:
+    for path in sorted(GENERATED.glob("*")):
+        if path.suffix in {".h", ".cpp"}:
+            assert path.read_text(encoding="utf-8").splitlines()[1] == "/* clang-format off */", path.name
+
+
 def test_check_reports_drift(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["generate", str(SAMPLE / "tally.py"), "--output-dir", str(tmp_path)]) == 0
     assert main(["check", str(SAMPLE / "tally.py"), "--output-dir", str(tmp_path)]) == 0

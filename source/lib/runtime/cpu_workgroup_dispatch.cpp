@@ -1178,8 +1178,8 @@ extern "C" VERNON_CPU_WORKGROUP_CAPI void vernonCpuWorkgroupBarrier(uint64_t sit
     }
 }
 
-extern "C" VERNON_CPU_WORKGROUP_CAPI bool vernonCpuWorkgroupIsLeader() {
+extern "C" VERNON_CPU_WORKGROUP_CAPI uint64_t vernonCpuWorkgroupLane() {
     if (!vernon::runtime::activeWorkgroup || !vernon::runtime::activeRange)
-        vernon::runtime::failInactiveWorkgroupHelper("vernonCpuWorkgroupIsLeader");
-    return vernon::runtime::activeRange->active_lane == 0;
+        vernon::runtime::failInactiveWorkgroupHelper("vernonCpuWorkgroupLane");
+    return vernon::runtime::activeRange->active_lane;
 }

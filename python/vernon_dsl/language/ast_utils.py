@@ -53,6 +53,21 @@ def dotted_name(node: ast.AST) -> str | None:
     return None
 
 
+# The `vernon_dsl` namespaces whose functions calls name together with their namespace.
+CALL_NAMESPACES = frozenset({"storage", "tensor"})
+
+
+def call_name(callee: ast.AST) -> str:
+    """The name a call resolves by. Calls resolve by spelling, not by the object a module binds, so `vd.dot`,
+    `vernon_dsl.dot` and a bare `dot` are all "dot"; a namespace's function keeps it ("tensor.zeros" for
+    `vd.tensor.zeros`). A function the module defines shadows the intrinsic of its name in every pass."""
+
+    parts = (dotted_name(callee) or "").split(".")
+    if len(parts) >= 2 and parts[-2] in CALL_NAMESPACES:
+        return f"{parts[-2]}.{parts[-1]}"
+    return parts[-1]
+
+
 def decorator_name(node: ast.expr) -> str:
     target = node.func if isinstance(node, ast.Call) else node
     return (dotted_name(target) or "").split(".")[-1]

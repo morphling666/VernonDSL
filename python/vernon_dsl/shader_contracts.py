@@ -85,6 +85,18 @@ GENERATED_INTERFACE_CONTRACTS = {
 
 FRAGMENT_DISCARD_OPERATION = "discard_fragment"
 
+SUBGROUP_REDUCTION_NAMES = frozenset({"subgroup_add", "subgroup_max", "subgroup_min"})
+SUBGROUP_OPERATION_NAMES = frozenset(
+    {
+        *SUBGROUP_REDUCTION_NAMES,
+        "subgroup_count",
+        "subgroup_exclusive_count",
+        "subgroup_lane",
+        "subgroup_shuffle",
+        "subgroup_size",
+    }
+)
+
 ATOMIC_OPERATION_NAMES = frozenset(
     {
         "atomic_add",
@@ -108,7 +120,9 @@ DEVICE_ONLY_OPERATION_NAMES = frozenset(
     {
         *GENERATED_INTERFACE_CONTRACTS,
         *ATOMIC_OPERATION_NAMES,
+        *SUBGROUP_OPERATION_NAMES,
         FRAGMENT_DISCARD_OPERATION,
+        "scatter",
         "storage_barrier",
         "texture_sample",
         "texture_sample_bias",
@@ -117,6 +131,7 @@ DEVICE_ONLY_OPERATION_NAMES = frozenset(
         "texture_size",
         "workgroup_storage",
         "workgroup_barrier",
+        "workgroup_uniform",
     }
 )
 

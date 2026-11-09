@@ -32,6 +32,7 @@ constexpr Enum kUniformBuffer = 0x8A11;
 constexpr Enum kShaderStorageBuffer = 0x90D2;
 constexpr Enum kDrawIndirectBuffer = 0x8F3F;
 constexpr Enum kParameterBuffer = 0x80EE;
+constexpr Enum kDispatchIndirectBuffer = 0x90EE;
 constexpr Enum kMaxUniformBufferBindings = 0x8A2F;
 constexpr Enum kMaxUniformBlockSize = 0x8A30;
 constexpr Enum kMaxComputeUniformBlocks = 0x91BB;
@@ -132,6 +133,12 @@ constexpr Enum kDontCare = 0x1100;
 constexpr Enum kTimestamp = 0x8E28;
 constexpr Enum kQueryResult = 0x8866;
 constexpr Enum kGpuDisjoint = 0x8FBB;
+constexpr Enum kSubgroupSupportedStages = 0x9533;
+constexpr Enum kSubgroupSupportedFeatures = 0x9534;
+constexpr Bitfield kComputeShaderBit = 0x00000020;
+constexpr Bitfield kSubgroupFeatureBasic = 0x00000001;
+constexpr Bitfield kSubgroupFeatureArithmetic = 0x00000004;
+constexpr Bitfield kSubgroupFeatureBallot = 0x00000008;
 
 #if defined(_WIN32)
 #define VERNON_GL_CALL __stdcall
@@ -286,6 +293,7 @@ struct Driver {
     void(VERNON_GL_CALL *multiDrawElementsIndirect)(Enum, Enum, const void *, Size, Size){};
     void(VERNON_GL_CALL *multiDrawElementsIndirectCount)(Enum, Enum, const void *, IntPtr, Size, Size){};
     void(VERNON_GL_CALL *dispatchCompute)(Uint, Uint, Uint){};
+    void(VERNON_GL_CALL *dispatchComputeIndirect)(IntPtr){};
     void(VERNON_GL_CALL *memoryBarrier)(unsigned){};
     void(VERNON_GL_CALL *finish)(){};
     Sync(VERNON_GL_CALL *fenceSync)(Enum, Bitfield) {};

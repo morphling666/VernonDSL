@@ -92,8 +92,13 @@ def Vernon_LoadOp : Vernon_Op<"load"> {
 
 def Vernon_StoreOp : Vernon_Op<"store"> {
   let summary = "Store one element through a ranked TensorView index";
+  let description = [{
+    `distinct` marks a scatter (`vd.scatter`): the author asserts that no two
+    invocations of a launch store to the same element, in place of the
+    compiler's lane-exclusivity proof. It applies to device storage only.
+  }];
   let arguments = (ins AnyType:$value, Vernon_TensorViewType:$storage,
-      Variadic<Index>:$indices);
+      Variadic<Index>:$indices, OptionalAttr<UnitAttr>:$distinct);
   let hasVerifier = 1;
 }
 
@@ -158,6 +163,65 @@ def Vernon_BarrierOp : Vernon_Op<"barrier"> {
   let summary = "Memory and execution barrier";
   let arguments = (ins StrAttr:$ordering, StrAttr:$scope);
   let hasVerifier = 1;
+}
+
+def Vernon_WorkgroupUniformOp : Vernon_Op<"workgroup_uniform", [Pure, AllTypesMatch<["value", "result"]>]> {
+  let summary = "A value every invocation of the workgroup holds alike";
+  let description = [{
+    Returns its operand. The author asserts that every invocation of the
+    workgroup that reaches it holds the same value, so control flow on the
+    result counts as workgroup-uniform when barriers are validated. Target
+    preparation replaces the result with the operand.
+  }];
+  let arguments = (ins AnyType:$value);
+  let results = (outs AnyType:$result);
+}
+
+// The subgroup operations exchange values among the invocations of one subgroup. Like barriers, every
+// invocation of the workgroup reaches each one under workgroup-uniform control flow, so all lanes of every
+// subgroup take part; the collective operations (reduce, shuffle, count) carry no Pure trait so that no transform
+// moves them across control flow.
+def Vernon_SubgroupSizeOp : Vernon_Op<"subgroup_size", [Pure]> {
+  let summary = "The number of invocations in a subgroup";
+  let results = (outs I32:$result);
+}
+
+def Vernon_SubgroupLaneOp : Vernon_Op<"subgroup_lane", [Pure]> {
+  let summary = "The invocation's index within its subgroup";
+  let results = (outs I32:$result);
+}
+
+def Vernon_SubgroupReduceOp : Vernon_Op<"subgroup_reduce", [AllTypesMatch<["value", "result"]>]> {
+  let summary = "Combine a scalar across the invocations of the subgroup";
+  let description = [{
+    `kind` is add, min, max, umin, or umax; the u-prefixed kinds compare
+    integers as unsigned. Every invocation of the subgroup receives the result.
+  }];
+  let arguments = (ins AnyTypeOf<[I32, F32, F64]>:$value, StrAttr:$kind);
+  let results = (outs AnyType:$result);
+  let hasVerifier = 1;
+  let extraClassDeclaration = [{
+    SubgroupReduction getReduction() { return *parseSubgroupReduction(getKind()); }
+  }];
+}
+
+def Vernon_SubgroupShuffleOp : Vernon_Op<"subgroup_shuffle", [AllTypesMatch<["value", "result"]>]> {
+  let summary = "Read a scalar from another invocation of the subgroup";
+  let description = [{
+    Returns `value` as held by the invocation whose subgroup lane is `lane`.
+    A lane outside the subgroup gives an unspecified value.
+  }];
+  let arguments = (ins AnyTypeOf<[I32, F32, F64]>:$value, I32:$lane);
+  let results = (outs AnyType:$result);
+}
+
+def Vernon_SubgroupCountOp : Vernon_Op<"subgroup_count"> {
+  let summary = "Count the invocations of the subgroup whose flag is set";
+  let description = [{
+    With `exclusive`, counts only the invocations at lower subgroup lanes.
+  }];
+  let arguments = (ins I1:$flag, UnitAttr:$exclusive);
+  let results = (outs I32:$result);
 }
 
 def Vernon_DiscardFragmentOp : Vernon_Op<"discard_fragment"> {

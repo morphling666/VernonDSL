@@ -350,6 +350,9 @@ struct ResourceAccess {
 
 struct ComputeOperation {
     ControlComponent workgroups[3];
+    // The compute argument whose u32[3] TensorView the device reads its workgroup counts from, in place of
+    // `workgroups`, when the dispatch runs.
+    std::optional<uint32_t> workgroupCounts;
 };
 
 enum class ExecutionKind {

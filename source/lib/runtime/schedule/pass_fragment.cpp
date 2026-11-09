@@ -1,5 +1,6 @@
 #include "runtime/backend_stage_pipeline.h"
 #include "runtime/capi/program_state.h"
+#include "runtime/pipeline_metadata.h"
 #include "runtime/runtime_state.h"
 #include "runtime/schedule/fragment.h"
 #include "runtime/schedule/pass_plan.h"
@@ -259,16 +260,13 @@ Built graphicsProgramFragment(VernonProgramExecutable &executable, const std::st
             const auto found = slotOfValue.find(control.reference);
             if (found == slotOfValue.end() || control.reference >= source->values.size())
                 return "node '" + node.name + "' takes its grid from no input boundary slot";
-            const std::string &dtype = source->values[control.reference].canonicalType.dtype;
-            const bool signedScalar = dtype == "i32" || dtype == "si32" || dtype == "i64" || dtype == "si64";
-            const bool scalar32 = dtype == "u32" || dtype == "ui32" || dtype == "i32" || dtype == "si32";
-            const bool scalar64 =
-                dtype == "u64" || dtype == "ui64" || dtype == "index" || dtype == "i64" || dtype == "si64";
-            if (!scalar32 && !scalar64)
+            const std::optional<runtime::IntegerScalarType> scalarType =
+                runtime::integerScalarType(source->values[control.reference].canonicalType.dtype);
+            if (!scalarType)
                 return "node '" + node.name + "' takes its grid from a non-integer value";
             grid.argument[axis] = fragment.slots[found->second].offset;
-            grid.scalarBytes[axis] = scalar32 ? 4 : 8;
-            grid.scalarSigned[axis] = signedScalar;
+            grid.scalarBytes[axis] = static_cast<uint8_t>(scalarType->bytes);
+            grid.scalarSigned[axis] = scalarType->isSigned;
         }
         return std::nullopt;
     };
@@ -538,6 +536,15 @@ Built graphicsProgramFragment(VernonProgramExecutable &executable, const std::st
             pass.pass.grid.linearized = controls->dispatchMapping != program::DispatchMapping::StaticGrid;
             if (const std::optional<std::string> failed = gridOf(node, pass.pass.grid))
                 return failBuild(*failed);
+            if (const std::optional<uint32_t> counts = program::computeOperation(node).workgroupCounts) {
+                for (size_t parameter = 0; parameter < resolved->projections.size(); ++parameter) {
+                    const auto &endpoint = resolved->projections[parameter].target.endpoint;
+                    if (endpoint.interfaceKind == "argument" && endpoint.index == *counts)
+                        pass.pass.grid.device = static_cast<uint32_t>(parameter);
+                }
+                if (pass.pass.grid.device == UINT32_MAX || pass.pass.grid.linearized || pass.tape.present())
+                    return failBuild("node '" + node.name + "' takes its workgroup counts from no Stage parameter");
+            }
             // The executor sizes a tape's carriers from the grid before the pass's arguments are planned.
             if (pass.tape.present() && pass.pass.grid.linearized)
                 return failBuild("node '" + node.name + "' keeps an autodiff tape in a dispatch its arguments size");

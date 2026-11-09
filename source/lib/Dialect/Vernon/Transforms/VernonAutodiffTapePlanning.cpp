@@ -602,6 +602,8 @@ FailureOr<VernonAutodiffTapePlan> planAutodiffTape(func::FuncOp function, const 
             indices = store.getIndices();
         else if (auto extract = dyn_cast<tensor::ExtractOp>(operation))
             indices = extract.getIndices();
+        else if (auto insert = dyn_cast<tensor::InsertOp>(operation))
+            indices = insert.getIndices();
         return llvm::all_of(indices, [&](Value index) {
             return succeeded(buildAutodiffRematerializationRecipe(index, function, isAvailableRoot));
         });
@@ -1122,6 +1124,8 @@ FailureOr<VernonAutodiffTapePlan> planAutodiffTape(func::FuncOp function, const 
             indices = store.getIndices();
         else if (auto extract = dyn_cast<tensor::ExtractOp>(activity.operation))
             indices = extract.getIndices();
+        else if (auto insert = dyn_cast<tensor::InsertOp>(activity.operation))
+            indices = insert.getIndices();
         else
             continue;
         std::optional<unsigned> owner = indices.empty() ? std::nullopt : owningRegion(indices.front());

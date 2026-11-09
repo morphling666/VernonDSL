@@ -21,6 +21,7 @@ from .monomorphize import infer_and_monomorphize_helpers
 from .parameter_paths import split_parameter_path
 from .params import flatten_params
 from .request import FrontendCompileRequest, FrontendCompileResult
+from .scatter import rewrite_scatters
 from .specialization import specialize_frontend_module
 from .type_parser import AnnotatedType, TypeParser
 
@@ -79,6 +80,7 @@ class Compiler:
         strip_docstrings(module)
         module = normalize_struct_methods(module, filename)
         context = ModuleContext(filename, runtime_entry=runtime_entry)
+        module = rewrite_scatters(module, context.error)
         module = flatten_params(module, context.error)
         self._collect_struct_names(module, context)
         type_parser = TypeParser(context)

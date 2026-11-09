@@ -229,7 +229,7 @@ class ComputeGeneratedVertices(vd.Module):
         draw: vd.DrawCommand,
         dynamic_state: vd.DynamicState,
     ) -> Any:
-        vertices = vd.empty(dtype=vd.f32, shape=(3, 2))
+        vertices = vd.storage.empty(dtype=vd.f32, shape=(3, 2))
         generate_vertices(vertices, grid=(3, 1, 1))
         managed_pipeline(
             vertices=vertices,
@@ -261,7 +261,7 @@ class GraphicsComputeGraphics(vd.Module):
             dynamic_state=dynamic_state,
         )
         color = vd.color_output(render_pass)
-        marker = vd.zeros(dtype=vd.f32, shape=(1,))
+        marker = vd.storage.zeros(dtype=vd.f32, shape=(1,))
         touch_color_attachment(color, marker, grid=(1, 1, 1))
         managed_pipeline(
             vertices=vertices,

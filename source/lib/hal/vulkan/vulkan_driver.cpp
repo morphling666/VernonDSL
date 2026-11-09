@@ -106,6 +106,7 @@ bool Driver::loadInstance(VkInstance instance) {
     VERNON_LOAD_VULKAN_INSTANCE(getPhysicalDeviceFormatProperties, "vkGetPhysicalDeviceFormatProperties");
     VERNON_LOAD_VULKAN_INSTANCE(getPhysicalDeviceImageFormatProperties, "vkGetPhysicalDeviceImageFormatProperties");
     VERNON_LOAD_VULKAN_INSTANCE(getPhysicalDeviceFeatures2, "vkGetPhysicalDeviceFeatures2");
+    VERNON_LOAD_VULKAN_INSTANCE(getPhysicalDeviceProperties2, "vkGetPhysicalDeviceProperties2");
     VERNON_LOAD_VULKAN_INSTANCE(enumerateDeviceExtensionProperties, "vkEnumerateDeviceExtensionProperties");
     VERNON_LOAD_VULKAN_INSTANCE(createDevice, "vkCreateDevice");
     VERNON_LOAD_VULKAN_INSTANCE(getDeviceProcAddr, "vkGetDeviceProcAddr");

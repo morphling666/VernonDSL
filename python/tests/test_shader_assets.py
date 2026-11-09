@@ -620,7 +620,7 @@ class Square(vd.Module):
         self,
         source: vd.TensorView[vd.f32, (1,), vd.read],
     ) -> vd.TensorStorage:
-        output = vd.empty_like(source)
+        output = vd.storage.empty_like(source)
         square(source, output)
         return output
 
@@ -1265,7 +1265,7 @@ class Square(vd.Module):
         self,
         source: vd.TensorView[vd.f32, (1,), vd.read],
     ) -> vd.TensorStorage:
-        output = vd.empty_like(source)
+        output = vd.storage.empty_like(source)
         square(source, output)
         return output
 
@@ -1524,7 +1524,7 @@ class Square(vd.Module):
         self,
         source: vd.TensorView[vd.f32, (1,), vd.read],
     ) -> vd.TensorStorage:
-        output = vd.empty_like(source)
+        output = vd.storage.empty_like(source)
         square(source, output)
         return output
 
@@ -1768,6 +1768,11 @@ asset = vd.program_asset(
                 root / "python" / "tests" / "loop_struct_shader.py",
                 "layered_asset",
                 {"vertex", "fragment"},
+            ),
+            (
+                root / "python" / "tests" / "loop_struct_shader.py",
+                "branch_matrix_asset",
+                {"compute"},
             ),
             (
                 root / "python" / "tests" / "program_asset_fixture.py",

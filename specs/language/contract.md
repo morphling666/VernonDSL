@@ -92,6 +92,11 @@ sequence literal. The v3 `vec`, `mat`, `vec*`, and `mat*` spellings are removed.
 `Array` is removed. `Tensor[T, (N,)]` is the fixed-size homogeneous sequence
 Value.
 
+In device code, `vd.tensor.zeros(T, shape)`, `vd.tensor.full(T, shape, value)` and
+`vd.tensor.eye(T, n)` construct Tensor Values with compile-time shapes, and `k`
+leading indices into a rank-`r` TensorView load or store the Tensor over its
+`r - k` trailing static axes ([`subtensor_values.md`](subtensor_values.md)).
+
 ### 2.3 Tuple and Struct
 
 `Tuple[T0, ..., Tn]` is a structural anonymous product Value. Tuples support
@@ -135,16 +140,18 @@ pose = vd.replace(pose, scale=2.0)
   one `construct`; a window's extracts use the clamped start (`arith.cmpi`
   and `arith.select` on `index`, so no `minsi`/`maxsi` is needed on any
   target), and a signed dynamic index wraps by a select on `index < 0`.
-- `.at` lowers to `tensor.extract` of every element and one `construct`. A
-  dynamic index covers position `p` when it wraps to `p`; a window covers `p`
-  from each start that puts `p` inside it, and the block element is chosen
-  by a select chain over those starts. This is O(N) in the element count
-  (times the window length for windows), which suits the small Tensors held
-  in registers. A dedicated insert operation can replace it later without a
-  language change; it is deferred because an op with dynamic indices needs
-  its own reverse-mode rule and tape handling, while these ops already have
-  them. Autodiff follows the `construct` rule and the `arith.select` rule,
-  which sends the cotangent to the chosen operand.
+- `.at` with one index per axis lowers to `tensor.insert` (`.add` reads the
+  element first). A Tensor updated or read at a dynamic index is held in a
+  per-invocation private array when every update consumes the latest version,
+  so an update or read costs O(1)
+  ([`../compiler/local_value_lowering.md`](../compiler/local_value_lowering.md)).
+  A dynamic read out of range yields an unspecified element of the Tensor.
+- `.at` with slices or windows lowers to `tensor.extract` of every element
+  and one `construct`. A window covers `p` from each start that puts `p`
+  inside it, and the block element is chosen by a select chain over those
+  starts. Autodiff follows the `construct` rule and the `arith.select` rule,
+  which sends the cotangent to the chosen operand; `tensor.insert` has its
+  own linear rule.
 - The reverse pass rematerializes `index` values rather than taping them,
   since `index` has no Value ABI layout. A dynamic index has a recomputation
   budget of 32 ops instead of 8, which covers a wrapped and clamped window
@@ -462,6 +469,41 @@ Read/write effects include projected regions where statically known, and an
 atomic read-modify-write also marks its owner writable for runtime
 synchronization. Unknown overlap is conservatively aliasing.
 
+`scatter(storage, index, value)` is a statement intrinsic: `storage[index] =
+value` on device `TensorView` storage, at an index the ownership proof of
+[`compiler/invocation_index_ownership.md`](../compiler/invocation_index_ownership.md)
+cannot establish, such as a destination taken from a scan or a sort. The
+author asserts that no two invocations of one launch store to the same
+element; when two do, the element holds one of the stored values, and which
+one is unspecified. Indexing follows ordinary stores, one index or a tuple
+with one per dimension. It has no value, rejects workgroup storage (whose
+lanes can be proven or use atomics), and fixes no grid axis of the dispatch
+contract. A read of a scattered element by another lane after a workgroup
+barrier is still rejected as unproven communication. Its effects,
+autodiff and lowering are those of the ordinary store; in the IR it is
+`vernon.store` with the `distinct` unit attribute. The assertion is checked
+by running `vernon_dsl.lib.Distinct` over the indices
+([`device_library.md`](device_library.md)), which counts collisions.
+
+`subgroup_size`, `subgroup_lane`, `subgroup_add`, `subgroup_min`,
+`subgroup_max`, `subgroup_shuffle`, `subgroup_count` and
+`subgroup_exclusive_count` exchange values within a subgroup of a compute
+workgroup. The collective ones are reached under workgroup-uniform control
+flow, like `workgroup_barrier()`, in workgroups of a multiple of 32
+invocations; their results are not workgroup-uniform. Types, rules and
+lowering are in [`subgroups.md`](subgroups.md).
+
+`workgroup_uniform(x)` returns the scalar `x` and asserts that every
+invocation of the workgroup holds the same value, so a value loaded from
+storage, such as a total read back from workgroup storage after a barrier,
+may bound a loop or branch that contains barriers or collective subgroup
+operations. It is valid in compute entries only and takes one scalar. The
+assertion is not checked: a value that differs between invocations makes
+the barriers it controls undefined. Without it, validation counts any value
+loaded from storage or computed from a lane id as lane-varying
+([`tensor_view.md`](tensor_view.md) section 7). In the IR it is
+`vernon.workgroup_uniform`.
+
 Every compute entry carries a compiler-derived `vernon.dispatch_contract`.
 Its `unit_grid_axes` and `requires_unit_workgroup` constraints are residual
 conditions of the ordinary-write injectivity proof. The lemmas (affine
@@ -513,6 +555,12 @@ are not shader-language semantics.
   are deterministic.
 - Unreachable helpers are pruned. Unreachable generic bodies have no
   diagnostic obligation.
+- Calls resolve by name: `vd.dot`, `vernon_dsl.dot` and a bare `dot` all name
+  the `dot` intrinsic, and the `vd.tensor` and `vd.storage` constructors keep
+  their namespace (`vd.tensor.zeros`). A function the module defines shadows
+  the intrinsic of its name; calling the shadowed intrinsic by its qualified
+  name is an error ("this module's function 'dot' shadows 'vd.dot'"), since
+  Python mode would run the intrinsic there.
 
 At a direct compute boundary, a `Tensor` parameter is a snapshotted immutable
 Value and accepts a compatible NumPy array or immutable host Tensor Value. It
@@ -654,6 +702,12 @@ branch is static:
 
 A module referenced only from a discarded branch is still loaded and recorded
 as a dependency. Any other use of a scalar specialization is a typed constant.
+
+`for k in vd.static(range(...))` is a compile-time loop: its bounds must be
+compile-time expressions, which may also name enclosing static loop
+variables, and it is expanded in the same pass, each copy of the body seeing
+`k` as an integer literal. Its rules and diagnostics are in
+[`static_loops.md`](static_loops.md).
 
 ### 6.3 Conditional parameters
 
@@ -855,9 +909,13 @@ Struct fields, `.shape` on rank-one-or-greater Tensor/TensorView values, and
 rank-one Tensor swizzles over `xyzw`/`rgba`; color aliases canonicalize to the
 corresponding positional mask.
 
-The portable floating-point math surface includes `sin`, `cos`, `acos`,
-`atan2`, `exp`, `log`, `sqrt`, `floor`, `abs`, `min`, `max`, `pow`, and
-`clamp`, plus vector `dot`, `cross`, `norm`, `normalize`, and `reflect`.
+The portable floating-point math surface includes `sin`, `cos`, `tan`,
+`acos`, `asin`, `atan`, `atan2`, `tanh`, `exp`, `log`, `sqrt`, `rsqrt`,
+`floor`, `ceil`, `round`, `trunc`, `sign`, `fma`, `abs`, `min`, `max`, `pow`,
+`clamp`, `isnan`, and `isfinite`, plus vector `dot`, `cross`, `norm`,
+`normalize`, and `reflect`. Their semantics, including `round` rounding half
+to even and `sign` keeping NaN, are in
+[math_intrinsics.md](math_intrinsics.md).
 `atan2(y, x)` follows the conventional quadrant-aware argument order.
 `min(a, b)` is `a if a < b else b`, `max(a, b)` is `a if a > b else b`, and
 `clamp(x, low, high)` is `min(max(x, low), high)`. So a NaN in either operand,

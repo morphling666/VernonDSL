@@ -25,8 +25,6 @@ namespace mlir::vernon {
 namespace {
 
 constexpr int64_t kRegisterTensorElementLimit = 16;
-constexpr int64_t kSpirvVectorElementLimit = 4;
-
 std::optional<unsigned> spirvCompositeElementCount(Type type) {
     if (auto vector = dyn_cast<VectorType>(type))
         return static_cast<unsigned>(vector.getNumElements());
@@ -159,12 +157,36 @@ struct GpuTensorShapeIntrinsicPattern final : OpConversionPattern<IntrinsicOp> {
     LogicalResult matchAndRewrite(IntrinsicOp op, OpAdaptor adaptor,
                                   ConversionPatternRewriter &rewriter) const override {
         StringRef name = op.getName();
-        if (name != "broadcast" && name != "matmul")
+        if (name != "broadcast" && name != "matmul" && name != "dot")
             return failure();
         Type resultType = getTypeConverter()->convertType(op.getResult().getType());
         if (!resultType)
             return failure();
         Location location = op.getLoc();
+        if (name == "dot") {
+            // Vector operands take the shared value pattern; this one reduces Tensors lowered to arrays.
+            auto operandType = dyn_cast<RankedTensorType>(op.getOperand(0).getType());
+            if (!operandType || !operandType.hasStaticShape() || adaptor.getOperands().size() != 2 ||
+                isa<VectorType>(adaptor.getOperands()[0].getType()))
+                return failure();
+            Type elementType = operandType.getElementType();
+            const bool floating = isa<FloatType>(elementType);
+            Value sum =
+                arith::ConstantOp::create(rewriter, location, cast<TypedAttr>(rewriter.getZeroAttr(elementType)));
+            for (int64_t index = 0; index < operandType.getNumElements(); ++index) {
+                Value lhs = extractFlatTensorElement(location, adaptor.getOperands()[0], index, useSpirv, rewriter);
+                Value rhs = extractFlatTensorElement(location, adaptor.getOperands()[1], index, useSpirv, rewriter);
+                if (floating) {
+                    sum = arith::AddFOp::create(rewriter, location, sum,
+                                                arith::MulFOp::create(rewriter, location, lhs, rhs));
+                } else {
+                    sum = arith::AddIOp::create(rewriter, location, sum,
+                                                arith::MulIOp::create(rewriter, location, lhs, rhs));
+                }
+            }
+            rewriter.replaceOp(op, sum);
+            return success();
+        }
         SmallVector<Value> elements;
         if (name == "broadcast") {
             auto sourceType = dyn_cast<RankedTensorType>(op.getOperand(0).getType());
@@ -636,7 +658,7 @@ struct VernonLowerGPUTensorsPass final : PassWrapper<VernonLowerGPUTensorsPass, 
                 // register tensors must remain composites even when another
                 // GPU backend could represent them as one register vector.
                 if (tensor.getRank() != 0 && tensor.getNumElements() >= 2 &&
-                    tensor.getNumElements() <= kSpirvVectorElementLimit)
+                    tensor.getNumElements() <= kNativeVectorElementLimit)
                     return VectorType::get({tensor.getNumElements()}, tensor.getElementType());
                 const unsigned stride = std::max<unsigned>(tensor.getElementType().getIntOrFloatBitWidth() / 8, 1);
                 return spirv::ArrayType::get(tensor.getElementType(), static_cast<unsigned>(tensor.getNumElements()),

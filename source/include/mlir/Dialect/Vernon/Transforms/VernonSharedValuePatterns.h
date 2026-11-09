@@ -27,8 +27,11 @@ void addVernonElementwisePatterns(RewritePatternSet &patterns, Arguments &&...ar
                  Pattern<arith::CmpFOp>, Pattern<arith::CmpIOp>, Pattern<arith::SelectOp>, Pattern<arith::BitcastOp>,
                  Pattern<arith::SIToFPOp>, Pattern<arith::UIToFPOp>, Pattern<arith::FPToSIOp>, Pattern<arith::FPToUIOp>,
                  Pattern<arith::ExtFOp>, Pattern<arith::TruncFOp>, Pattern<math::AbsFOp>, Pattern<math::AbsIOp>,
-                 Pattern<math::AcosOp>, Pattern<math::Atan2Op>, Pattern<math::CosOp>, Pattern<math::ExpOp>,
-                 Pattern<math::FloorOp>, Pattern<math::LogOp>, Pattern<math::SinOp>, Pattern<math::SqrtOp>>(
+                 Pattern<math::AcosOp>, Pattern<math::AsinOp>, Pattern<math::AtanOp>, Pattern<math::Atan2Op>,
+                 Pattern<math::CosOp>, Pattern<math::TanOp>, Pattern<math::TanhOp>, Pattern<math::ExpOp>,
+                 Pattern<math::FloorOp>, Pattern<math::CeilOp>, Pattern<math::RoundEvenOp>, Pattern<math::TruncOp>,
+                 Pattern<math::FmaOp>, Pattern<math::LogOp>, Pattern<math::SinOp>, Pattern<math::SqrtOp>,
+                 Pattern<math::RsqrtOp>, Pattern<math::IsNaNOp>, Pattern<math::IsFiniteOp>>(
         std::forward<Arguments>(arguments)...);
 }
 

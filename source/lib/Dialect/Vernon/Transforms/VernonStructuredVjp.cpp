@@ -346,7 +346,9 @@ FailureOr<ResidualRootLayout> buildStaticRootLayout(const VernonAutodiffTapePlan
             return failure();
         result.invocationLeafOffsets.push_back(*offset);
     }
-    result.stride = assignment.peakBytesByDomain[static_cast<size_t>(AdMemoryDomain::PersistentResidual)];
+    // A narrow last residual (an i1 mask after f32 values) leaves the peak short of the record alignment.
+    result.stride = llvm::alignTo(assignment.peakBytesByDomain[static_cast<size_t>(AdMemoryDomain::PersistentResidual)],
+                                  result.alignment);
     return result.stride <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())
                ? FailureOr<ResidualRootLayout>(std::move(result))
                : FailureOr<ResidualRootLayout>(failure());
@@ -1237,6 +1239,25 @@ private:
         return success();
     }
 
+    LogicalResult reverseTensorInsert(tensor::InsertOp insert, OpBuilder &builder, AdjointMap &adjoints) {
+        Value seed = adjoints.lookup({insert.getResult(), 0});
+        if (!seed)
+            return success();
+        SmallVector<Value> indices;
+        for (Value index : insert.getIndices()) {
+            FailureOr<Value> materialized = materializePrimal(index, builder);
+            if (failed(materialized))
+                return insert.emitError("cannot materialize a dynamic Tensor index in reverse");
+            indices.push_back(*materialized);
+        }
+        SmallVector<Value> contributions;
+        if (failed(buildTensorInsertVjp(builder, insert.getLoc(), seed, indices, contributions)))
+            return insert.emitError("tensor.insert VJP requires a static floating-point Tensor");
+        accumulate(builder, insert.getLoc(), adjoints, insert.getScalar(), 0, contributions[0]);
+        accumulate(builder, insert.getLoc(), adjoints, insert.getDest(), 0, contributions[1]);
+        return success();
+    }
+
     LogicalResult reverseStore(StoreOp store, OpBuilder &builder, AdjointMap &adjoints) {
         SmallVector<Value> indices;
         for (Value index : store.getIndices()) {
@@ -1475,6 +1496,11 @@ private:
             }
             if (auto extract = dyn_cast<tensor::ExtractOp>(operation)) {
                 if (failed(reverseTensorExtract(extract, builder, adjoints)))
+                    return failure();
+                continue;
+            }
+            if (auto insert = dyn_cast<tensor::InsertOp>(operation)) {
+                if (failed(reverseTensorInsert(insert, builder, adjoints)))
                     return failure();
                 continue;
             }

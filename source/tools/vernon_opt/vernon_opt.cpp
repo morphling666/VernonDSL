@@ -20,6 +20,8 @@
 #include "mlir/Dialect/Vernon/Transforms/VernonLowerGPUAutodiff.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonLowerGPUTensors.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonLowerMulOverflowChecks.h"
+#include "mlir/Dialect/Vernon/Transforms/VernonLowerSynchronization.h"
+#include "mlir/Dialect/Vernon/Transforms/VernonPromoteLocalTensors.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonStructuredVjp.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonToGPU.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonToSpirv.h"
@@ -93,14 +95,17 @@ int main(int argc, char **argv) {
     vernon::registerVernonLowerCPUABIPass();
     vernon::registerVernonLowerCPUTensorsPass();
     vernon::registerVernonLowerCPUResourcesPass();
+    vernon::registerVernonLowerCPUSynchronizationPass();
     vernon::registerVernonCpuPassPipeline();
     vernon::registerVernonConvertGPUToSPIRVPass();
     vernon::registerVernonDecorateNonWritableStoragePass();
     vernon::registerVernonLowerCUDAMathPass();
     vernon::registerVernonLowerGPUAutodiffPass();
+    vernon::registerVernonLowerGPUSynchronizationPass();
     vernon::registerVernonLowerGPUTensorsPass();
     vernon::registerVernonLowerMulOverflowChecksPass();
     vernon::registerVernonExpandFloorCeilDivisionPass();
+    vernon::registerVernonPromoteLocalTensorsPass();
     vernon::registerVernonToGPUPass();
     vernon::registerVernonToSPIRVPass();
     vernon::program::registerVernonProgramBuildExecutablePass();

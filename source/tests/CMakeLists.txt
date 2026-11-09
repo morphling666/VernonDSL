@@ -180,6 +180,7 @@ if(TARGET VernonRuntime)
     add_executable(
         VernonRuntimeTests
         runtime/compute_launch_planner_test.cpp
+        runtime/device_counts_test.cpp
         runtime/dirty_range_set_test.cpp
         runtime/graphics_invocation_planner_test.cpp
         runtime/hal_resources_test.cpp

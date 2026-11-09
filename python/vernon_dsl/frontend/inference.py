@@ -9,6 +9,7 @@ from dataclasses import replace
 from ..diagnostics import copy_location, fix_missing_locations
 from ..language.ast_utils import (
     assigned_names,
+    call_name,
     decorator_name,
     dotted_name,
     rectangular_literal,
@@ -20,16 +21,18 @@ from ..language.slicing import (
     AxisSelection,
     AxisWindow,
     SelectionError,
-    constant_integer,
     is_slicing,
     plan_selection,
     selection_shape,
 )
 from ..language.stage_registry import ENTRY_DECORATOR_STAGES, ENTRY_DECORATORS, GRAPHICS_STAGES
+from ..language.syntax import STORAGE_CREATIONS, VALUE_CONSTRUCTORS
 from ..shader_contracts import (
     ATOMIC_OPERATION_NAMES,
     FRAGMENT_DISCARD_OPERATION,
     GENERATED_INTERFACE_CONTRACTS,
+    SUBGROUP_OPERATION_NAMES,
+    SUBGROUP_REDUCTION_NAMES,
     TypeContract,
     resource_stage_error,
     texture_bias_sampling_contract,
@@ -86,6 +89,27 @@ ParseType = Callable[[ast.AST], ConcreteType]
 ParseInterface = Callable[[ast.AST], tuple[InterfaceMetadata, ...]]
 Error = Callable[[ast.AST, str], Exception]
 
+_COUNTS = {1: "one", 2: "two", 3: "three"}
+# Each math intrinsic's operand count, whether its operands are floating-point (else any number), and what they are:
+# "argument(s)" take scalars or Tensors, the others Tensors only. The operands share one type.
+_MATH_SIGNATURES: dict[str, tuple[int, bool, str]] = {
+    **dict.fromkeys(
+        ("sin", "cos", "tan", "asin", "acos", "atan", "tanh", "exp", "log", "sqrt", "rsqrt"),
+        (1, True, "argument"),
+    ),
+    **dict.fromkeys(("floor", "ceil", "round", "trunc"), (1, True, "argument")),
+    **dict.fromkeys(("abs", "sign"), (1, False, "argument")),
+    **dict.fromkeys(("atan2", "pow"), (2, True, "arguments")),
+    **dict.fromkeys(("min", "max"), (2, False, "arguments")),
+    "fma": (3, True, "arguments"),
+    "clamp": (3, False, "arguments"),
+    "normalize": (1, True, "Tensor"),
+    "norm": (1, True, "Tensor"),
+    "reflect": (2, True, "Tensors"),
+    "dot": (2, False, "Tensors"),
+    "cross": (2, False, "three-component vectors"),
+}
+
 
 def _scalar(name: str) -> ConcreteType:
     return scalar(name)
@@ -95,7 +119,7 @@ def _is_fragment_discard(statement: ast.stmt) -> bool:
     return (
         isinstance(statement, ast.Expr)
         and isinstance(statement.value, ast.Call)
-        and (dotted_name(statement.value.func) or "").split(".")[-1] == FRAGMENT_DISCARD_OPERATION
+        and call_name(statement.value.func) == FRAGMENT_DISCARD_OPERATION
     )
 
 
@@ -394,22 +418,13 @@ class _Inference:
     def _reachable_instance_symbols(self, roots: list[ast.FunctionDef]) -> set[str]:
         by_symbol = {instance.name: instance for instance in self.instances.values()}
         reachable: set[str] = set()
-        pending = [
-            (dotted_name(node.func) or "").split(".")[-1]
-            for root in roots
-            for node in ast.walk(root)
-            if isinstance(node, ast.Call)
-        ]
+        pending = [call_name(node.func) for root in roots for node in ast.walk(root) if isinstance(node, ast.Call)]
         while pending:
             symbol = pending.pop()
             if symbol in reachable or symbol not in by_symbol:
                 continue
             reachable.add(symbol)
-            pending.extend(
-                (dotted_name(node.func) or "").split(".")[-1]
-                for node in ast.walk(by_symbol[symbol])
-                if isinstance(node, ast.Call)
-            )
+            pending.extend(call_name(node.func) for node in ast.walk(by_symbol[symbol]) if isinstance(node, ast.Call))
         return reachable
 
     def _build_typed_functions(self) -> tuple[TypedFunctionInstance, ...]:
@@ -646,7 +661,7 @@ class _Inference:
                 if (
                     left.kind is StorageEffectKind.WRITE or right.kind is StorageEffectKind.WRITE
                 ) and left.region.overlaps(right.region):
-                    name = (dotted_name(call.func) or "").split(".")[-1]
+                    name = call_name(call.func)
                     raise self.error(call, f"helper call '{name}' has incompatible aliased Storage effects")
 
     def _typed_statement(
@@ -772,10 +787,13 @@ class _Inference:
                 )
             if parameter is None or parameter.type.kind != "tensor_view":
                 return None
+            shape = parameter.type.arguments[1]
+            indices = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+            partial = isinstance(shape, tuple) and len(indices) < len(shape)
             return StorageEffect(
                 kind,
                 StorageOwner(StorageOwnerKind.PARAMETER, parameter.name),
-                cls._storage_region(node),
+                StorageRegion(StorageRegionKind.UNKNOWN) if partial else cls._storage_region(node),
             )
 
         augmented_target = statement.target if isinstance(statement, ast.AugAssign) else None
@@ -1015,6 +1033,8 @@ class _Inference:
             parameter = parameters.get(target.value.id)
             if parameter is not None:
                 element = parameter.type.arguments[0]
+                if parameter.type.kind == "tensor_view":
+                    element = self._view_subtensor_type(target, parameter.type) or element
                 assert isinstance(element, ConcreteType)
                 return (
                     LValue(
@@ -1130,9 +1150,12 @@ class _Inference:
                         raise self.error(statement.targets[0].slice, "a list takes one index")
                     if target_type.kind == "tensor_view" and target_type.arguments[2] == "read":
                         raise self.error(statement.targets[0], "cannot assign through a read-only TensorView")
-                    expected = target_type.arguments[0]
+                    block = self._view_subtensor_type(statement.targets[0], target_type)
+                    expected = target_type.arguments[0] if block is None else block
                     assert isinstance(expected, ConcreteType)
-                    if not can_convert(value_type, expected):
+                    if block is not None:
+                        self._require_block(statement.value, value_type, block, "store")
+                    elif not can_convert(value_type, expected):
                         raise self.error(statement.value, f"cannot store {describe(value_type)} as {expected.spelling}")
                 elif self.host and len(statement.targets) == 1 and isinstance(statement.targets[0], ast.Attribute):
                     # Which fields are writable places is a Host rule; the Host validator checks it.
@@ -1253,6 +1276,15 @@ class _Inference:
                     assert isinstance(element, ConcreteType)
                     range_type = element
                 elif not is_range:
+                    if (
+                        isinstance(statement.iter, ast.Call)
+                        and call_name(statement.iter.func) == "static"
+                        and "static" not in self.functions
+                    ):
+                        raise self.error(
+                            statement.iter,
+                            "vd.static loops expand when a module is loaded; compile the file, not a source string",
+                        )
                     raise self.error(
                         statement.iter,
                         "for loops require range(stop), range(start, stop), or range(start, stop, step)"
@@ -1571,7 +1603,8 @@ class _Inference:
             if isinstance(value_type, ConcreteType) and value_type.kind == "tensor":
                 indices = list(node.slice.elts) if isinstance(node.slice, ast.Tuple) else [node.slice]
                 rank = len(value_type.arguments) - 1
-                if is_slicing(indices, rank) or len(indices) > rank:
+                scalar = isinstance(value_type.arguments[0], ConcreteType) and value_type.arguments[0].kind == "scalar"
+                if scalar or is_slicing(indices, rank) or len(indices) > rank:
                     return self._selection_type(node, indices, value_type, environment)
             self._infer_indices(node.slice, environment)
             if (
@@ -1580,6 +1613,10 @@ class _Inference:
                 and value_type.arguments[2] == "write"
             ):
                 raise self.error(node, "cannot load through a write-only TensorView")
+            if isinstance(value_type, ConcreteType) and value_type.kind == "tensor_view":
+                block = self._view_subtensor_type(node, value_type)
+                if block is not None:
+                    return block
             if isinstance(value_type, ConcreteType) and value_type.kind in {"tensor", "tensor_view", "list"}:
                 if value_type.kind == "list" and isinstance(node.slice, ast.Tuple):
                     raise self.error(node.slice, "a list takes one index")
@@ -1624,6 +1661,54 @@ class _Inference:
         if isinstance(node, ast.Call):
             return self._call(node, environment)
         raise self.error(node, f"cannot infer expression syntax: {type(node).__name__}")
+
+    def _value_constructor(self, node: ast.Call, environment: dict[str, InferenceType], name: str) -> ConcreteType:
+        """The Tensor of `vd.tensor.zeros(T, shape)`, `vd.tensor.full(T, shape, value)` or `vd.tensor.eye(T, n)`."""
+
+        arity, spelling = VALUE_CONSTRUCTORS[name]
+        if len(node.args) != arity or node.keywords:
+            raise self.error(node, f"a Tensor constructor is spelled vd.{spelling}")
+        name = f"vd.{name}"
+        element = self.parse_type(node.args[0])
+        if element.kind != "scalar":
+            raise self.error(node.args[0], f"{name} needs a scalar element type; {element.spelling} is not one")
+
+        def extent(item: ast.expr) -> int:
+            if not isinstance(item, ast.Constant) or type(item.value) is not int or item.value <= 0:
+                raise self.error(item, f"{name} extents must be positive compile-time integers")
+            return item.value
+
+        if name == "vd.tensor.eye":
+            size = extent(node.args[1])
+            return ConcreteType("tensor", "Tensor", (element, size, size))
+        shape_node = node.args[1]
+        items = shape_node.elts if isinstance(shape_node, ast.Tuple) else [shape_node]
+        shape = tuple(extent(item) for item in items)
+        if name == "vd.tensor.full":
+            value = self._expression(node.args[2], environment)
+            if not can_convert(value, element):
+                raise self.error(node.args[2], f"cannot fill a Tensor of {element.spelling} with {describe(value)}")
+            self._constrain_literal(node.args[2], element)
+        return ConcreteType("tensor", "Tensor", (element, *shape))
+
+    def _view_subtensor_type(self, node: ast.Subscript, view: ConcreteType) -> ConcreteType | None:
+        """The Tensor that `k` leading indices into a rank-`r` TensorView select, over its `r - k` trailing axes; None
+        when `node` indexes every axis."""
+
+        shape = view.arguments[1] if len(view.arguments) > 1 else None
+        indices = list(node.slice.elts) if isinstance(node.slice, ast.Tuple) else [node.slice]
+        if not isinstance(shape, tuple) or len(indices) >= len(shape):
+            return None
+        if any(isinstance(index, (ast.Slice, ast.Starred)) for index in indices):
+            raise self.error(node.slice, "a TensorView takes integer indices; slice it on the host with view(...)")
+        trailing = shape[len(indices) :]
+        if not all(isinstance(extent, int) and extent > 0 for extent in trailing):
+            raise self.error(node, "a sub-tensor load needs static trailing extents")
+        element = view.arguments[0]
+        assert isinstance(element, ConcreteType)
+        if element.kind != "scalar":
+            raise self.error(node, f"a sub-tensor load needs scalar elements; the view holds {element.spelling}")
+        return ConcreteType("tensor", "Tensor", (element, *trailing))
 
     def _storage_element(
         self, node: ast.Subscript, storage: ConcreteType, environment: dict[str, InferenceType]
@@ -1674,7 +1759,7 @@ class _Inference:
             plan = plan_selection(node, indices, extents)
         except SelectionError as error:
             raise self.error(error.node, str(error)) from None
-        for axis, extent in zip(plan, extents, strict=True):
+        for axis in plan:
             if isinstance(axis, AxisRange):
                 continue
             index_node = axis.node if isinstance(axis, AxisIndex) else axis.start
@@ -1682,10 +1767,7 @@ class _Inference:
                 # Python evaluates the start twice, once in each bound, so it must not call anything.
                 raise self.error(index_node, "a window start has no calls; bind the start to a local first")
             if not default_type(self._expression(index_node, environment)).is_integer:
-                raise self.error(index_node, "Tensor indices are integers")
-            literal = constant_integer(index_node) if isinstance(axis, AxisIndex) else None
-            if literal is not None and extent is not None and not -extent <= literal < extent:
-                raise self.error(index_node, f"index {literal} is outside an axis of extent {extent}")
+                raise self.error(index_node, "Tensor index must be an integer")
         starts = {id(axis.start) for axis in plan if isinstance(axis, AxisWindow)}
         for index in indices:
             if isinstance(index, ast.Slice):
@@ -1713,24 +1795,22 @@ class _Inference:
         self._constrain_literal(node, element)
 
     def _storage_creation(self, node: ast.Call, environment: dict[str, InferenceType]) -> ConcreteType | None:
-        """The type of `zeros(dtype=T, shape=(...))`, `empty(...)`, `zeros_like(s)`, `empty_like(s)` or
-        `from_values(t, dtype=T)`, spelled through `vd`, `vd.storage` or `vd.TensorStorage`; None when `node` is none
-        of them."""
+        """The type of `vd.storage.zeros(dtype=T, shape=(...))`, `empty(...)`, `zeros_like(s)`, `empty_like(s)` or
+        `from_values(t, dtype=T)`; None when `node` is none of them."""
 
-        name = (dotted_name(node.func) or "").split(".")[-1]
-        if name not in {"zeros", "empty", "zeros_like", "empty_like", "from_values"}:
+        qualified = call_name(node.func)
+        if qualified not in STORAGE_CREATIONS or self._receiver(node.func, environment):
             return None
-        if isinstance(node.func, ast.Attribute) and self._receiver(node.func.value, environment):
-            return None
-        if name == "from_values":
+        name = f"vd.{qualified}"
+        if qualified == "storage.from_values":
             if len(node.args) != 1 or [keyword.arg for keyword in node.keywords] != ["dtype"]:
-                raise self.error(node, "from_values takes a Tensor and dtype=, as in from_values(t, dtype=f32)")
+                raise self.error(node, f"{name} takes a Tensor and dtype=, as in {name}(t, dtype=f32)")
             element = self.parse_type(node.keywords[0].value)
             values = self._expression(node.args[0], environment)
             if not isinstance(values, ConcreteType) or values.kind != "tensor" or values.arguments[0] != element:
                 raise self.error(
                     node.args[0],
-                    f"from_values takes a Tensor of {element.spelling} elements; {describe(values)} is not",
+                    f"{name} takes a Tensor of {element.spelling} elements; {describe(values)} is not",
                 )
             if element.name not in HOST_STORAGE_ELEMENTS:
                 raise self.error(
@@ -1867,7 +1947,7 @@ class _Inference:
         if isinstance(node, ast.Attribute):
             return "attribute"
         if isinstance(node, ast.Call):
-            return (dotted_name(node.func) or "").split(".")[-1]
+            return call_name(node.func)
         if isinstance(node, ast.Tuple):
             return "tuple"
         if isinstance(node, ast.Constant):
@@ -1883,7 +1963,7 @@ class _Inference:
             node.elts
             if isinstance(node, ast.Tuple)
             else node.args
-            if isinstance(node, ast.Call) and (dotted_name(node.func) or "").split(".")[-1] == "Tuple"
+            if isinstance(node, ast.Call) and call_name(node.func) == "Tuple"
             else None
         )
         if tuple_elements is not None and expected.kind == "tuple" and len(tuple_elements) == len(expected.arguments):
@@ -2090,16 +2170,46 @@ class _Inference:
             self._constrain_literal(keyword.value, expected)
         return named
 
-    def _call(self, node: ast.Call, environment: dict[str, InferenceType]) -> InferenceType:
-        if (update := self._tensor_update(node, environment)) is not None:
-            return update
-        if self.host and (container := self._list_call(node, environment)) is not None:
-            return container
-        self._resolve_method(node, environment)
-        resolved_name = (dotted_name(node.func) or "").split(".")[-1]
-        name = getattr(node, "_vernon_generic_name", resolved_name)
+    def _subgroup_call(self, node: ast.Call, environment: dict[str, InferenceType], name: str) -> InferenceType:
+        arity = 0 if name in {"subgroup_size", "subgroup_lane"} else 2 if name == "subgroup_shuffle" else 1
+        if len(node.args) != arity or node.keywords:
+            raise self.error(node, f"{name} takes {arity} argument{'' if arity == 1 else 's'}")
+        if arity == 0:
+            return _scalar("u32")
+        value = default_type(self._expression(node.args[0], environment))
+        if name in {"subgroup_count", "subgroup_exclusive_count"}:
+            if not isinstance(value, ConcreteType) or value.kind != "scalar" or value.name != "bool":
+                raise self.error(node.args[0], f"{name} takes a bool flag")
+            return _scalar("u32")
+        if not (
+            isinstance(value, ConcreteType) and value.kind == "scalar" and value.name in {"i32", "u32", "f32", "f64"}
+        ):
+            raise self.error(node.args[0], f"{name} takes an i32, u32, f32 or f64 value")
+        self._constrain_literal(node.args[0], value)
+        if name == "subgroup_shuffle":
+            lane = self._expression(node.args[1], environment)
+            if not can_convert(lane, _scalar("u32")):
+                raise self.error(node.args[1], "subgroup_shuffle lane must be u32")
+            self._constrain_literal(node.args[1], _scalar("u32"))
+        else:
+            assert name in SUBGROUP_REDUCTION_NAMES
+        return value
+
+    def _leading_intrinsic(
+        self, node: ast.Call, environment: dict[str, InferenceType], name: str
+    ) -> InferenceType | None:
+        """The type of the intrinsics that type their arguments themselves; None for any other call."""
+
         if name in {"Tensor", "Vector", "Matrix"}:
             return self._aggregate(node, environment, name)
+        if name in VALUE_CONSTRUCTORS:
+            if self.host:
+                raise self.error(node, f"vd.{name} builds a Tensor Value in device code; host code allocates storage")
+            return self._value_constructor(node, environment, name)
+        if name in STORAGE_CREATIONS and not self.host and not self._receiver(node.func, environment):
+            raise self.error(
+                node, f"vd.{name} allocates storage, which only host code does; device code builds Tensor Values"
+            )
         if name == "workgroup_storage":
             if len(node.args) != 1 or len(node.keywords) != 1 or node.keywords[0].arg != "shape":
                 raise self.error(node, "workgroup_storage requires an element type and shape=(...)")
@@ -2165,6 +2275,33 @@ class _Inference:
             if node.args or node.keywords:
                 raise self.error(node, f"{name} does not accept arguments")
             return ConcreteType("void", "void")
+        if name == "workgroup_uniform":
+            if len(node.args) != 1 or node.keywords:
+                raise self.error(node, "workgroup_uniform takes one value")
+            value = default_type(self._expression(node.args[0], environment))
+            if not isinstance(value, ConcreteType) or value.kind != "scalar":
+                raise self.error(node.args[0], "workgroup_uniform takes a scalar value")
+            return value
+        if name in SUBGROUP_OPERATION_NAMES:
+            return self._subgroup_call(node, environment, name)
+        return None
+
+    def _call(self, node: ast.Call, environment: dict[str, InferenceType]) -> InferenceType:
+        if (update := self._tensor_update(node, environment)) is not None:
+            return update
+        if self.host and (container := self._list_call(node, environment)) is not None:
+            return container
+        self._resolve_method(node, environment)
+        name = getattr(node, "_vernon_generic_name", call_name(node.func))
+        defined = name in self.functions or name in self.generic or name in self.value_generics
+        # Python mode runs `vd.X` as the intrinsic even where the module defines its own `X`, while compiled calls
+        # resolve by name, so the qualified spelling of a shadowed intrinsic would mean two different functions.
+        if defined and isinstance(node.func, ast.Attribute) and not self._receiver(node.func, environment):
+            raise self.error(
+                node, f"this module's function '{name}' shadows '{ast.unparse(node.func)}'; rename the function"
+            )
+        if not defined and (intrinsic := self._leading_intrinsic(node, environment, name)) is not None:
+            return intrinsic
         arguments = [self._expression(argument, environment) for argument in node.args]
         if name == "Tuple":
             if not arguments:
@@ -2413,41 +2550,48 @@ class _Inference:
             self._constrain_literal(node.args[1], _element(result))
             self._constrain_literal(node.args[2], _element(result))
             return result
-        if name in {
-            "sin",
-            "cos",
-            "acos",
-            "atan2",
-            "exp",
-            "log",
-            "sqrt",
-            "floor",
-            "abs",
-            "normalize",
-            "reflect",
-            "min",
-            "max",
-            "pow",
-            "clamp",
-        }:
-            if not arguments:
-                raise self.error(node, f"{name} requires arguments")
-            result = arguments[0]
-            for argument in arguments[1:]:
-                common = _common(result, argument)
-                if common is None:
-                    raise self.error(node, f"{name} arguments have incompatible types")
-                result = common
-            return result
-        if name in {"dot", "norm"}:
-            if not arguments:
-                raise self.error(node, f"{name} requires arguments")
-            return default_type(_element(arguments[0]))
-        if name == "cross":
-            return arguments[0]
+        if name in {"isnan", "isfinite"}:
+            if len(arguments) != 1:
+                raise self.error(node, f"{name} requires one floating-point argument")
+            operand = default_type(arguments[0])
+            if (
+                not isinstance(operand, ConcreteType)
+                or operand.kind not in {"scalar", "tensor"}
+                or not default_type(_element(operand)).is_float
+            ):
+                raise self.error(node, f"{name} requires one floating-point argument")
+            if operand.kind == "scalar":
+                return _scalar("bool")
+            return ConcreteType("tensor", "Tensor", (_scalar("bool"), *operand.arguments[1:]))
+        if name in _MATH_SIGNATURES:
+            return self._math(node, name, arguments)
         if name in self.enums:
             raise self.error(node, f"an enum is not constructed from an integer; name a member, {name}.<member>")
         raise self.error(node, f"cannot infer call to '{name}'")
+
+    def _math(self, node: ast.Call, name: str, arguments: list[InferenceType]) -> InferenceType:
+        count, floating, operand = _MATH_SIGNATURES[name]
+        requirement = f"{name} requires {_COUNTS[count]} {'floating-point' if floating else 'numeric'} {operand}"
+        if len(arguments) != count:
+            raise self.error(node, requirement)
+        result = arguments[0]
+        for argument in arguments[1:]:
+            common = _common(result, argument)
+            if common is None:
+                raise self.error(node, f"{name} arguments have incompatible types")
+            result = common
+        resolved = default_type(result)
+        if not isinstance(resolved, ConcreteType):
+            return result
+        element = default_type(_element(resolved))
+        if (
+            resolved.kind not in ({"scalar", "tensor"} if operand.startswith("argument") else {"tensor"})
+            or not isinstance(element, ConcreteType)
+            or not (element.is_float or (not floating and element.is_integer))
+            or (name == "cross" and resolved.arguments[1:] != (3,))
+        ):
+            raise self.error(node, requirement)
+        return element if name in {"dot", "norm"} else result
 
     def _aggregate(
         self,

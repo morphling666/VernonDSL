@@ -26,7 +26,7 @@ typedef struct VernonCpuRuntimeHelpers {
     uint64_t (*workgroup_address)(uint64_t, uint64_t, uint64_t, uint64_t);
     uint64_t (*lane_address)(uint64_t, uint64_t, uint64_t, uint64_t);
     void (*workgroup_barrier)(uint64_t);
-    bool (*workgroup_is_leader)(void);
+    uint64_t (*workgroup_lane)(void);
 } VernonCpuRuntimeHelpers;
 
 VERNON_DSL_CAPI VernonStatus vernonCompilerRegisterCpuRuntimeHelpers(VernonCompilerContext *context,

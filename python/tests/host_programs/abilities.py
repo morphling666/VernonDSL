@@ -62,7 +62,7 @@ class Trail:
     marks: TensorStorage[i32, (2,)]
 
     def spread(self, rows: i32, columns: i32) -> i32:
-        self.cells = vd.zeros(dtype=f32, shape=(rows, columns))
+        self.cells = vd.storage.zeros(dtype=f32, shape=(rows, columns))
         for row in range(rows):
             for column in range(columns):
                 self.cells[row, column] = f32(row * 10 + column)

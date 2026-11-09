@@ -786,6 +786,19 @@ TEST(ProgramExecutionManifest, ResolvesCanonicalComputePrograms) {
     vernon::runtime::program::ResolvedProgram inPlaceResolved = std::move(inPlaceResolvedResult).value();
     EXPECT_TRUE(inPlaceResolved.program.abi.publication.targets.empty());
 
+    nlohmann::json namedCounts = manifest;
+    namedCounts["graphs"][0]["nodes"][0]["operation"]["workgroup_counts"] = "x";
+    EXPECT_TRUE(vernon::runtime::program::parse(namedCounts, diagnostic).isErr());
+    EXPECT_EQ(diagnostic.code, "PROGRAM_OPERATION_UNSUPPORTED") << diagnostic.message;
+    EXPECT_EQ(diagnostic.path, "/graphs/0/nodes/0/operation/workgroup_counts");
+    nlohmann::json floatCounts = manifest;
+    floatCounts["graphs"][0]["nodes"][0]["operation"]["workgroup_counts"] = 0;
+    auto parsedFloatCounts = vernon::runtime::program::parse(floatCounts, diagnostic);
+    ASSERT_TRUE(parsedFloatCounts.isOk()) << diagnostic.message;
+    EXPECT_TRUE(vernon::runtime::program::resolve(std::move(parsedFloatCounts).value(), artifacts, diagnostic).isErr());
+    EXPECT_EQ(diagnostic.code, "PROGRAM_OPERATION_UNSUPPORTED") << diagnostic.message;
+    EXPECT_EQ(diagnostic.path, "/graphs/0/nodes/0/operation/workgroup_counts");
+
     nlohmann::json multiManifest = manifest;
     multiManifest["stages"]["bias"] = {{"operation", "compute"}, {"contract_hash", contractHash}};
     multiManifest["storages"].push_back({{"id", 2},

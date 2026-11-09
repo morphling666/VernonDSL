@@ -503,10 +503,12 @@ module {
 
 TEST_F(VernonStructuredVjpTest, GeneratesStorageObjectiveProfilesForScalarRules) {
     const std::pair<StringRef, StringRef> cases[] = {
-        {"arith.addf", "%x, %y"}, {"arith.subf", "%x, %y"}, {"arith.mulf", "%x, %y"}, {"arith.divf", "%x, %y"},
-        {"arith.negf", "%x"},     {"math.sin", "%x"},       {"math.cos", "%x"},       {"math.exp", "%x"},
-        {"math.log", "%x"},       {"math.sqrt", "%x"},      {"math.acos", "%x"},      {"math.atan2", "%x, %y"},
-        {"math.absf", "%x"},
+        {"arith.addf", "%x, %y"}, {"arith.subf", "%x, %y"},   {"arith.mulf", "%x, %y"}, {"arith.divf", "%x, %y"},
+        {"arith.negf", "%x"},     {"math.sin", "%x"},         {"math.cos", "%x"},       {"math.exp", "%x"},
+        {"math.log", "%x"},       {"math.sqrt", "%x"},        {"math.acos", "%x"},      {"math.atan2", "%x, %y"},
+        {"math.absf", "%x"},      {"math.asin", "%x"},        {"math.atan", "%x"},      {"math.tan", "%x"},
+        {"math.tanh", "%x"},      {"math.rsqrt", "%x"},       {"math.ceil", "%x"},      {"math.roundeven", "%x"},
+        {"math.trunc", "%x"},     {"math.fma", "%x, %y, %x"},
     };
     for (auto [index, testCase] : llvm::enumerate(cases)) {
         OwningOpRef<ModuleOp> module = parseStorageObjective(testCase.first, testCase.second);

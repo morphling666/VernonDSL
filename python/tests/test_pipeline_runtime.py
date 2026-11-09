@@ -1631,7 +1631,7 @@ class OpenGLPipelineTests(unittest.TestCase):
         )
         self.assertGreater(int(target.to_numpy()[16, 16, 0]), 240)
 
-        vertices = vd.TensorStorage.zeros(dtype=InterleavedVertex, shape=(3,))
+        vertices = vd.storage.zeros(dtype=InterleavedVertex, shape=(3,))
         vertices.field("position").copy_from_numpy(
             np.array(((-0.75, -0.75), (0.75, -0.75), (0.0, 0.75)), dtype=np.float32)
         )

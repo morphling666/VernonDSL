@@ -54,8 +54,8 @@ void *registeredCpuHelperAddress(const VernonCpuRuntimeHelpers *helpers, llvm::S
         return reinterpret_cast<void *>(helpers->lane_address);
     if (name == VERNON_CPU_WORKGROUP_BARRIER_SYMBOL)
         return reinterpret_cast<void *>(helpers->workgroup_barrier);
-    if (name == VERNON_CPU_WORKGROUP_IS_LEADER_SYMBOL)
-        return reinterpret_cast<void *>(helpers->workgroup_is_leader);
+    if (name == VERNON_CPU_WORKGROUP_LANE_SYMBOL)
+        return reinterpret_cast<void *>(helpers->workgroup_lane);
     return nullptr;
 }
 
@@ -110,7 +110,12 @@ bool captureCpuAbiMetadata(mlir::ModuleOp module, std::vector<vernon::CpuAbiWrap
         function.walk([&](mlir::vernon::IntrinsicOp intrinsic) {
             metadata.requiresTextureCallbacks |= intrinsic.getName() == "texture_sample";
         });
-        function.walk([&](mlir::vernon::BarrierOp) { metadata.requiresPhases = true; });
+        // The CPU lowering emulates each collective subgroup operation with barriers.
+        function.walk([&](mlir::Operation *operation) {
+            metadata.requiresPhases |=
+                mlir::isa<mlir::vernon::BarrierOp, mlir::vernon::SubgroupReduceOp, mlir::vernon::SubgroupShuffleOp,
+                          mlir::vernon::SubgroupCountOp>(operation);
+        });
 
         for (unsigned index = 0; index < function.getNumArguments(); ++index) {
             mlir::Type type = function.getArgumentTypes()[index];
@@ -431,7 +436,7 @@ CpuCompileResult compileCpu(PreparedModule &prepared, const CpuCodegenOptions &o
     bool runtimeHelpersAvailable = true;
     if (hostTarget)
         for (const char *helper : {VERNON_CPU_WORKGROUP_ADDRESS_SYMBOL, VERNON_CPU_LANE_ADDRESS_SYMBOL,
-                                   VERNON_CPU_WORKGROUP_BARRIER_SYMBOL, VERNON_CPU_WORKGROUP_IS_LEADER_SYMBOL}) {
+                                   VERNON_CPU_WORKGROUP_BARRIER_SYMBOL, VERNON_CPU_WORKGROUP_LANE_SYMBOL}) {
             llvm::Function *declaration = llvmModule->getFunction(helper);
             if (declaration && !declaration->use_empty() && !registeredCpuHelperAddress(runtimeHelpers, helper)) {
                 runtimeHelpersAvailable = false;
@@ -464,7 +469,7 @@ CpuCompileResult compileCpu(PreparedModule &prepared, const CpuCodegenOptions &o
                 llvm::orc::ExecutorAddr::fromPtr(&windowsFltused), llvm::JITSymbolFlags::Exported};
         }
         for (const char *helper : {VERNON_CPU_WORKGROUP_ADDRESS_SYMBOL, VERNON_CPU_LANE_ADDRESS_SYMBOL,
-                                   VERNON_CPU_WORKGROUP_BARRIER_SYMBOL, VERNON_CPU_WORKGROUP_IS_LEADER_SYMBOL}) {
+                                   VERNON_CPU_WORKGROUP_BARRIER_SYMBOL, VERNON_CPU_WORKGROUP_LANE_SYMBOL}) {
             llvm::Function *declaration = llvmModule->getFunction(helper);
             if (!declaration || declaration->use_empty())
                 continue;

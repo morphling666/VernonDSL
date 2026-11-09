@@ -898,17 +898,18 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         if (point >= next_)
             return failure<void>("the timeline point was not signalled yet");
-        bool failed = false;
+        std::optional<std::string> reason;
         while (!pending_.empty() && pending_.front().point <= point) {
             Pending retired = std::move(pending_.front());
             pending_.pop_front();
-            if (rv::waitForSubmission(state_, retired.serial).isErr())
-                failed = true;
-            else
+            if (auto waited = rv::waitForSubmission(state_, retired.serial); waited.isErr()) {
+                if (!reason)
+                    reason = waited.error();
+            } else
                 keepTimings(retired);
         }
-        if (failed)
-            return failure<void>("a pass submission failed on the device");
+        if (reason)
+            return failure<void>("a pass submission failed on the device: " + *reason);
         return Made<void>{ok()};
     }
 
@@ -1856,10 +1857,19 @@ Made<void> Builder::buildCompute(size_t at) {
         add(bind);
         bound_[1][set] = sets[set];
     }
-    // Indirect, so that a call whose grid changed submits the recording again after it wrote its group counts.
     Command dispatch{Op::Dispatch};
-    dispatch.offset = arena(sizeof(uint32_t) * 3, sizeof(uint32_t));
-    recording_.dispatches.emplace_back(static_cast<uint32_t>(at), dispatch.offset);
+    if (pass.counts) {
+        // The barrier after every dispatch orders the earlier writes of the counts before this indirect read.
+        auto buffer = nativeOf<rv::Buffer>(pass.counts->buffer, Kind::Buffer);
+        if (buffer.isErr())
+            return Made<void>{err(name + "its workgroup counts: " + buffer.error())};
+        dispatch.buffer = buffer.value()->buffer;
+        dispatch.offset = pass.counts->offset;
+    } else {
+        // Indirect, so that a call whose grid changed submits the recording again after it wrote its group counts.
+        dispatch.offset = arena(sizeof(uint32_t) * 3, sizeof(uint32_t));
+        recording_.dispatches.emplace_back(static_cast<uint32_t>(at), dispatch.offset);
+    }
     add(dispatch);
     // What follows reads what the dispatch wrote: as vertices, indices, indirect records or in shaders.
     Command ordered{Op::MemoryBarrier};
@@ -2314,13 +2324,13 @@ Made<void> VulkanDevice::planLaunch(const PlannedPass &pass, std::optional<runti
     key.insert(key.end(), {1, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pass.executable)), empty ? 0u : 1u});
     if (empty)
         return Made<void>{ok()};
-    const std::string name = "pass '" + pass.executable->source().node->name + "': ";
+    const auto name = [&]() { return "pass '" + pass.executable->source().node->name + "': "; };
     VernonStageExecutable &stage = *pass.executable->source().resolved->stage;
     const uint32_t grid[3]{pass.grid.x, pass.grid.y, pass.grid.z};
     const uint32_t workgroup[3]{stage.workgroupSize.x, stage.workgroupSize.y, stage.workgroupSize.z};
     std::string error;
     if (!runtime::validateDispatchContract(stage.dispatchContract, grid, workgroup, error))
-        return failure<void>(name + error);
+        return failure<void>(name() + error);
     VernonStageInvocationDescriptor invocation{};
     invocation.struct_size = sizeof(invocation);
     invocation.abi_version = VERNON_PROGRAM_VERSION;
@@ -2329,15 +2339,15 @@ Made<void> VulkanDevice::planLaunch(const PlannedPass &pass, std::optional<runti
     invocation.compute_grid = pass.grid;
     launch.emplace();
     if (!runtime::planComputeInvocation(stage.bindingProjection, invocation, *launch, error))
-        return failure<void>(name + error);
+        return failure<void>(name() + error);
     if (!stage.backendState)
-        return failure<void>(name + "the Stage has no Vulkan pipeline");
+        return failure<void>(name() + "the Stage has no Vulkan pipeline");
     const auto &state = ::runtimeBackendState<runtime::VulkanPipelineState>(stage);
     const PreparedComputeBindingPlan &plan = state.computePlan;
     for (size_t slot = 0; slot < plan.size(); ++slot) {
         VernonRuntimeProviderBindingValue value{};
         if (!runtime::fillPreparedComputeBindingValue(plan, stage.bindingProjection, *launch, slot, value, error))
-            return failure<void>(name + error);
+            return failure<void>(name() + error);
         key.push_back(value.kind);
         if (packedBytes(plan.layouts[slot])) {
             key.push_back(value.payload.inline_value.size);
@@ -2767,7 +2777,7 @@ Made<void> VulkanDevice::recordCommands(Recording &recording, Slot &slot) {
             break;
         }
         case Op::Dispatch:
-            api.cmdDispatchIndirect(command, slot.arena.buffer, op.offset);
+            api.cmdDispatchIndirect(command, buffer(op.buffer), op.offset);
             break;
         }
     }

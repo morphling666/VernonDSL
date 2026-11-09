@@ -215,7 +215,9 @@ VERNON_RUNTIME_CAPI VernonStringView vernonHalGetLastError(void);
 
 VERNON_RUNTIME_CAPI VernonHalStatus vernonHalCreateDevice(const VernonHalDeviceDescriptor *descriptor,
                                                           VernonHalDevice **output);
-/* Returns VERNON_HAL_INVALID_ARGUMENT, leaving the device valid, while it has objects or its runtime has schedules. */
+/* Returns VERNON_HAL_INVALID_ARGUMENT, leaving the device valid, while it has objects or its runtime has schedules.
+ * An OpenGL device is destroyed on the thread its context is current on: destruction makes the context current on
+ * the calling thread. Its objects may be destroyed on any thread; their deletions wait for the context's thread. */
 VERNON_RUNTIME_CAPI VernonHalStatus vernonHalDestroyDevice(VernonHalDevice *device);
 VERNON_RUNTIME_CAPI VernonRuntimeBackend vernonHalDeviceGetBackend(const VernonHalDevice *device);
 /* The runtime that links schedules on the device; the device owns it. */

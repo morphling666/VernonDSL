@@ -524,7 +524,7 @@ frees it.
   `s[i, j]` is `INDEX_OUT_OF_RANGE` exactly where numpy raises
   `IndexError`. Tensor values index the same way (`flat_offset` in the
   emitter), so the two kinds of tensor never disagree on an index.
-- **Values in and out.** `vd.from_values(t, dtype=T)` and
+- **Values in and out.** `vd.storage.from_values(t, dtype=T)` and
   `copy_from_values` copy a spilled Tensor into the elements with one
   `memcpy`; `to_values` loads them back as a Tensor. They are named for
   values rather than numpy because in compiled code the other side is a
@@ -929,8 +929,9 @@ committed output differs. The rest of the proposal is in
   methods with `def_static`; neither is also a module function.
 - **Not yet generated** (rejected with `BindgenError`): Tuple parameters or
   results, and lists of `str`.
-- **No formatter runs.** Outputs are emitted in the project's style, so
-  `check` does not depend on clang-format or ruff versions.
+- **No formatter runs**, so `check` does not depend on clang-format or ruff
+  versions. C and C++ outputs carry `/* clang-format off */` after their
+  header line, so a project's clang-format leaves them as written.
 
 ## State migration
 

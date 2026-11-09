@@ -121,6 +121,7 @@ struct Dispatch {
     uint64_t argumentsOffset{};
     uint64_t argumentsSize{};
     uint64_t gridOffset{};
+    hal::DeviceCounts counts;
     bool unitGridAxes[3]{};
     std::vector<BufferAccess> accesses;
     // When not empty, the executor writes the grid on every call: x is the product of these extents, one invocation

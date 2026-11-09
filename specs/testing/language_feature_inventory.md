@@ -110,9 +110,12 @@ compile failure with the stated stable reason, never a runtime skip.
 ### `LANG-TENSOR-003` — Tensor, Vector, and Matrix constructors
 
 - Valid: rectangular common-element `Tensor` literals; rank-one `Vector`
-  literals with scalar/rank-one concatenation; rank-two `Matrix` literals.
-- Invalid: empty or ragged literals, incompatible elements, and constructor
-  rank mismatches.
+  literals with scalar/rank-one concatenation; rank-two `Matrix` literals;
+  `vd.tensor.zeros(T, shape)`, `vd.tensor.full(T, shape, value)` and
+  `vd.tensor.eye(T, n)` with positive compile-time extents.
+- Invalid: empty or ragged literals, incompatible elements, constructor
+  rank mismatches, and `vd.tensor` constructors with keywords or non-positive
+  extents.
 - Capabilities: compile `none`; runtime `compute`.
 - Layers: `F`, `I`, `C`, `R`.
 - Diagnostic/oracle: rectangularity, common-type, or rank reason; exact shape,
@@ -138,6 +141,19 @@ compile failure with the stated stable reason, never a runtime skip.
 - Layers: `F`, `I`, `C`, `R`.
 - Diagnostic/oracle: index/shape/swizzle rank or bounds reason; extracted
   values, dynamic extents, and masks match the host reference.
+
+### `LANG-TENSOR-006` — functional element updates
+
+- Valid: `v.at[index].set(x)` and `v.at[index].add(x)` on scalar-element
+  Tensor Values with static or dynamic integer indices, each giving a new
+  Tensor.
+- Invalid: assignment into a Tensor Value's element, an `.at` method other
+  than `set`/`add`, and `add` on bool elements.
+- Capabilities: compile `none`; runtime `compute`.
+- Layers: `F`, `I`.
+- Diagnostic/oracle: value-write/method/element reason; on every backend
+  (`python/tests/test_local_values.py`) updated Tensors match numpy, and an
+  out-of-range dynamic update leaves the Tensor unchanged.
 
 ### `LANG-TUPLE-001` — structural Tuple Values
 
@@ -178,7 +194,8 @@ compile failure with the stated stable reason, never a runtime skip.
 ### `LANG-STORAGE-001` — TensorStorage ownership boundary
 
 - Valid: host-owned dense typed allocation and canonical full-view creation.
-- Invalid: TensorStorage in device-language annotations or Value operations.
+- Invalid: TensorStorage in device-language annotations or Value operations,
+  and `vd.storage` allocations in device code.
 - Capabilities: compile `none`; runtime `compute`.
 - Layers: `F`, `A`, `R`.
 - Diagnostic/oracle: device annotation identifies a host-only owner; runtime
@@ -264,6 +281,17 @@ compile failure with the stated stable reason, never a runtime skip.
 - Diagnostic/oracle: reflected leaf bindings reconstruct canonical aggregate
   values and interleaved fields exactly.
 
+### `LANG-VIEW-008` — sub-tensor loads and stores
+
+- Valid: `k` leading indices into a rank-`r` TensorView load a Tensor Value
+  over its `r - k` trailing static axes, and store one of that shape.
+- Invalid: storing a Tensor whose shape differs from the selection.
+- Capabilities: compile `storage_buffers`; runtime `storage_buffers`.
+- Layers: `F`, `I`.
+- Diagnostic/oracle: selection-shape reason; on every backend
+  (`python/tests/test_local_values.py`) loaded and stored sub-tensors match
+  numpy.
+
 ### `LANG-INTEROP-001` — RawBuffer boundary
 
 - Valid: runtime-only `vd.interop.RawBuffer` copy-in with explicit byte ABI,
@@ -339,6 +367,31 @@ compile failure with the stated stable reason, never a runtime skip.
 - Diagnostic/oracle: argument/stage/scope capability reason; writes become
   visible in the ordering region.
 
+### `LANG-BARRIER-002` — workgroup-uniform values
+
+- Valid: `workgroup_uniform(x)` of a scalar in a compute entry, which lets a
+  value read from storage bound a loop or branch that contains barriers.
+- Invalid: a non-scalar value, a non-compute entry, and a barrier under
+  lane-varying control flow without the assertion.
+- Capabilities: compile `compute`, `workgroup_memory`; runtime `compute`.
+- Layers: `F`, `I`.
+- Diagnostic/oracle: scalar/stage reason, and the lane-varying-loop reason
+  from validation; on CPU (`python/tests/test_kernel_runtime.py`) each
+  workgroup runs its own number of barrier-separated chunks.
+
+### `LANG-SUBGROUP-001` — subgroup operations
+
+- Valid: size, lane, add/min/max over i32/u32/f32/f64, shuffle and both counts
+  in compute entries under workgroup-uniform control flow, in workgroups of a
+  multiple of 32 invocations.
+- Invalid: a collective operation under a lane-varying condition, a workgroup
+  of another size, a non-compute entry, a host call, or a VJP of the kernel.
+- Capabilities: runtime `subgroups`; f64 values need `f64`.
+- Layers: `F`, `I`.
+- Diagnostic/oracle: uniform-control, workgroup-size, stage and autodiff
+  reasons; on every backend (`python/tests/test_subgroups.py`) results match a per-subgroup model keyed by
+  `subgroup_shuffle(i, 0)`, and float sums are bit-identical within a subgroup.
+
 ### `LANG-DISCARD-001` — fragment discard
 
 - Valid: `discard_fragment()` in a `@fragment` entry, including non-uniform
@@ -380,6 +433,33 @@ compile failure with the stated stable reason, never a runtime skip.
 - Layers: `F`, `I`, `A`, `R`.
 - Diagnostic/oracle: dispatch-contract reason occurs before allocation,
   staging, mutation, or submission; legal launches publish exact results.
+
+### `LANG-DISPATCH-002` — lane-exclusive scatter writes
+
+- Valid: `scatter(view, index, value)` as a statement into a device
+  TensorView or params field, with a data-dependent index the caller
+  guarantees distinct across lanes.
+- Invalid: `scatter` used as a value or into workgroup storage; an ordinary
+  store at a data-dependent index, and a cross-lane read of a scattered
+  element, are rejected by validation.
+- Capabilities: compile `storage_buffers`; runtime `storage_buffers`.
+- Layers: `F`, `I`.
+- Diagnostic/oracle: statement/storage reason, and validation's
+  lane-exclusive and cross-lane-read reasons; on every backend
+  (`python/tests/test_scatter.py`) permutations and transposes match numpy.
+
+### `LANG-DISPATCH-003` — device-sized grids
+
+- Valid: `grid=counts` where `counts` is a `TensorView[u32, (3,), read]`
+  argument of the same call, in eager calls and Module `forward`, including
+  counts a previous call of the same Module wrote.
+- Invalid: counts that are not an argument of the call, of another type or
+  shape, or writable by the call they size.
+- Capabilities: compile `compute`; runtime `compute`.
+- Layers: `F`.
+- Diagnostic/oracle: argument/type/access reason; the cooked node names its
+  counts argument, and on every backend (`python/tests/test_device_grid.py`)
+  each axis runs its count once and zero counts dispatch nothing.
 
 ## 5. Entries, interfaces, and Resources
 
@@ -432,7 +512,9 @@ compile failure with the stated stable reason, never a runtime skip.
   predicates in Kernels and graphics Pipelines, type-valued specializations
   bound to declared structs, params classes, or scalar types (compared with
   `==`/`!=` only), format specializations selecting a graphics Pipeline's
-  color target formats, and declared ProgramAsset variants.
+  color target formats, declared ProgramAsset variants, and integer
+  expressions of `i32` specializations as Tensor extents and `vd.static`
+  range bounds.
 - Invalid: arbitrary Python capture/execution, undeclared or mistyped
   specialization assignments, unassigned scalar or type uses, type values
   without a portable identity, type specializations in arithmetic or truth
@@ -672,15 +754,31 @@ For every generated-interface ID:
 - Diagnostic/oracle: enclosing-loop/return-type reason; path results match a
   host reference.
 
+### `LANG-CONTROL-005` — static loops
+
+- Valid: `for i in vd.static(range(...))` with compile-time bounds, expanded
+  before typing so `i` is a constant in each copy, including inner bounds
+  that depend on an outer static index.
+- Invalid: `vd.static` of anything but one `range(...)`, and bounds that are
+  not compile-time expressions.
+- Capabilities: compile `none`; runtime `compute`.
+- Layers: `F`, `I`.
+- Diagnostic/oracle: range/bound reason; the expanded loop leaves no
+  `scf.for`, and on every backend (`python/tests/test_local_values.py`) the
+  expanded factorization matches numpy.
+
 ### `LANG-MATH-001` — portable scalar/Tensor math
 
-- Valid: `sin`, `cos`, `acos`, `atan2`, `exp`, `log`, `sqrt`, `floor`, `abs`,
-  `min`, `max`, `pow`, `clamp`, `dot`, `cross`, `norm`, `normalize`, and
+- Valid: `sin`, `cos`, `tan`, `acos`, `asin`, `atan`, `atan2`, `tanh`, `exp`,
+  `log`, `sqrt`, `rsqrt`, `floor`, `ceil`, `round`, `trunc`, `sign`, `fma`,
+  `abs`, `min`, `max`, `pow`, `clamp`, `dot`, `cross`, `norm`, `normalize`, and
   `reflect` on their declared numeric scalar/Tensor regions, including integer
-  `abs`, `min`, `max`, `clamp`, `dot`, and `cross`; `any`/`all` on bool
+  `abs`, `sign`, `min`, `max`, `clamp`, `dot`, and `cross`; `isnan` and
+  `isfinite` on float scalars and Tensors, giving bool; `any`/`all` on bool
   scalars and Tensors; `select(condition, a, b)` with a bool or bool Tensor
   condition.
-- Invalid: wrong arity, rank, shape, or non-numeric element type; non-bool
+- Invalid: wrong arity, rank, shape, or non-numeric element type; integer
+  operands of the floating-point intrinsics, `fma` among them; non-bool
   `any`/`all` arguments; a `select` condition whose shape differs from its
   values.
 - Capabilities: compile `none`; runtime `compute`.

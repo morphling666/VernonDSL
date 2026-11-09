@@ -7,9 +7,12 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -17,13 +20,65 @@ std::string halError() {
     const VernonStringView view = vernonHalGetLastError();
     return view.data ? std::string(view.data, view.size) : std::string();
 }
-
 namespace {
 
 [[noreturn]] void throwHal(const char *message) { throw std::runtime_error(std::string(message) + ": " + halError()); }
 
 bool opengl(VernonRuntimeBackend backend) {
     return backend == VERNON_RUNTIME_OPENGL || backend == VERNON_RUNTIME_OPENGL_ES;
+}
+
+// An OpenGL device's context, and the GLFW window behind an owned one, belong to the thread that made them: the HAL
+// destroys a device on its context's thread, and GLFW destroys windows only there. Python's garbage collector drops
+// the last reference on whichever thread allocates, so a device dropped elsewhere waits for its thread's next native
+// creation or for interpreter exit. The objects of a live device need none of this; the HAL defers their deletions.
+struct OrphanedDevice {
+    std::thread::id thread;
+    HalDeviceState *state;
+};
+std::mutex orphanedDevicesMutex;
+std::vector<OrphanedDevice> orphanedDevices;
+std::atomic<size_t> orphanedDeviceCount{0};
+
+} // namespace
+
+void destroyOrphanedDevices() {
+    if (!orphanedDeviceCount.load(std::memory_order_acquire))
+        return;
+    std::vector<HalDeviceState *> owned;
+    {
+        std::lock_guard<std::mutex> lock(orphanedDevicesMutex);
+        const auto mine =
+            std::stable_partition(orphanedDevices.begin(), orphanedDevices.end(), [](const OrphanedDevice &orphan) {
+                return orphan.thread != std::this_thread::get_id();
+            });
+        for (auto orphan = mine; orphan != orphanedDevices.end(); ++orphan)
+            owned.push_back(orphan->state);
+        orphanedDevices.erase(mine, orphanedDevices.end());
+        orphanedDeviceCount.store(orphanedDevices.size(), std::memory_order_release);
+    }
+    for (HalDeviceState *state : owned)
+        delete state;
+}
+
+size_t orphanedDevicesWaiting() { return orphanedDeviceCount.load(std::memory_order_acquire); }
+
+namespace {
+
+template <typename... Arguments> std::shared_ptr<HalDeviceState> makeDeviceState(Arguments &&...arguments) {
+    destroyOrphanedDevices();
+    auto *state = new HalDeviceState(std::forward<Arguments>(arguments)...);
+    if (!opengl(state->backend))
+        return std::shared_ptr<HalDeviceState>(state);
+    return std::shared_ptr<HalDeviceState>(state, [thread = std::this_thread::get_id()](HalDeviceState *dropped) {
+        if (std::this_thread::get_id() == thread) {
+            delete dropped;
+            return;
+        }
+        std::lock_guard<std::mutex> lock(orphanedDevicesMutex);
+        orphanedDevices.push_back({thread, dropped});
+        orphanedDeviceCount.store(orphanedDevices.size(), std::memory_order_release);
+    });
 }
 
 VernonHalDevice *createDevice(VernonRuntimeBackend backend, uint32_t deviceIndex,
@@ -56,7 +111,8 @@ private:
 
 } // namespace
 
-HalDeviceState::HalDeviceState(VernonRuntimeBackend backend, uint32_t deviceIndex) : backend(backend) {
+HalDeviceState::HalDeviceState(VernonRuntimeBackend backend, uint32_t deviceIndex)
+    : backend(backend), deviceIndex(deviceIndex) {
     if (!opengl(backend)) {
         device = createDevice(backend, deviceIndex, nullptr);
         return;
@@ -171,6 +227,25 @@ void *HalBuffer::address() {
     if (!address_ && vernonHalBufferGetAddress(handle, &address_) != VERNON_HAL_OK)
         address_ = nullptr;
     return address_;
+}
+
+nb::ndarray<> HalBuffer::dlpack(const std::vector<size_t> &shape, uint8_t typeCode, uint8_t bits, nb::handle owner) {
+    if (host->backend != VERNON_RUNTIME_CUDA)
+        throw nb::buffer_error("DLPack export requires a CUDA buffer");
+    size_t bytes = bits / 8;
+    for (size_t extent : shape) {
+        if (extent && bytes > size / extent)
+            throw std::invalid_argument("DLPack shape does not fit the HAL buffer");
+        bytes *= extent;
+    }
+    if (!bytes || bytes > size)
+        throw std::invalid_argument("DLPack shape does not fit the HAL buffer");
+    void *data = address();
+    if (!data)
+        throw nb::buffer_error("the CUDA buffer has no device address");
+    const nb::dlpack::dtype dtype{typeCode, bits, 1};
+    return nb::ndarray<>(data, shape.size(), shape.data(), owner, nullptr, dtype, nb::device::cuda::value,
+                         static_cast<int32_t>(host->deviceIndex));
 }
 
 HalImage::HalImage(std::shared_ptr<HalDeviceState> host, uint32_t width, uint32_t height, uint32_t depth,
@@ -444,7 +519,7 @@ HalSampler::HalSampler(std::shared_ptr<HalDeviceState> host, VernonHalAddressMod
 HalSampler::~HalSampler() { vernonHalDestroySampler(handle); }
 
 HalDevice::HalDevice(VernonRuntimeBackend backend, uint32_t deviceIndex)
-    : state(std::make_shared<HalDeviceState>(backend, deviceIndex)) {}
+    : state(makeDeviceState(backend, deviceIndex)) {}
 
 HalDevice::HalDevice(std::shared_ptr<HalDeviceState> state) : state(std::move(state)) {}
 
@@ -460,7 +535,7 @@ std::unique_ptr<HalDevice> HalDevice::createExternalOpenGL(VernonRuntimeBackend 
     callbacks.get_proc_address = reinterpret_cast<VernonOpenGLGetProcAddressFn>(getProcAddress);
     callbacks.api_version_major = apiMajor;
     callbacks.api_version_minor = apiMinor;
-    return std::make_unique<HalDevice>(std::make_shared<HalDeviceState>(backend, callbacks));
+    return std::make_unique<HalDevice>(makeDeviceState(backend, callbacks));
 }
 
 std::unique_ptr<HalDevice> HalDevice::createOwnedOpenGL(VernonRuntimeBackend backend, uint16_t apiMajor,
@@ -471,7 +546,7 @@ std::unique_ptr<HalDevice> HalDevice::createOwnedOpenGL(VernonRuntimeBackend bac
     const auto api = backend == VERNON_RUNTIME_OPENGL_ES ? vernon::host::GlfwContextApi::OpenGLES
                                                          : vernon::host::GlfwContextApi::OpenGL;
     auto owner = std::make_shared<OwnedGlfwContext>(api, apiMajor, apiMinor);
-    return std::make_unique<HalDevice>(std::make_shared<HalDeviceState>(backend, owner->callbacks(), owner));
+    return std::make_unique<HalDevice>(makeDeviceState(backend, owner->callbacks(), owner));
 #else
     (void)backend;
     (void)apiMajor;
@@ -480,11 +555,15 @@ std::unique_ptr<HalDevice> HalDevice::createOwnedOpenGL(VernonRuntimeBackend bac
 #endif
 }
 
-std::unique_ptr<HalBuffer> HalDevice::createBuffer(size_t size) { return std::make_unique<HalBuffer>(state, size); }
+std::unique_ptr<HalBuffer> HalDevice::createBuffer(size_t size) {
+    destroyOrphanedDevices();
+    return std::make_unique<HalBuffer>(state, size);
+}
 
 std::unique_ptr<HalImage> HalDevice::createImage(uint32_t width, uint32_t height, VernonTextureFormat format,
                                                  VernonTextureDimension dimension, uint32_t depth, uint32_t mipLevels,
                                                  uint32_t usage, uint32_t arrayLayers) {
+    destroyOrphanedDevices();
     if (dimension == VERNON_TEXTURE_3D && vernon::formats::hasDepth(format))
         throw std::invalid_argument("3D depth textures are unsupported");
     if (!usage) {
@@ -498,6 +577,7 @@ std::unique_ptr<HalImage> HalDevice::createImage(uint32_t width, uint32_t height
 
 std::unique_ptr<HalImage> HalDevice::createAttachmentImage(uint32_t width, uint32_t height, VernonTextureFormat format,
                                                            uint32_t usage) {
+    destroyOrphanedDevices();
     constexpr uint32_t attachmentUsages = VERNON_IMAGE_COLOR_ATTACHMENT | VERNON_IMAGE_DEPTH_STENCIL_ATTACHMENT;
     if (!usage || (usage & ~attachmentUsages))
         throw std::invalid_argument("attachment image usage must contain only attachment roles");
@@ -509,5 +589,6 @@ std::unique_ptr<HalImage> HalDevice::createAttachmentImage(uint32_t width, uint3
 }
 
 std::unique_ptr<HalSampler> HalDevice::createSampler(VernonHalAddressMode address) {
+    destroyOrphanedDevices();
     return std::make_unique<HalSampler>(state, address);
 }

@@ -330,6 +330,10 @@ private:
                 operation.argumentsOffset = dispatch.argumentsOffset + base;
                 operation.argumentsSize = dispatch.argumentsSize;
                 operation.gridOffset = dispatch.kind == OperationKind::Dispatch ? dispatch.gridOffset + base : 0;
+                operation.counts = dispatch.counts;
+                for (uint64_t *field : {&operation.counts.address, &operation.counts.offset, &operation.counts.stride})
+                    if (*field != UINT64_MAX)
+                        *field += base;
                 operation.copy = dispatch.copy;
                 for (const hal::RecordAddress &address : dispatch.recordAddresses)
                     operation.recordAddresses.push_back({address.at + base, address.target + base});

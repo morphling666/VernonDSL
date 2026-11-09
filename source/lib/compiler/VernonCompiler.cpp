@@ -175,7 +175,7 @@ VernonStatus vernonCompilerRegisterCpuRuntimeHelpers(VernonCompilerContext *cont
                                                      const VernonCpuRuntimeHelpers *helpers) {
     if (!context || !helpers || helpers->struct_size != sizeof(VernonCpuRuntimeHelpers) ||
         !helpers->workgroup_address || !helpers->lane_address || !helpers->workgroup_barrier ||
-        !helpers->workgroup_is_leader)
+        !helpers->workgroup_lane)
         return VERNON_STATUS_INVALID_ARGUMENT;
     context->cpuRuntimeHelpers = *helpers;
     return VERNON_STATUS_OK;

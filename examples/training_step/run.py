@@ -64,7 +64,11 @@ def chain(layers: int, directory: pathlib.Path) -> tuple[type, list[str]]:
     parameters = ", ".join(f"{name}: {view}" for name in names)
     body = ["        x = source"]
     for name in names:
-        body += ["        y = vd.empty_like(source)", f"        mul(x, {name}, y, grid=(1, 1, 1))", "        x = y"]
+        body += [
+            "        y = vd.storage.empty_like(source)",
+            f"        mul(x, {name}, y, grid=(1, 1, 1))",
+            "        x = y",
+        ]
     code = (
         "import vernon_dsl as vd\nfrom kernels import mul\n\n\nclass Net(vd.Module):\n"
         f"    def forward(self, source: {view}, {parameters}) -> vd.TensorStorage:\n"

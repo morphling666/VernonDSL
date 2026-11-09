@@ -18,6 +18,7 @@
 #include "mlir/Dialect/Vernon/Transforms/VernonLowerGPUTensors.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonLowerMulOverflowChecks.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonLowerSynchronization.h"
+#include "mlir/Dialect/Vernon/Transforms/VernonPromoteLocalTensors.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonSpirvMarkers.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonToGPU.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonToSpirv.h"
@@ -183,8 +184,14 @@ namespace {
 
 mlir::spirv::TargetEnvAttr targetEnv(mlir::MLIRContext *context, bool requireF32AtomicAdd) {
     // Only the storage formats a device reports are ever bound, so the extended ones are always available to shaders.
+    // The subgroup capabilities are allowed, not required: SPIRVUpdateVCE declares only those a module's operations
+    // use.
     llvm::SmallVector<mlir::spirv::Capability> capabilities{mlir::spirv::Capability::Shader,
-                                                            mlir::spirv::Capability::StorageImageExtendedFormats};
+                                                            mlir::spirv::Capability::StorageImageExtendedFormats,
+                                                            mlir::spirv::Capability::GroupNonUniform,
+                                                            mlir::spirv::Capability::GroupNonUniformArithmetic,
+                                                            mlir::spirv::Capability::GroupNonUniformBallot,
+                                                            mlir::spirv::Capability::GroupNonUniformShuffle};
     llvm::SmallVector<mlir::spirv::Extension> extensions;
     if (requireF32AtomicAdd) {
         capabilities.push_back(mlir::spirv::Capability::AtomicFloat32AddEXT);
@@ -280,6 +287,46 @@ struct ForwardCompositeMembersPass
     }
 };
 
+// Builds a struct or array that leaves its block, through a branch or a use in another block, member by member in a
+// function variable and loads it. SPIRV-Cross declares such a value ahead of its block and assigns it there, and HLSL
+// accepts an initializer list only in a declaration; the loaded value is assigned from the variable instead.
+struct StoreEscapingCompositesPass
+    : public mlir::PassWrapper<StoreEscapingCompositesPass, mlir::OperationPass<mlir::spirv::ModuleOp>> {
+    MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(StoreEscapingCompositesPass)
+
+    void runOnOperation() override {
+        llvm::SmallVector<mlir::spirv::CompositeConstructOp> escaping;
+        getOperation().walk([&](mlir::spirv::CompositeConstructOp construct) {
+            if (!mlir::isa<mlir::spirv::ArrayType, mlir::spirv::StructType>(construct.getType()))
+                return;
+            const bool escapes = llvm::any_of(construct->getUsers(), [&](mlir::Operation *user) {
+                return user->getBlock() != construct->getBlock() || user->hasTrait<mlir::OpTrait::IsTerminator>();
+            });
+            if (escapes && construct->getParentOfType<mlir::spirv::FuncOp>())
+                escaping.push_back(construct);
+        });
+        for (mlir::spirv::CompositeConstructOp construct : escaping) {
+            const mlir::Location location = construct.getLoc();
+            auto function = construct->getParentOfType<mlir::spirv::FuncOp>();
+            mlir::OpBuilder entry = mlir::OpBuilder::atBlockBegin(&function.front());
+            mlir::Value variable = mlir::spirv::VariableOp::create(
+                entry, location,
+                mlir::spirv::PointerType::get(construct.getType(), mlir::spirv::StorageClass::Function),
+                mlir::spirv::StorageClass::Function, /*initializer=*/nullptr);
+            mlir::OpBuilder builder(construct);
+            const mlir::Type index = builder.getI32Type();
+            for (auto [member, value] : llvm::enumerate(construct.getConstituents())) {
+                mlir::Value position = mlir::spirv::ConstantOp::create(
+                    builder, location, index, builder.getI32IntegerAttr(static_cast<int32_t>(member)));
+                mlir::Value pointer = mlir::spirv::AccessChainOp::create(builder, location, variable, position);
+                mlir::spirv::StoreOp::create(builder, location, pointer, value);
+            }
+            construct.replaceAllUsesWith(mlir::spirv::LoadOp::create(builder, location, variable).getResult());
+            construct.erase();
+        }
+    }
+};
+
 // Must run after SPIRVUpdateVCE, which rewrites the triple from MLIR's type and op capability interfaces. Those
 // interfaces miss sampled arrayed cube images, and OpImageQuerySizeLod is only materialized after serialization.
 struct RequireImageCapabilitiesPass
@@ -369,9 +416,11 @@ bool compileSpirv(PreparedModule &prepared, const TargetProfile &profile, std::v
     });
     {
         mlir::PassManager passManager(&context);
-        passManager.addNestedPass<mlir::gpu::GPUModuleOp>(mlir::vernon::createVernonLowerGPUSynchronizationPass(true));
+        passManager.addNestedPass<mlir::gpu::GPUModuleOp>(mlir::vernon::createVernonLowerGPUSynchronizationPass(
+            true, target == VERNON_TARGET_OPENGL || target == VERNON_TARGET_OPENGL_ES));
         passManager.addNestedPass<mlir::gpu::GPUModuleOp>(
             std::make_unique<AttachGpuSpirvTargetPass>(requireF32AtomicAdd));
+        passManager.addNestedPass<mlir::gpu::GPUModuleOp>(mlir::vernon::createVernonPromoteLocalTensorsPass(true));
         passManager.addNestedPass<mlir::gpu::GPUModuleOp>(mlir::vernon::createVernonLowerGPUTensorsPass(true));
         passManager.addNestedPass<mlir::gpu::GPUModuleOp>(mlir::vernon::createVernonLowerMulOverflowChecksPass());
         passManager.addNestedPass<mlir::gpu::GPUModuleOp>(mlir::vernon::createVernonExpandFloorCeilDivisionPass());
@@ -382,6 +431,8 @@ bool compileSpirv(PreparedModule &prepared, const TargetProfile &profile, std::v
             : target == VERNON_TARGET_DIRECTX ? mlir::vernon::SpirvInterfaceAbi::DirectX
                                               : mlir::vernon::SpirvInterfaceAbi::NativeUniforms));
         passManager.addNestedPass<mlir::spirv::ModuleOp>(std::make_unique<ForwardCompositeMembersPass>());
+        if (target == VERNON_TARGET_DIRECTX)
+            passManager.addNestedPass<mlir::spirv::ModuleOp>(std::make_unique<StoreEscapingCompositesPass>());
         passManager.addNestedPass<mlir::spirv::ModuleOp>(mlir::spirv::createSPIRVLowerABIAttributesPass());
         passManager.addNestedPass<mlir::spirv::ModuleOp>(mlir::vernon::createVernonDecorateNonWritableStoragePass());
         passManager.addNestedPass<mlir::spirv::ModuleOp>(std::make_unique<AttachSpirvTargetPass>(requireF32AtomicAdd));

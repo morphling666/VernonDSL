@@ -169,8 +169,8 @@ class UnrelatedOutputs:
 
 class IncrementChain(vd.Module):
     def forward(self, source: vd.TensorStorage) -> vd.TensorStorage:
-        intermediate = vd.empty_like(source)
-        output = vd.empty_like(source)
+        intermediate = vd.storage.empty_like(source)
+        output = vd.storage.empty_like(source)
         program_increment(intermediate, source, grid=(4, 1, 1))
         program_increment(output, intermediate, grid=(4, 1, 1))
         return output
@@ -182,19 +182,19 @@ class DynamicIncrement(vd.Module):
         source: vd.TensorView[vd.f32, (vd.dyn,), vd.read],
         count: vd.u32,
     ) -> vd.TensorStorage:
-        output = vd.empty_like(source)
+        output = vd.storage.empty_like(source)
         program_increment(output, source, grid=(count, 1, 1))
         return output
 
 
 class DiscardedIncrement(vd.Module):
     def forward(self, source: vd.TensorStorage) -> None:
-        program_increment(vd.empty_like(source), source, grid=(4, 1, 1))
+        program_increment(vd.storage.empty_like(source), source, grid=(4, 1, 1))
 
 
 class ParameterizedIncrement(vd.Module):
     def forward(self, source: vd.TensorStorage, amount: vd.f32) -> vd.TensorStorage:
-        output = vd.empty_like(source)
+        output = vd.storage.empty_like(source)
         program_add_parameter(output, source, amount, grid=(4, 1, 1))
         return output
 
@@ -212,15 +212,15 @@ class PersistentlyBoundIncrement(vd.Module):
 
 class Square(vd.Module):
     def forward(self, source: vd.TensorStorage) -> vd.TensorStorage:
-        output = vd.empty_like(source)
+        output = vd.storage.empty_like(source)
         program_square(source, output, grid=(1, 1, 1))
         return output
 
 
 class SquareChain(vd.Module):
     def forward(self, source: vd.TensorStorage) -> vd.TensorStorage:
-        intermediate = vd.empty_like(source)
-        output = vd.empty_like(source)
+        intermediate = vd.storage.empty_like(source)
+        output = vd.storage.empty_like(source)
         program_square(source, intermediate, grid=(1, 1, 1))
         program_square(intermediate, output, grid=(1, 1, 1))
         return output
@@ -228,8 +228,8 @@ class SquareChain(vd.Module):
 
 class FanOut(vd.Module):
     def forward(self, source: vd.TensorStorage) -> BranchOutputs:
-        square = vd.empty_like(source)
-        cube = vd.empty_like(source)
+        square = vd.storage.empty_like(source)
+        cube = vd.storage.empty_like(source)
         program_square(source, square, grid=(1, 1, 1))
         program_cube(source, cube, grid=(1, 1, 1))
         return BranchOutputs(square, cube)
@@ -237,21 +237,21 @@ class FanOut(vd.Module):
 
 class Product(vd.Module):
     def forward(self, left: vd.TensorStorage, right: vd.TensorStorage) -> vd.TensorStorage:
-        output = vd.empty_like(left)
+        output = vd.storage.empty_like(left)
         program_product(left, right, output, grid=(1, 1, 1))
         return output
 
 
 class AliasedProduct(vd.Module):
     def forward(self, source: vd.TensorStorage) -> vd.TensorStorage:
-        output = vd.empty_like(source)
+        output = vd.storage.empty_like(source)
         program_product(source, source, output, grid=(1, 1, 1))
         return output
 
 
 class Scale(vd.Module):
     def forward(self, source: vd.TensorStorage, factor: vd.f32) -> vd.TensorStorage:
-        output = vd.empty_like(source)
+        output = vd.storage.empty_like(source)
         program_scale(source, factor, output, grid=(1, 1, 1))
         return output
 
@@ -266,14 +266,14 @@ class ValueParameters(vd.Module):
         tensor: vd.Tensor[vd.f32, (2,)],
         record: ProgramValueRecord,
     ) -> vd.TensorStorage:
-        output = vd.zeros(dtype=vd.f32, shape=(1,))
+        output = vd.storage.zeros(dtype=vd.f32, shape=(1,))
         program_value_parameters(output, scalar, vector, matrix, pair, tensor, record, grid=(1, 1, 1))
         return output
 
 
 class StridedSquareSum(vd.Module):
     def forward(self, source: vd.TensorView[vd.f32, (vd.dyn,), vd.read]) -> vd.TensorStorage:
-        output = vd.zeros(dtype=vd.f32, shape=(1,))
+        output = vd.storage.zeros(dtype=vd.f32, shape=(1,))
         program_strided_square_sum(source, output, grid=(1, 1, 1))
         return output
 
@@ -284,7 +284,7 @@ class TextureRoundTrip(vd.Module):
         image: vd.Texture["3d", vd.rgba32_float, vd.read_write],  # noqa: F722
         marker: vd.TensorStorage,
     ) -> vd.TensorStorage:
-        output = vd.empty_like(marker)
+        output = vd.storage.empty_like(marker)
         program_increment(output, marker, grid=(1, 1, 1))
         program_texture_round_trip(image, grid=(1, 1, 1))
         return output
@@ -303,22 +303,22 @@ class StoreThenSample(vd.Module):
 
 class AggregateObjective(vd.Module):
     def forward(self, particles: vd.TensorStorage) -> vd.TensorStorage:
-        loss = vd.zeros(dtype=vd.f32, shape=(1,))
+        loss = vd.storage.zeros(dtype=vd.f32, shape=(1,))
         aggregate_storage_objective(particles, loss, grid=(1, 1, 1))
         return loss
 
 
 class GpuAggregateObjective(vd.Module):
     def forward(self, particles: vd.TensorStorage) -> vd.TensorStorage:
-        loss = vd.zeros(dtype=vd.f32, shape=(1,))
+        loss = vd.storage.zeros(dtype=vd.f32, shape=(1,))
         gpu_particle_objective(particles, loss, grid=(1, 1, 1))
         return loss
 
 
 class AggregateFanOut(vd.Module):
     def forward(self, particles: vd.TensorStorage) -> AggregateOutputs:
-        first = vd.zeros(dtype=vd.f32, shape=(1,))
-        second = vd.zeros(dtype=vd.f32, shape=(1,))
+        first = vd.storage.zeros(dtype=vd.f32, shape=(1,))
+        second = vd.storage.zeros(dtype=vd.f32, shape=(1,))
         aggregate_storage_objective(particles, first, grid=(1, 1, 1))
         aggregate_storage_objective(particles, second, grid=(1, 1, 1))
         return AggregateOutputs(first, second)
@@ -326,8 +326,8 @@ class AggregateFanOut(vd.Module):
 
 class UnrelatedAndSquare(vd.Module):
     def forward(self, unrelated: vd.TensorStorage, source: vd.TensorStorage) -> UnrelatedOutputs:
-        unrelated_output = vd.empty_like(unrelated)
-        square_output = vd.empty_like(source)
+        unrelated_output = vd.storage.empty_like(unrelated)
+        square_output = vd.storage.empty_like(source)
         program_increment(unrelated_output, unrelated, grid=(1, 1, 1))
         program_square(source, square_output, grid=(1, 1, 1))
         return UnrelatedOutputs(unrelated_output, square_output)

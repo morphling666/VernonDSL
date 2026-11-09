@@ -237,5 +237,22 @@ def integer_vectors(a: Vector[i32, 3], b: Vector[i32, 3]) -> Tuple[i32, Vector[i
 
 
 @vd.host(effects="pure")
+def inverse_trigonometry(a: f32) -> Vector[f32, 5]:
+    return Vector([vd.tan(a), vd.asin(clamp(a, -1.0, 1.0)), vd.atan(a), vd.tanh(a), vd.rsqrt(abs(a) + 1.0)])
+
+
+@vd.host(effects="pure")
+def rounding_classes(a: f32, b: f32) -> Vector[f32, 7]:
+    nan = vd.select(vd.isnan(a), 1.0, 0.0)
+    finite = vd.select(vd.isfinite(a), 1.0, 0.0)
+    return Vector([vd.ceil(a), vd.round(a), vd.trunc(a), vd.sign(a), vd.fma(a, b, 1.0), nan, finite])
+
+
+@vd.host(effects="pure")
+def integer_signs(a: i32, b: u32) -> Tuple[i32, u32]:
+    return Tuple(vd.sign(a), vd.sign(b))
+
+
+@vd.host(effects="pure")
 def literal_widths() -> Tuple[u64, i64, u32]:
     return Tuple(u64(18446744073709551615), i64(-9223372036854775807) - i64(1), u32(4294967295))

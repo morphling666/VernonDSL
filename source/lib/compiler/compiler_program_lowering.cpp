@@ -193,15 +193,29 @@ bool lowerCanonicalProgramStages(const llvm::json::Array &rawValues, const std::
             if (!canonicalComputeClosure(rawValues, storages, computePlan.endpointBindings.json(),
                                          computePlan.accesses.json(), *workgroups, operands, results, error))
                 return false;
-            canonicalNodes.emplace_back(llvm::json::Object{
-                {"id", node->getInteger("id").value_or(0)},
-                {"name", node->getString("name").value_or("").str()},
-                {"stage", requestId.str()},
-                {"operands", std::move(operands)},
-                {"results", std::move(results)},
-                {"bindings", computePlan.endpointBindings.take()},
-                {"accesses", computePlan.accesses.take()},
-                {"operation", llvm::json::Object{{"tag", "compute"}, {"workgroups", copyJsonArray(*workgroups)}}}});
+            llvm::json::Object operation{{"tag", "compute"}, {"workgroups", copyJsonArray(*workgroups)}};
+            if (std::optional<llvm::StringRef> counts = node->getString("grid_counts")) {
+                std::optional<int64_t> argument;
+                if (const llvm::json::Array *rows = compiledEntry.getArray("arguments"))
+                    for (auto [ordinal, rowValue] : llvm::enumerate(*rows))
+                        if (const llvm::json::Object *row = rowValue.getAsObject();
+                            row && row->getString("vernon.source_name") == *counts)
+                            argument = row->getInteger("index").value_or(static_cast<int64_t>(ordinal));
+                if (!argument) {
+                    error = "compute node '" + node->getString("name").value_or("").str() +
+                            "' takes its workgroup counts from no kernel argument '" + counts->str() + "'";
+                    return false;
+                }
+                operation["workgroup_counts"] = *argument;
+            }
+            canonicalNodes.emplace_back(llvm::json::Object{{"id", node->getInteger("id").value_or(0)},
+                                                           {"name", node->getString("name").value_or("").str()},
+                                                           {"stage", requestId.str()},
+                                                           {"operands", std::move(operands)},
+                                                           {"results", std::move(results)},
+                                                           {"bindings", computePlan.endpointBindings.take()},
+                                                           {"accesses", computePlan.accesses.take()},
+                                                           {"operation", std::move(operation)}});
         }
     }
     return true;

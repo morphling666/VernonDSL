@@ -109,6 +109,42 @@ module {
     %r = "vernon.intrinsic"(%x, %y) {name = "pow"} : (f32, f32) -> f32
     func.return %r : f32
   }
+  func.func @asin(%x: f32) -> f32 {
+    %r = math.asin %x : f32
+    func.return %r : f32
+  }
+  func.func @atan(%x: f32) -> f32 {
+    %r = math.atan %x : f32
+    func.return %r : f32
+  }
+  func.func @tan(%x: f32) -> f32 {
+    %r = math.tan %x : f32
+    func.return %r : f32
+  }
+  func.func @tanh(%x: f32) -> f32 {
+    %r = math.tanh %x : f32
+    func.return %r : f32
+  }
+  func.func @rsqrt(%x: f32) -> f32 {
+    %r = math.rsqrt %x : f32
+    func.return %r : f32
+  }
+  func.func @ceil(%x: f32) -> f32 {
+    %r = math.ceil %x : f32
+    func.return %r : f32
+  }
+  func.func @roundeven(%x: f32) -> f32 {
+    %r = math.roundeven %x : f32
+    func.return %r : f32
+  }
+  func.func @trunc(%x: f32) -> f32 {
+    %r = math.trunc %x : f32
+    func.return %r : f32
+  }
+  func.func @fma(%a: f32, %b: f32, %c: f32) -> f32 {
+    %r = math.fma %a, %b, %c : f32
+    func.return %r : f32
+  }
 }
 )mlir",
                                            ParserConfig(&context));
@@ -143,6 +179,15 @@ module {
              {Requirement::operand(0), Requirement::operand(1), Requirement::result(0)},
              {1.4, 1.7},
              {1.7 * std::pow(1.4, 0.7), std::pow(1.4, 1.7) * std::log(1.4)}},
+            {"asin", "math.asin", {Requirement::operand(0)}, {0.4}, {1.0 / std::sqrt(1.0 - 0.4 * 0.4)}},
+            {"atan", "math.atan", {Requirement::operand(0)}, {0.4}, {1.0 / (1.0 + 0.4 * 0.4)}},
+            {"tan", "math.tan", {Requirement::result(0)}, {0.4}, {1.0 + std::tan(0.4) * std::tan(0.4)}},
+            {"tanh", "math.tanh", {Requirement::result(0)}, {0.4}, {1.0 - std::tanh(0.4) * std::tanh(0.4)}},
+            {"rsqrt", "math.rsqrt", {Requirement::result(0)}, {1.4}, {-0.5 * std::pow(1.4, -1.5)}},
+            {"ceil", "math.ceil", {}, {1.4}, {0.0}},
+            {"roundeven", "math.roundeven", {}, {1.4}, {0.0}},
+            {"trunc", "math.trunc", {}, {1.4}, {0.0}},
+            {"fma", "math.fma", {Requirement::operand(0), Requirement::operand(1)}, {1.3, 0.7, -0.4}, {0.7, 1.3, 1.0}},
         };
     }
 
@@ -184,6 +229,24 @@ module {
             result = std::sqrt(operand(0));
         else if (isa<math::AbsFOp>(operation))
             result = std::abs(operand(0));
+        else if (isa<math::AsinOp>(operation))
+            result = std::asin(operand(0));
+        else if (isa<math::AtanOp>(operation))
+            result = std::atan(operand(0));
+        else if (isa<math::TanOp>(operation))
+            result = std::tan(operand(0));
+        else if (isa<math::TanhOp>(operation))
+            result = std::tanh(operand(0));
+        else if (isa<math::RsqrtOp>(operation))
+            result = 1.0 / std::sqrt(operand(0));
+        else if (isa<math::CeilOp>(operation))
+            result = std::ceil(operand(0));
+        else if (isa<math::RoundEvenOp>(operation))
+            result = std::nearbyint(operand(0));
+        else if (isa<math::TruncOp>(operation))
+            result = std::trunc(operand(0));
+        else if (isa<math::FmaOp>(operation))
+            result = std::fma(operand(0), operand(1), operand(2));
         else if (isa<math::PowFOp>(operation) ||
                  (isa<IntrinsicOp>(operation) && cast<IntrinsicOp>(operation).getName() == "pow"))
             result = std::pow(operand(0), operand(1));
@@ -495,6 +558,7 @@ TEST_F(VernonAutodiffRulesTest, RegistryMatchesFrontendPureRuleInventoryAndPrima
     const SmallVector<std::pair<StringRef, SmallVector<Requirement>>> tensorRules = {
         {"arith.select", {Requirement::operand(0, {1, 2})}},
         {"tensor.extract", {}},
+        {"tensor.insert", {}},
         {"tensor.splat", {}},
         {"vernon.swizzle", {}},
         {"vernon.intrinsic.broadcast", {}},

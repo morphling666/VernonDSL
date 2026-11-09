@@ -40,7 +40,7 @@ from dataclasses import dataclass
 
 from ..frontend.model import ConcreteType
 from ..frontend.type_solver import common_type
-from ..language.ast_utils import dotted_name, tensor_update_parts
+from ..language.ast_utils import call_name, dotted_name, tensor_update_parts
 from ..language.slicing import AxisIndex, AxisRange, AxisSelection, is_slicing, plan_selection
 from .format_spec import FormatSpec, parse_format_spec, spec_text, value_kind
 from .layout import (
@@ -81,8 +81,29 @@ _LLVM_SCALARS = {"bool": "i1", "i32": "i32", "u32": "i32", "i64": "i64", "u64": 
 _BITS = {"i32": 32, "u32": 32, "i64": 64, "u64": 64}
 # Locals holding a record the function owns, zeroed at entry and released by every exit.
 _OWNED_LOCAL_KINDS = frozenset({"str", "storage", "list", "dict"})
-_UNARY_INTRINSICS = {"sqrt": "sqrt", "floor": "floor", "sin": "sin", "cos": "cos", "exp": "exp", "log": "log"}
-_LIBM = {"acos": ("acosf", "acos"), "atan2": ("atan2f", "atan2")}
+_UNARY_INTRINSICS = {
+    "sqrt": "sqrt",
+    "floor": "floor",
+    "ceil": "ceil",
+    # rint rounds half to even in the default rounding mode; roundeven needs SSE4.1 and the MSVC CRT has no roundevenf.
+    "round": "rint",
+    "trunc": "trunc",
+    "sin": "sin",
+    "cos": "cos",
+    "exp": "exp",
+    "log": "log",
+}
+_LIBM = {
+    "acos": ("acosf", "acos"),
+    "asin": ("asinf", "asin"),
+    "atan": ("atanf", "atan"),
+    "tan": ("tanf", "tan"),
+    "tanh": ("tanhf", "tanh"),
+    "atan2": ("atan2f", "atan2"),
+}
+_UNARY_FLOAT = frozenset({"sqrt", "rsqrt", "floor", "ceil", "round", "trunc", "sin", "cos", "exp", "log", *_LIBM}) - {
+    "atan2"
+}
 
 
 @dataclass(frozen=True)
@@ -126,9 +147,7 @@ def type_descriptor(value_type: ConcreteType) -> str:
 
 
 def _call_name(node: ast.Call) -> str:
-    if isinstance(node.func, ast.Name):
-        return node.func.id
-    return (dotted_name(node.func) or "").split(".")[-1]
+    return call_name(node.func)
 
 
 def _copied(node: ast.expr) -> ast.expr | None:
@@ -2067,7 +2086,7 @@ class _FunctionEmitter:
             source = self.storage_record(creation.args[0])
             memory = self.module.memory_type(info.expression_type(creation.args[0]))
             shape = self.value(f"getelementptr {memory}, ptr {source}, i32 0, i32 1")
-        elif _call_name(creation) == "from_values":
+        elif _call_name(creation) == "storage.from_values":
             values_type = info.expression_type(creation.args[0])
             values = (self.spill(self.expression(creation.args[0]), values_type), tensor_count(values_type) * size)
             shape = self.alloca(f"[{rank} x i64]")
@@ -2974,9 +2993,29 @@ class _FunctionEmitter:
             if name == "norm":
                 return length
             return self.build(vector_type, [self.binary_scalar("div", item, length, scalar) for item in left])
+        if name in {"isnan", "isfinite"}:
+            value_type = info.expression_type(arguments[0])
+            value = self.typed(arguments[0], value_type)
+            scalar = element_of(value_type).name
+            if value_type.kind != "tensor":
+                return self.classify(name, value, scalar)
+            items = [
+                self.classify(name, self.extract(value, value_type, index), scalar)
+                for index in range(tensor_count(value_type))
+            ]
+            return self.build(result_type, items)
         values = [self.typed(argument, result_type) for argument in arguments]
-        if name in {"abs", "sqrt", "floor", "sin", "cos", "exp", "log", "acos"}:
+        if name in _UNARY_FLOAT or name in {"abs", "sign"}:
             return self.elementwise(result_type, values, lambda value, scalar: self.unary_scalar(name, value, scalar))
+        if name == "fma":
+            return self.elementwise(
+                result_type,
+                values,
+                lambda a, b, c, scalar: self.value(
+                    f"call {_LLVM_SCALARS[scalar]} {self.module.intrinsic('fma', _LLVM_SCALARS[scalar], 3)}"
+                    f"({_LLVM_SCALARS[scalar]} {a}, {_LLVM_SCALARS[scalar]} {b}, {_LLVM_SCALARS[scalar]} {c})"
+                ),
+            )
         if name in {"min", "max", "pow", "atan2"}:
             return self.elementwise(
                 result_type, values, lambda left, right, scalar: self.binary_intrinsic(name, left, right, scalar)
@@ -2991,8 +3030,41 @@ class _FunctionEmitter:
             )
         raise TypeError(f"Host code cannot call '{name}'")
 
+    def classify(self, name: str, value: str, scalar: str) -> str:
+        """isnan or isfinite of one float."""
+
+        llvm_type = _LLVM_SCALARS[scalar]
+        if name == "isnan":
+            return self.value(f"fcmp uno {llvm_type} {value}, {value}")
+        magnitude = self.value(f"call {llvm_type} {self.module.intrinsic('fabs', llvm_type)}({llvm_type} {value})")
+        return self.value(f"fcmp one {llvm_type} {magnitude}, 0x7FF0000000000000")
+
+    def sign_scalar(self, value: str, scalar: str) -> str:
+        """numpy's sign: 1, -1 or 0, with NaN kept."""
+
+        llvm_type = _LLVM_SCALARS[scalar]
+        if _is_float(scalar):
+            positive = self.value(f"fcmp ogt {llvm_type} {value}, 0.0")
+            negative = self.value(f"fcmp olt {llvm_type} {value}, 0.0")
+            unordered = self.value(f"fcmp uno {llvm_type} {value}, {value}")
+            rest = self.value(f"select i1 {unordered}, {llvm_type} {value}, {llvm_type} 0.0")
+            rest = self.value(f"select i1 {negative}, {llvm_type} -1.0, {llvm_type} {rest}")
+            return self.value(f"select i1 {positive}, {llvm_type} 1.0, {llvm_type} {rest}")
+        if scalar.startswith("u"):
+            positive = self.value(f"icmp ugt {llvm_type} {value}, 0")
+            return self.value(f"select i1 {positive}, {llvm_type} 1, {llvm_type} 0")
+        positive = self.value(f"icmp sgt {llvm_type} {value}, 0")
+        negative = self.value(f"icmp slt {llvm_type} {value}, 0")
+        rest = self.value(f"select i1 {negative}, {llvm_type} -1, {llvm_type} 0")
+        return self.value(f"select i1 {positive}, {llvm_type} 1, {llvm_type} {rest}")
+
     def unary_scalar(self, name: str, value: str, scalar: str) -> str:
         llvm_type = _LLVM_SCALARS[scalar]
+        if name == "sign":
+            return self.sign_scalar(value, scalar)
+        if name == "rsqrt" and _is_float(scalar):
+            root = self.unary_scalar("sqrt", value, scalar)
+            return self.value(f"fdiv {llvm_type} 1.0, {root}")
         if not _is_float(scalar):
             if name != "abs":
                 raise ValueError(f"{name} requires floating-point operands")

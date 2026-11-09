@@ -55,19 +55,44 @@ enum class CommandKind : uint8_t {
 // The workgroup counts of a compute pass. Per axis a constant, or the scalar host Tensor of the ARGUMENT slot at
 // `argument` (`scalarBytes` 4 or 8, negative values rejected when signed); a linearized grid is instead the element
 // count of the first Stage argument that is a Tensor with a shape.
+// A node whose call passes its grid as a device tensor dispatches the three uint32_t in the buffer of Stage parameter
+// `device` instead, as the device reads them when the dispatch runs.
 struct ComputeGrid {
     uint64_t constant[3]{};
     uint64_t argument[3]{UINT64_MAX, UINT64_MAX, UINT64_MAX};
     uint8_t scalarBytes[3]{};
     bool scalarSigned[3]{};
     bool linearized{};
+    uint32_t device{UINT32_MAX};
 };
 
 // The workgroup counts of `grid` in `record`, before a linearized grid takes its count from the pass's arguments.
 [[nodiscard]] Result<std::array<uint32_t, 3>, std::string> gridCounts(const ComputeGrid &grid, const uint8_t *record);
 
-// A buffer the pass's Program owns for one call, such as `vd.zeros` scratch, which no caller binds: its bytes and
-// the row-major element shape and byte strides of the Value that owns it. The passes of one fragment that read the
+// Where a CPU or CUDA dispatch reads its workgroup counts when it runs, three contiguous uint32_t of a TensorView: the
+// record offsets of the view's address and of its element offset and first stride fields, `offsetBytes` and
+// `strideBytes` wide. An absent field (UINT64_MAX) is an offset of 0 or a stride of 1. The kernel's lane-exclusive
+// stores hold only for one workgroup on each of its `unitAxes`.
+struct DeviceCounts {
+    uint64_t address{UINT64_MAX};
+    uint64_t offset{UINT64_MAX};
+    uint64_t stride{UINT64_MAX};
+    uint32_t offsetBytes{};
+    uint32_t strideBytes{};
+    bool unitAxes[3]{};
+
+    bool present() const { return address != UINT64_MAX; }
+};
+
+// The device address of the three counts in `record` of `size` bytes.
+[[nodiscard]] Result<uint64_t, std::string> deviceCounts(const DeviceCounts &counts, const uint8_t *record,
+                                                         size_t size);
+
+// Whether the `read` counts may dispatch: one workgroup on each unit axis, or none at all.
+[[nodiscard]] Result<void, std::string> checkedCounts(const DeviceCounts &counts, const uint32_t read[3]);
+
+// A buffer the pass's Program owns for one call, such as `vd.storage.zeros` scratch, which no caller binds: its bytes
+// and the row-major element shape and byte strides of the Value that owns it. The passes of one fragment that read the
 // same Storage share one; a device allocates it on first use and zeroes it at the start of every call.
 struct InternalBuffer {
     uint64_t bytes{};
@@ -75,9 +100,9 @@ struct InternalBuffer {
     std::vector<int64_t> strides;
 };
 
-// An extent of an internal buffer that follows the call (a `vd.empty_like` of an input): extent `axis` of the Tensor
-// in the ARGUMENT slot at record offset `argument`, or the buffer's static extent when `argument` is UINT64_MAX. Such a
-// buffer's `bytes` is its element size, and its strides are row-major over the extents of each call.
+// An extent of an internal buffer that follows the call (a `vd.storage.empty_like` of an input): extent `axis` of the
+// Tensor in the ARGUMENT slot at record offset `argument`, or the buffer's static extent when `argument` is UINT64_MAX.
+// Such a buffer's `bytes` is its element size, and its strides are row-major over the extents of each call.
 struct InternalExtent {
     uint64_t argument{UINT64_MAX};
     uint32_t axis{};
@@ -185,6 +210,8 @@ struct DispatchCommand {
     uint64_t argumentsSize{};
     uint64_t gridOffset{};
     DispatchTape tape{};
+    // When present, the dispatch runs the counts these name in place of `gridOffset`'s.
+    DeviceCounts counts{};
     // A CPU kernel with results writes them to a zeroed frame of `resultsSize` bytes, committed after the dispatch.
     uint64_t resultsSize{};
     std::vector<ResultSum> resultSums;

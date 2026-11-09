@@ -229,6 +229,7 @@ void fillBackendCapabilities(const VernonRuntimeContext &context, VernonRuntimeC
     if (context.backend == VERNON_RUNTIME_CPU || context.backend == VERNON_RUNTIME_CUDA) {
         result.supports_compute = 1;
         result.supports_storage_buffers = 1;
+        result.supports_subgroups = 1;
         return;
     }
     if (context.backend == VERNON_RUNTIME_VULKAN || context.backend == VERNON_RUNTIME_DIRECTX12 ||
@@ -237,6 +238,16 @@ void fillBackendCapabilities(const VernonRuntimeContext &context, VernonRuntimeC
         result.supports_storage_buffers = 1;
         result.supports_graphics = 1;
         result.graphics_draw_abi_version = VERNON_PROGRAM_VERSION;
+        // Metal's SIMD-group lowering has not run on a device, so Metal reports no subgroups until it has.
+        result.supports_subgroups = 0;
+#if defined(VERNON_HAS_VULKAN_RUNTIME)
+        if (context.backend == VERNON_RUNTIME_VULKAN)
+            result.supports_subgroups = vulkanState(context).device->computeSubgroups;
+#endif
+#if defined(VERNON_HAS_DIRECTX12_RUNTIME)
+        if (context.backend == VERNON_RUNTIME_DIRECTX12)
+            result.supports_subgroups = directX12State(context).device->waveOperations;
+#endif
         if (context.backend == VERNON_RUNTIME_DIRECTX12)
             result.api_version_major = 12;
         return;
@@ -250,6 +261,7 @@ void fillBackendCapabilities(const VernonRuntimeContext &context, VernonRuntimeC
             ? (result.api_version_major > 3 || (result.api_version_major == 3 && result.api_version_minor >= 1))
             : (result.api_version_major > 4 || (result.api_version_major == 4 && result.api_version_minor >= 3));
     result.supports_storage_buffers = result.supports_compute;
+    result.supports_subgroups = openGLState(context).device->computeSubgroups;
     result.graphics_draw_abi_version = VERNON_PROGRAM_VERSION;
 }
 

@@ -385,6 +385,8 @@ FailureOr<SmallVector<Value>> buildComputeVjp(ComputeOp operation, const Autodif
     }
     if (context.resultCotangents.size() != cotangentResults.size())
         return operation.emitOpError("Program VJP cotangent count does not match active results");
+    if (operation.getGridCounts())
+        return operation.emitOpError("Program VJP cannot differentiate a dispatch sized by device workgroup counts");
     SmallVector<Attribute> operandNames;
     SmallVector<Attribute> operandRoles;
     SmallVector<Attribute> operandSources;

@@ -189,6 +189,14 @@ class AllocOp:
 
 
 @dataclass(frozen=True)
+class DeviceGrid:
+    """The workgroup counts a dispatch reads on the device when it runs, from the u32 (3,) TensorView bound to the
+    kernel parameter `parameter`."""
+
+    parameter: str
+
+
+@dataclass(frozen=True)
 class KernelCallOp:
     id: int
     kind: OperationKind
@@ -198,7 +206,7 @@ class KernelCallOp:
     parameters: tuple[KernelParameter, ...]
     inputs: Mapping[str, int]
     outputs: Mapping[str, int]
-    grid: tuple[DispatchControl, DispatchControl, DispatchControl]
+    grid: tuple[DispatchControl, DispatchControl, DispatchControl] | DeviceGrid
     specializations: tuple[SpecializationAssignment, ...]
 
 
@@ -343,7 +351,7 @@ class OperationGraph:
         bindings: Mapping[str, Any],
         binding_slots: Mapping[str, int],
         parameters: tuple[KernelParameter, ...],
-        grid: tuple[int | GraphValueInput, int | GraphValueInput, int | GraphValueInput],
+        grid: tuple[int | GraphValueInput, int | GraphValueInput, int | GraphValueInput] | DeviceGrid,
         specializations: tuple[SpecializationAssignment, ...],
     ) -> KernelCallOp:
         operation_id = len(self._nodes)
@@ -367,7 +375,9 @@ class OperationGraph:
             parameters,
             MappingProxyType(inputs),
             MappingProxyType(outputs),
-            tuple(DispatchControl.from_value(component) for component in grid),
+            grid
+            if isinstance(grid, DeviceGrid)
+            else tuple(DispatchControl.from_value(component) for component in grid),
             specializations,
         )
         self._nodes.append(operation)
@@ -532,6 +542,7 @@ class OperationGraph:
 
 __all__ = [
     "AllocOp",
+    "DeviceGrid",
     "DispatchControl",
     "DispatchControlKind",
     "GraphBuffer",

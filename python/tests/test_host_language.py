@@ -86,7 +86,11 @@ def _count_registry(calls: list[int]) -> ExternRegistry:
     return registry
 
 
-_SEMANTICS_ENTRIES = sorted({name for name, _, _ in parity_cases.EXACT_CASES} | {"transcendental"})
+_SEMANTICS_ENTRIES = sorted(
+    {name for name, _, _ in parity_cases.EXACT_CASES}
+    | {"transcendental", "inverse_trigonometry", "rounding_classes", "integer_signs"}
+)
+_ROUNDING_EDGES = (2.5, -2.5, 0.5, -0.5, 1.5, -1.7, 0.0, -0.0, 3.0, 1.0e9 + 0.5, math.nan, math.inf, -math.inf)
 
 
 @pytest.fixture(scope="module")
@@ -172,6 +176,46 @@ def test_compiled_transcendental_functions_follow_libm(compiled: tuple[LinkedHos
         np.testing.assert_allclose(np.asarray(library.call("transcendental", *arguments)), expected, rtol=2e-6)
 
 
+def _rounding_classes_expected(a: float, b: float) -> np.ndarray:
+    x, y = np.float32(a), np.float32(b)
+    with np.errstate(invalid="ignore"):
+        fused = np.float32(np.float64(x) * np.float64(y) + 1.0)
+        return np.array(
+            (np.ceil(x), np.rint(x), np.trunc(x), np.sign(x), fused, np.isnan(x), np.isfinite(x)), dtype=np.float32
+        )
+
+
+def test_compiled_rounding_and_classification_match_numpy(compiled: tuple[LinkedHost, list[int]]) -> None:
+    library, _ = compiled
+    for a in _ROUNDING_EDGES:
+        actual = np.asarray(library.call("rounding_classes", a, 3.0), dtype=np.float32)
+        expected = _rounding_classes_expected(a, 3.0)
+        np.testing.assert_array_equal(actual, expected, err_msg=f"rounding_classes({a})")
+        if not math.isnan(a):
+            np.testing.assert_array_equal(np.signbit(actual[:4]), np.signbit(expected[:4]), err_msg=f"sign of {a}")
+    assert tuple(library.call("integer_signs", -7, 0)) == (-1, 0)
+    assert tuple(library.call("integer_signs", 0, 4000000000)) == (0, 1)
+    assert tuple(library.call("integer_signs", 9, 1)) == (1, 1)
+
+
+def test_compiled_inverse_trigonometry_follows_libm(compiled: tuple[LinkedHost, list[int]]) -> None:
+    library, _ = compiled
+    for a in (0.5, -0.75, 1.0, -2.0, 3.0, 0.0):
+        x = np.float32(a)
+        expected = (np.tan(x), np.arcsin(np.clip(x, -1, 1)), np.arctan(x), np.tanh(x), 1 / np.sqrt(abs(x) + 1))
+        np.testing.assert_allclose(np.asarray(library.call("inverse_trigonometry", a)), expected, rtol=2e-6, atol=1e-7)
+
+
+def test_python_mode_rounds_and_classifies_like_compiled_code(compiled: tuple[LinkedHost, list[int]]) -> None:
+    library, _ = compiled
+    for a in _ROUNDING_EDGES:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            python = np.asarray(_flatten(_plain(semantics.rounding_classes(a, 3.0))), dtype=np.float32)
+        np.testing.assert_array_equal(python, library.call("rounding_classes", a, 3.0), err_msg=f"{a}")
+    assert tuple(int(value) for value in semantics.integer_signs(-7, 0)) == (-1, 0)
+
+
 def test_python_mode_differs_from_compiled_code_only_where_known() -> None:
     calls: list[int] = []
     differences = {}
@@ -193,6 +237,7 @@ def test_python_mode_agrees_with_compiled_code_on_finite_float_arithmetic(
             ("rounding", (a, b)),
             ("vectors", ((a, b, a * 0.5), (b, 1.0, -a))),
             ("transcendental", (a,)),
+            ("inverse_trigonometry", (a,)),
         ):
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", RuntimeWarning)
@@ -769,6 +814,83 @@ def test_rebinding_an_extern_reloads_the_compiled_module() -> None:
             """,
             "chained comparisons",
         ),
+        (
+            """
+            @vd.host(effects="pure")
+            def run(value: i32) -> i32:
+                return vd.fma(value, value, value)
+            """,
+            "fma requires three floating-point arguments",
+        ),
+        (
+            """
+            @vd.host(effects="pure")
+            def run(value: f32) -> f32:
+                return vd.fma(value, value)
+            """,
+            "fma requires three floating-point arguments",
+        ),
+        (
+            """
+            @vd.host(effects="pure")
+            def run(value: i32) -> i32:
+                return vd.floor(value)
+            """,
+            "floor requires one floating-point argument",
+        ),
+        (
+            """
+            @vd.host(effects="pure")
+            def run(values: Vector[f32, 3]) -> f32:
+                return vd.clamp(values[0], 0.0)
+            """,
+            "clamp requires three numeric arguments",
+        ),
+        (
+            """
+            @vd.host(effects="pure")
+            def run(values: Vector[f32, 3]) -> f32:
+                return vd.norm(values[0])
+            """,
+            "norm requires one floating-point Tensor",
+        ),
+        (
+            """
+            @vd.host(effects="pure")
+            def run(value: f32) -> f32:
+                return round(value)
+            """,
+            "a bare 'round' is Python's builtin",
+        ),
+        (
+            """
+            from vernon_dsl import round
+
+            @vd.host(effects="pure")
+            def run(value: f32) -> f32:
+                return round(value)
+            """,
+            "a bare 'round' is Python's builtin",
+        ),
+        (
+            """
+            from math import floor
+
+            @vd.host(effects="pure")
+            def run(value: f32) -> f32:
+                return floor(value)
+            """,
+            "'floor' comes from 'math'",
+        ),
+        (
+            """
+            @vd.host(effects="pure")
+            def run() -> i32:
+                lanes = vd.tensor.zeros(f32, (4,))
+                return 0
+            """,
+            "vd.tensor.zeros builds a Tensor Value in device code",
+        ),
     ],
 )
 def test_host_diagnostics(tmp_path: Path, body: str, message: str) -> None:
@@ -785,6 +907,25 @@ def test_host_diagnostics(tmp_path: Path, body: str, message: str) -> None:
     source.write_text(header + textwrap.dedent(body))
     with pytest.raises(CompileError, match=message):
         load_host_program(source, "run")
+
+
+def test_rounding_keeps_the_float_type(tmp_path: Path) -> None:
+    source = tmp_path / "rounding.py"
+    source.write_text(
+        textwrap.dedent(
+            """
+            import vernon_dsl as vd
+            from vernon_dsl import f32
+
+            @vd.host(effects="pure")
+            def run(value: f32) -> f32:
+                return vd.round(value)
+            """
+        )
+    )
+    load_host_program(source, "run")
+    rounded = _load_module(source, "rounding").run.call(2.5)
+    assert np.asarray(rounded).dtype.kind == "f" and rounded == 2.0
 
 
 def test_device_function_cannot_call_host_code(tmp_path: Path) -> None:

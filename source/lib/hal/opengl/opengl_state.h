@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -70,7 +71,9 @@ struct DeviceState {
                     std::string &error);
     // Removes the debug callback and deletes pooled queries; the context must be current.
     void shutdown();
-    bool makeCurrent() const noexcept;
+    // Makes the context current on the calling thread, which becomes the context's thread, and runs the deletions
+    // that other threads deferred to it. Call with `mutex` held.
+    bool makeCurrent() noexcept;
     bool supportsCompute() const;
     bool apiVersionAtLeast(uint32_t major, uint32_t minor) const;
     bool hasExtension(std::string_view name) const;
@@ -78,6 +81,7 @@ struct DeviceState {
     bool createBuffer(Buffer &buffer, size_t size, std::string &error);
     void importBuffer(Buffer &buffer, Uint name);
     void destroyBuffer(Buffer &buffer);
+    void destroyBufferName(Uint name);
     bool uploadBuffer(const Buffer &buffer, size_t offset, const void *source, size_t size, std::string &error);
     bool downloadBuffer(const Buffer &buffer, size_t offset, void *destination, size_t size, std::string &error);
     bool copyBuffer(const Buffer &source, size_t sourceOffset, const Buffer &destination, size_t destinationOffset,
@@ -154,6 +158,9 @@ struct DeviceState {
     bool labels{};
     // GL_GPU_DISJOINT_EXT can be read; without it, timers cannot tell that a disjoint event invalidated them.
     bool disjointQueryable{};
+    // Compute shaders have the basic, arithmetic and ballot subgroup operations of GL_KHR_shader_subgroup, the ones
+    // that SPIR-V to GLSL translation emits.
+    bool computeSubgroups{};
     std::vector<std::string> extensions;
     // A complete framebuffer per attachment set that a rendering scope used. Deleting a texture destroys the
     // framebuffers attaching it: GL may reuse its name, and a framebuffer that is not bound keeps it alive.
@@ -168,6 +175,22 @@ private:
     Uint readFramebuffer(const Image &image, Enum target, Int mipLevel, Int layer, Enum attachment);
     Uint depthStencilCopyProgram(Enum target, DepthStencilAspect aspect, std::string &error);
     Size debugLabelLength(std::string_view label) const;
+    // A deletion on a thread other than the context's would have to make the context current there, which fails
+    // while the context is current on its own thread and otherwise takes it away from that thread. Python's garbage
+    // collector runs finalizers on whichever thread allocates, so such deletions wait for the context's thread.
+    // Destroying the device itself is not deferred: its owner destroys it on the context's thread.
+    enum class ObjectKind : uint8_t { Buffer, Texture, ImportedTexture, Sampler, Program, VertexArray, Framebuffer };
+    struct DeferredDeletion {
+        ObjectKind kind;
+        Uint name;
+    };
+    // Queues the deletion when the caller is not on the context's thread. A deletion that cannot be queued leaves its
+    // name to the context, which frees it when it is destroyed.
+    bool deferredToContextThread(ObjectKind kind, Uint name) noexcept;
+    void deleteDeferred(DeferredDeletion deletion);
+
+    std::thread::id contextThread;
+    std::vector<DeferredDeletion> deferredDeletions;
 
     // Errors not yet reported by a submission. The debug callback may add to it on any thread. The first message is
     // kept with the number of errors.

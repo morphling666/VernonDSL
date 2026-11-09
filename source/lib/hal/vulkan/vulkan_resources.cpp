@@ -502,8 +502,8 @@ public:
         : state_(state), pool_(std::make_shared<BufferPool<NativeBuffer>>([state](uint64_t size) {
               using Created = Result<std::unique_ptr<NativeBuffer>, std::string>;
               vulkan::Buffer native{};
-              auto created =
-                  vulkan::createBuffer(*state, size, VERNON_HAL_BUFFER_STORAGE, VERNON_HAL_MEMORY_DEVICE, native);
+              auto created = vulkan::createBuffer(*state, size, VERNON_HAL_BUFFER_STORAGE | VERNON_HAL_BUFFER_INDIRECT,
+                                                  VERNON_HAL_MEMORY_DEVICE, native);
               if (created.isErr())
                   return Created{err("cannot create a Vulkan buffer: " + created.error())};
               return Created{ok(std::make_unique<NativeBuffer>(state, native, size))};

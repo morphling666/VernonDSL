@@ -7,6 +7,7 @@
 
 #include "VernonSpirvImageFormat.h"
 #include "VernonSpirvMath.h"
+#include "VernonTensorElementAccess.h"
 #include "runtime/interface_names.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -91,7 +92,7 @@ spirv::ArrayType getIntegerMatrixType(Type type) {
     auto array = dyn_cast<spirv::ArrayType>(type);
     auto column = array ? dyn_cast<mlir::VectorType>(array.getElementType()) : mlir::VectorType{};
     if (!column || !isa<IntegerType>(column.getElementType()) || array.getNumElements() < 2 ||
-        array.getNumElements() > 4)
+        array.getNumElements() > kNativeVectorElementLimit)
         return {};
     return array;
 }
@@ -1401,12 +1402,20 @@ FailureOr<Value> translateOperation(Operation &operation, OpBuilder &builder, IR
             return failure();
         StringRef operationName = llvm::StringSwitch<StringRef>(operation.getName().getStringRef())
                                       .Case(math::AcosOp::getOperationName(), "spirv.GL.Acos")
+                                      .Case(math::AsinOp::getOperationName(), "spirv.GL.Asin")
+                                      .Case(math::AtanOp::getOperationName(), "spirv.GL.Atan")
                                       .Case(math::SinOp::getOperationName(), "spirv.GL.Sin")
                                       .Case(math::CosOp::getOperationName(), "spirv.GL.Cos")
+                                      .Case(math::TanOp::getOperationName(), "spirv.GL.Tan")
+                                      .Case(math::TanhOp::getOperationName(), "spirv.GL.Tanh")
                                       .Case(math::ExpOp::getOperationName(), "spirv.GL.Exp")
                                       .Case(math::FloorOp::getOperationName(), "spirv.GL.Floor")
+                                      .Case(math::CeilOp::getOperationName(), "spirv.GL.Ceil")
+                                      .Case(math::RoundEvenOp::getOperationName(), "spirv.GL.RoundEven")
                                       .Case(math::LogOp::getOperationName(), "spirv.GL.Log")
                                       .Case(math::SqrtOp::getOperationName(), "spirv.GL.Sqrt")
+                                      .Case(math::RsqrtOp::getOperationName(), "spirv.GL.InverseSqrt")
+                                      .Case(math::IsNaNOp::getOperationName(), "spirv.IsNan")
                                       .Case(math::AbsFOp::getOperationName(), "spirv.GL.FAbs")
                                       .Case(math::AbsIOp::getOperationName(), "spirv.GL.SAbs")
                                       .Default("");
@@ -1416,6 +1425,34 @@ FailureOr<Value> translateOperation(Operation &operation, OpBuilder &builder, IR
             state.addTypes(*resultType);
             return builder.create(state)->getResult(0);
         }
+    }
+
+    if (isa<math::TruncOp, math::IsFiniteOp>(operation)) {
+        Value operand = mapped(operation.getOperand(0));
+        FailureOr<Type> resultType = convertValueType(operation.getResult(0).getType());
+        if (!operand || failed(resultType))
+            return failure();
+        const bool trunc = isa<math::TruncOp>(operation);
+        return lowerCompositeElementwise(location, *resultType, ArrayRef<Value>{operand}, builder,
+                                         [&](Type type, ArrayRef<Value> values) -> FailureOr<Value> {
+                                             if (trunc)
+                                                 return lowerTruncToSpirv(location, type, values[0], builder);
+                                             return lowerIsFiniteToSpirv(location, values[0], builder);
+                                         });
+    }
+
+    if (auto fma = dyn_cast<math::FmaOp>(operation)) {
+        Value a = mapped(fma.getA());
+        Value b = mapped(fma.getB());
+        Value c = mapped(fma.getC());
+        FailureOr<Type> resultType = convertValueType(fma.getType());
+        if (!a || !b || !c || failed(resultType))
+            return failure();
+        return lowerCompositeElementwise(
+            location, *resultType, ArrayRef<Value>{a, b, c}, builder,
+            [&](Type type, ArrayRef<Value> values) -> FailureOr<Value> {
+                return spirv::GLFmaOp::create(builder, location, type, values[0], values[1], values[2]).getResult();
+            });
     }
 
     if (auto atan2 = dyn_cast<math::Atan2Op>(operation)) {
@@ -1461,9 +1498,15 @@ FailureOr<Value> translateOperation(Operation &operation, OpBuilder &builder, IR
         case arith::CmpFPredicate::UGE:
             return spirv::FUnordGreaterThanEqualOp::create(builder, location, lhs, rhs).getResult();
         case arith::CmpFPredicate::ORD:
-            return spirv::OrderedOp::create(builder, location, lhs, rhs).getResult();
-        case arith::CmpFPredicate::UNO:
-            return spirv::UnorderedOp::create(builder, location, lhs, rhs).getResult();
+        case arith::CmpFPredicate::UNO: {
+            // OpOrdered and OpUnordered need the Kernel capability, which shaders lack.
+            Value lhsNan = spirv::IsNanOp::create(builder, location, lhs);
+            Value rhsNan = spirv::IsNanOp::create(builder, location, rhs);
+            Value unordered = spirv::LogicalOrOp::create(builder, location, lhsNan, rhsNan);
+            if (compare.getPredicate() == arith::CmpFPredicate::UNO)
+                return unordered;
+            return spirv::LogicalNotOp::create(builder, location, unordered).getResult();
+        }
         default:
             return failure();
         }

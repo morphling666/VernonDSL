@@ -6,10 +6,13 @@ import copy
 import dataclasses
 import hashlib
 import inspect
+import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar, Protocol, cast
+
+import numpy as np
 
 from .._dtypes import NUMPY_DTYPE_BY_SCALAR
 from .._markers import is_struct_class, mark
@@ -20,6 +23,7 @@ from ..compiler import Compiler, FrontendCompileRequest, FrontendCompileResult
 from ..frontend.model import ConcreteType
 from ..frontend.runtime_types import resolved_annotations, resolved_leaf_annotations
 from ..host_values import pack_host_value
+from ..operation_graph import DeviceGrid
 from ..types import (
     Specialization,
     SpecializationAssignment,
@@ -103,7 +107,7 @@ class Kernel:
         self._globals = function.__globals__
         self._frontend_cache = _ArtifactCache()
         self.compile_count = 0
-        self._linked: _LinkedLaunch | None = None
+        self._launch: weakref.ref[_LinkedLaunch] | None = None
         # (session, epoch) at which linking last failed, so unsupported kernels do not retry on every call.
         self._unlinkable: tuple[int, int] | None = None
 
@@ -243,6 +247,27 @@ class Kernel:
             for name, value in zip(source_parameters, arguments, strict=True)
             for leaf, _, leaf_value in params_leaf_items(name, annotations.get(name), value)
         ]
+
+    def _device_grid(self, lowered: _LoweredKernel, leaves: list[tuple[str, Any]], counts: Any) -> DeviceGrid:
+        """The device grid of a call passing `counts` as `grid=`. Every parameter they are bound to reads a u32 (3,)
+        TensorView, so the call writes no buffer its dispatch reads its counts from."""
+        typed = {parameter.name: parameter.type for parameter in self._typed_entry(lowered).parameters}
+        bound = [name for name, value in leaves if value is counts]
+        if not bound:
+            raise TypeError("a grid of device workgroup counts must be one of the kernel's arguments")
+        for name in bound:
+            view = typed[name]
+            element = view.arguments[0] if view.kind == "tensor_view" else None
+            if not (
+                isinstance(element, ConcreteType)
+                and element.kind == "scalar"
+                and element.name == "u32"
+                and tuple(view.arguments[1]) == (3,)  # type: ignore[arg-type]
+            ):
+                raise TypeError(f"device workgroup counts {name!r} must be a TensorView[u32, (3,), read]")
+            if view.arguments[2] != "read":
+                raise TypeError(f"device workgroup counts {name!r} are read-only for the call they size")
+        return DeviceGrid(bound[0])
 
     def _normalize_arguments(
         self,
@@ -599,11 +624,11 @@ class Kernel:
         compiled.specialization.invoke(dataclasses.replace(compiled.invocation, inputs=actual, outputs=outputs))
 
     def _link(self) -> None:
-        """Links the unspecialized kernel as a schedule on the CPU or CUDA, when each launch argument is a TensorView or
-        scalar."""
+        """Links the unspecialized kernel as a schedule when each launch argument is a TensorView or scalar: over its
+        kernel fragment on the CPU and CUDA, and as its executable's pass schedule on a graphics device."""
         state = _session_state()
         epoch = source_epoch.value
-        if state.arch not in {cpu, cuda} or self._unlinkable == (state.identity, epoch):
+        if self._unlinkable == (state.identity, epoch):
             return
         linked = self._linked
         if linked is not None and linked.session == state.identity and linked.epoch == epoch:
@@ -612,46 +637,70 @@ class Kernel:
         epoch = source_epoch.watch((self._file, *(path for path, _ in self._dependency_hashes(lowered.frontend))))
         compiled = self.specialize(None, lowered=lowered)
         deployment = compiled.specialization.deployment
+        compute = state.arch in {cpu, cuda}
         stages = deployment.compiled_stages if state.arch == cpu else deployment.device_stages
         source_parameters = tuple(
             argument.arg for argument in lowered.function.args.args if argument.arg not in lowered.builtins
         )
         typed = {parameter.name: parameter.type.kind for parameter in self._typed_entry(lowered).parameters}
-        kinds = [{"tensor_view": "buffer", "scalar": "scalar"}.get(typed[name]) for name in source_parameters]
+        # A params group flattens into leaves the typed entry names instead, so it has no kind here and stays unlinked.
+        kinds = [{"tensor_view": "buffer", "scalar": "scalar"}.get(typed.get(name, "")) for name in source_parameters]
+        eligible = self._parameter_names(lowered) == source_parameters and None not in kinds
         schedule = None
-        if len(stages) == 1 and self._parameter_names(lowered) == source_parameters and None not in kinds:
-            try:
-                if state.arch == cpu:
-                    _, entry, program = stages[0]
-                    schedule = state.native._ScheduleKernel(
-                        state.native_runtime, program, entry, TensorStorage, TensorView
-                    )
-                else:
-                    entry, reflection, artifact = stages[0]
-                    schedule = state.native._ScheduleKernel(
-                        state.native_runtime,
-                        None,
-                        entry,
-                        TensorStorage,
-                        TensorView,
-                        reflection=reflection,
-                        artifact=artifact,
-                        residency_key=state.identity,
-                    )
-            except ValueError:
-                schedule = None
-        if schedule is None or list(schedule.slot_kinds) != kinds:
+        try:
+            if eligible and not compute:
+                schedule = state.native._ProgramKernel(
+                    compiled.specialization.executable,
+                    list(source_parameters),
+                    TensorStorage,
+                    TensorView,
+                    state.identity,
+                )
+            elif eligible and len(stages) == 1 and state.arch == cpu:
+                _, entry, program = stages[0]
+                schedule = state.native._ScheduleKernel(state.native_runtime, program, entry, TensorStorage, TensorView)
+            elif eligible and len(stages) == 1:
+                entry, reflection, artifact = stages[0]
+                schedule = state.native._ScheduleKernel(
+                    state.native_runtime,
+                    None,
+                    entry,
+                    TensorStorage,
+                    TensorView,
+                    reflection=reflection,
+                    artifact=artifact,
+                    residency_key=state.identity,
+                )
+        except ValueError:
+            schedule = None
+        if schedule is None or (compute and list(schedule.slot_kinds) != kinds):
             self._unlinkable = (state.identity, epoch)
             return
-        self._linked = _LinkedLaunch(state.identity, epoch, schedule)
+        launch = _LinkedLaunch(state.identity, epoch, schedule)
+        # The schedule keeps its session's device alive, so only the session's cache partition may own it.
+        self._cache.get_or_create(state, (_LinkedLaunch, self), lambda: launch, lambda current: current is launch)
+        self._launch = weakref.ref(launch)
+
+    @property
+    def _linked(self) -> _LinkedLaunch | None:
+        return self._launch() if self._launch is not None else None
 
     def __call__(
         self,
         *arguments: Any,
-        grid: tuple[object, object, object] | None = None,
+        grid: Any = None,
         specializations: Mapping[Specialization, object] | None = None,
     ) -> None:
-        linked = self._linked
+        if isinstance(grid, (TensorStorage, TensorView)):
+            lowered = self._lower(specialization_key(specializations))
+            self._device_grid(lowered, self._launch_leaves(lowered, arguments), grid)
+            # The record a linked call fills holds host grid slots, so an eager call reads its counts back.
+            counts = np.asarray(grid.to_numpy()).reshape(-1)
+            if not counts.all():
+                return None
+            grid = tuple(int(count) for count in counts)
+        launch = self._launch
+        linked = launch() if launch is not None else None
         if (
             linked is not None
             and grid is not None

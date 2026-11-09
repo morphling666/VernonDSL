@@ -21,20 +21,24 @@ import vernon_dsl as vd
 assert "vernon_dsl._native" not in sys.modules
 assert set(vd.__all__) <= set(dir(vd))
 
-from vernon_dsl import Architecture, Module, ProgramAssetDeclaration, RenderPass, TensorStorage, zeros
+from vernon_dsl import Architecture, Module, ProgramAssetDeclaration, RenderPass, TensorStorage, storage, tensor
 from vernon_dsl.module import Module as ExpectedModule
 from vernon_dsl.program_assets import ProgramAssetDeclaration as ExpectedProgramAssetDeclaration
 from vernon_dsl.render import RenderPass as ExpectedRenderPass
 from vernon_dsl.runtime import Architecture as ExpectedArchitecture
 from vernon_dsl.runtime import TensorStorage as ExpectedTensorStorage
-from vernon_dsl.storage import zeros as expected_zeros
+import vernon_dsl.storage as expected_storage
+import vernon_dsl.tensor as expected_tensor
 
 assert Architecture is ExpectedArchitecture
 assert Module is ExpectedModule
 assert ProgramAssetDeclaration is ExpectedProgramAssetDeclaration
 assert RenderPass is ExpectedRenderPass
 assert TensorStorage is ExpectedTensorStorage
-assert zeros is expected_zeros
+assert storage is expected_storage
+assert tensor is expected_tensor
+for name in ("zeros", "empty", "zeros_like", "empty_like", "from_values", "full", "eye"):
+    assert not hasattr(vd, name), name
 
 star_exports = {}
 exec("from vernon_dsl import *", star_exports)

@@ -158,6 +158,16 @@ public:
             const auto &executable = static_cast<const CpuExecutable &>(*command.executable);
             uint32_t grid[3];
             std::memcpy(grid, record + command.gridOffset, sizeof(grid));
+            if (command.counts.present()) {
+                auto counts = deviceCounts(command.counts, record, size);
+                if (counts.isErr())
+                    return Submitted{err("CPU dispatch: " + counts.error())};
+                std::memcpy(grid, reinterpret_cast<const void *>(counts.value()), sizeof(grid));
+                if (auto checked = checkedCounts(command.counts, grid); checked.isErr())
+                    return Submitted{err("CPU dispatch: " + checked.error())};
+                if (!grid[0] || !grid[1] || !grid[2])
+                    continue;
+            }
             const uint8_t *arguments = record + command.argumentsOffset;
             const size_t argumentsSize = static_cast<size_t>(command.argumentsSize);
             const size_t runners = runnerLimit(grid, executable.workgroup);

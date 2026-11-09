@@ -40,6 +40,60 @@ def atan2(y: Any, x: Any) -> Any:
     return _like(np.arctan2(y, x), y, x)
 
 
+def tan(value: Any) -> Any:
+    return _like(np.tan(value), value)
+
+
+def asin(value: Any) -> Any:
+    return _like(np.arcsin(value), value)
+
+
+def atan(value: Any) -> Any:
+    return _like(np.arctan(value), value)
+
+
+def tanh(value: Any) -> Any:
+    return _like(np.tanh(value), value)
+
+
+def ceil(value: Any) -> Any:
+    return _like(np.ceil(value), value)
+
+
+def round(value: Any) -> Any:
+    """The nearest integer value as a float, half-way cases to even."""
+
+    return _like(np.rint(value), value)
+
+
+def trunc(value: Any) -> Any:
+    return _like(np.trunc(value), value)
+
+
+def sign(value: Any) -> Any:
+    """1 above zero, -1 below it, and the operand itself for a zero or NaN."""
+
+    return _like(np.sign(value), value)
+
+
+def fma(left: Any, right: Any, addend: Any) -> Any:
+    """`left * right + addend`; fused on the CPU and CUDA, unfused here."""
+
+    return _like(np.add(np.multiply(left, right), addend), left, right, addend)
+
+
+def rsqrt(value: Any) -> Any:
+    return _like(1.0 / np.sqrt(value), value)
+
+
+def isnan(value: Any) -> Any:
+    return _like(np.isnan(value), value)
+
+
+def isfinite(value: Any) -> Any:
+    return _like(np.isfinite(value), value)
+
+
 def exp(value: Any) -> Any:
     return _like(np.exp(value), value)
 
@@ -116,6 +170,12 @@ def all(value: Any) -> Any:
     return builtins.all(value)
 
 
+def static(values: range) -> range:
+    """Marks a `for` loop over `values` for compile-time expansion; Python iterates `values` unchanged."""
+
+    return values
+
+
 def select(condition: Any, true_value: Any, false_value: Any) -> Any:
     """`true_value` where `condition` holds, else `false_value`; element by element for a bool Tensor condition."""
 
@@ -189,12 +249,80 @@ def atomic_exchange(storage: Any, index: int | tuple[int, ...], value: Any) -> A
     return _raise_device_only("atomic_exchange")
 
 
+def scatter(storage: Any, index: int | tuple[int, ...], value: Any) -> None:
+    """`storage[index] = value` at an index the compiler cannot prove is the invocation's own, such as a destination
+    from a scan or a sort. The caller asserts that no two invocations of a launch store to the same element; if two
+    do, the element holds one of their values, which one is unspecified. `vernon_dsl.lib.Distinct` counts such
+    collisions."""
+    del storage, index, value
+    _raise_device_only("scatter")
+
+
 def workgroup_barrier() -> None:
     _raise_device_only("workgroup_barrier")
 
 
 def storage_barrier() -> None:
     _raise_device_only("storage_barrier")
+
+
+def workgroup_uniform(value: Any) -> Any:
+    """`value`, which the caller asserts every invocation of the workgroup holds alike, so that loops and branches on
+    it may contain `workgroup_barrier()`. A value that differs between invocations makes such a barrier undefined."""
+    del value
+    return _raise_device_only("workgroup_uniform")
+
+
+# The subgroup operations are reached, like `workgroup_barrier()`, by every invocation of the workgroup under
+# workgroup-uniform control flow, and only from kernels whose workgroup holds a multiple of 32 invocations.
+
+
+def subgroup_size() -> Any:
+    """The number of invocations in a subgroup, as u32: 32 on CPU and CUDA, and what the device reports elsewhere."""
+    return _raise_device_only("subgroup_size")
+
+
+def subgroup_lane() -> Any:
+    """The invocation's index within its subgroup, as u32."""
+    return _raise_device_only("subgroup_lane")
+
+
+def subgroup_add(value: Any) -> Any:
+    """The sum of an i32, u32, f32 or f64 `value` over the subgroup, received by every invocation of it."""
+    del value
+    return _raise_device_only("subgroup_add")
+
+
+def subgroup_min(value: Any) -> Any:
+    """The least `value` over the subgroup."""
+    del value
+    return _raise_device_only("subgroup_min")
+
+
+def subgroup_max(value: Any) -> Any:
+    """The greatest `value` over the subgroup."""
+    del value
+    return _raise_device_only("subgroup_max")
+
+
+def subgroup_shuffle(value: Any, lane: Any) -> Any:
+    """`value` as held by the invocation of the subgroup at `lane`; a lane outside the subgroup gives an unspecified
+    value."""
+    del value, lane
+    return _raise_device_only("subgroup_shuffle")
+
+
+def subgroup_count(flag: Any) -> Any:
+    """The number of invocations of the subgroup whose bool `flag` is set, as u32."""
+    del flag
+    return _raise_device_only("subgroup_count")
+
+
+def subgroup_exclusive_count(flag: Any) -> Any:
+    """The number of invocations at lower lanes of the subgroup whose bool `flag` is set, as u32: an invocation's slot
+    among the flagged ones."""
+    del flag
+    return _raise_device_only("subgroup_exclusive_count")
 
 
 def discard_fragment() -> None:

@@ -15,12 +15,12 @@ class Grid:
     heights: TensorStorage[f32, (dyn, dyn)]
     tile: TensorStorage[i32, (2, 3)]
     histogram: TensorStorage[u32, (dyn,)]
-    weights: TensorStorage[f64, (4,)] = vd.zeros(dtype=f64, shape=(4,))
+    weights: TensorStorage[f64, (4,)] = vd.storage.zeros(dtype=f64, shape=(4,))
     cells: i32 = 0
 
     def resize(self, rows: i32, columns: i32) -> i32:
-        self.heights = vd.zeros(dtype=f32, shape=(rows, columns))
-        self.histogram = vd.empty(dtype=u32, shape=(columns,))
+        self.heights = vd.storage.zeros(dtype=f32, shape=(rows, columns))
+        self.histogram = vd.storage.empty(dtype=u32, shape=(columns,))
         self.histogram.fill(0)
         self.cells = rows * columns
         return len(self.heights)
@@ -54,12 +54,12 @@ class Grid:
         return len(self.heights)
 
     def adopt_heights(self, values: Tensor[f32, 3, 2]) -> f32:
-        self.heights = vd.from_values(values, dtype=f32)
+        self.heights = vd.storage.from_values(values, dtype=f32)
         rows, columns = self.heights.shape
         return self.heights[-1, 1] + f32(rows * 10 + columns)
 
     def blurred_total(self) -> f32:
-        scratch = vd.zeros_like(self.heights)
+        scratch = vd.storage.zeros_like(self.heights)
         rows, columns = self.heights.shape
         total = f32(0)
         for row in range(rows):
@@ -72,7 +72,7 @@ class Grid:
     def weighted(self) -> f64:
         self.weights[0] = 0.5
         self.weights[3] = 2.0
-        local: TensorStorage[f64, (dyn,)] = vd.empty_like(self.weights)
+        local: TensorStorage[f64, (dyn,)] = vd.storage.empty_like(self.weights)
         local.fill(1.5)
         total = f64(0)
         for index in range(4):

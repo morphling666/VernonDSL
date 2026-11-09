@@ -142,6 +142,29 @@ bool DeviceState::initialize(const VernonOpenGLContextCallbacks &contextCallback
         driver.getIntegerv(kGpuDisjoint, &disjoint);
         disjointQueryable = readError() == 0;
     }
+    if (supportsCompute() && hasExtension("GL_KHR_shader_subgroup")) {
+        Int stages = 0;
+        Int features = 0;
+        driver.getIntegerv(kSubgroupSupportedStages, &stages);
+        driver.getIntegerv(kSubgroupSupportedFeatures, &features);
+        const Bitfield required = kSubgroupFeatureBasic | kSubgroupFeatureArithmetic | kSubgroupFeatureBallot;
+        computeSubgroups = (static_cast<Bitfield>(stages) & kComputeShaderBit) != 0 &&
+                           (static_cast<Bitfield>(features) & required) == required;
+    }
+    // Translated shaders enable each subgroup extension only where its macro is defined, and some ES compilers leave
+    // the macros undefined on contexts that list GL_KHR_shader_subgroup.
+    if (computeSubgroups) {
+        const std::string probe =
+            std::string(embeddedProfile ? "#version 310 es\n" : "#version 430\n") +
+            "#if !defined(GL_KHR_shader_subgroup_basic) || !defined(GL_KHR_shader_subgroup_ballot) || "
+            "!defined(GL_KHR_shader_subgroup_arithmetic)\n#error subgroup extensions are unavailable\n#endif\n"
+            "layout(local_size_x = 1) in;\nvoid main() {}\n";
+        std::string probeError;
+        const Uint shader = compileShader(kComputeShader, probe, probeError);
+        computeSubgroups = shader != 0;
+        if (shader)
+            driver.deleteShader(shader);
+    }
     if (supportsCompute() && !(driver.dispatchCompute && driver.memoryBarrier)) {
         error = "OpenGL context reports compute support but required compute functions are missing";
         return false;
@@ -190,12 +213,59 @@ std::shared_ptr<DeviceState> createDeviceState() {
     });
 }
 
-bool DeviceState::makeCurrent() const noexcept {
+bool DeviceState::makeCurrent() noexcept {
     try {
         callbacks.make_current(callbacks.user_data);
-        return true;
     } catch (...) {
         return false;
+    }
+    contextThread = std::this_thread::get_id();
+    if (!deferredDeletions.empty()) {
+        // Swapped out first: a deferred deletion makes the context current again.
+        std::vector<DeferredDeletion> pending;
+        pending.swap(deferredDeletions);
+        for (const DeferredDeletion &deletion : pending)
+            deleteDeferred(deletion);
+    }
+    return true;
+}
+
+bool DeviceState::deferredToContextThread(ObjectKind kind, Uint name) noexcept {
+    if (std::this_thread::get_id() == contextThread)
+        return false;
+    try {
+        deferredDeletions.push_back({kind, name});
+    } catch (...) {
+        // The name stays with the context, which frees it when it is destroyed.
+    }
+    return true;
+}
+
+void DeviceState::deleteDeferred(DeferredDeletion deletion) {
+    switch (deletion.kind) {
+    case ObjectKind::Buffer:
+        destroyBufferName(deletion.name);
+        break;
+    case ObjectKind::Texture:
+    case ObjectKind::ImportedTexture: {
+        Image image{deletion.name, deletion.kind == ObjectKind::ImportedTexture};
+        destroyImage(image);
+        break;
+    }
+    case ObjectKind::Sampler: {
+        Sampler sampler{deletion.name, false};
+        destroySampler(sampler);
+        break;
+    }
+    case ObjectKind::Program:
+        destroyProgram(deletion.name);
+        break;
+    case ObjectKind::VertexArray:
+        destroyVertexArray(deletion.name);
+        break;
+    case ObjectKind::Framebuffer:
+        destroyFramebuffer(deletion.name);
+        break;
     }
 }
 
@@ -370,9 +440,15 @@ void DeviceState::importBuffer(Buffer &buffer, Uint name) {
 void DeviceState::destroyBuffer(Buffer &buffer) {
     if (buffer.imported || !buffer.name)
         return;
-    makeCurrent();
-    driver.deleteBuffers(1, &buffer.name);
+    destroyBufferName(buffer.name);
     buffer.name = 0;
+}
+
+void DeviceState::destroyBufferName(Uint name) {
+    if (!name || deferredToContextThread(ObjectKind::Buffer, name))
+        return;
+    makeCurrent();
+    driver.deleteBuffers(1, &name);
 }
 
 bool DeviceState::uploadBuffer(const Buffer &buffer, size_t offset, const void *source, size_t size,
@@ -453,6 +529,10 @@ void DeviceState::importImage(Image &image, Uint name) {
 void DeviceState::destroyImage(Image &image) {
     if (!image.name)
         return;
+    if (deferredToContextThread(image.imported ? ObjectKind::ImportedTexture : ObjectKind::Texture, image.name)) {
+        image.name = 0;
+        return;
+    }
     makeCurrent();
     const auto attaching = std::partition(
         attachmentFramebuffers.begin(), attachmentFramebuffers.end(),
@@ -685,6 +765,10 @@ void DeviceState::importSampler(Sampler &sampler, Uint name) {
 void DeviceState::destroySampler(Sampler &sampler) {
     if (sampler.imported || !sampler.name)
         return;
+    if (deferredToContextThread(ObjectKind::Sampler, sampler.name)) {
+        sampler.name = 0;
+        return;
+    }
     makeCurrent();
     driver.deleteSamplers(1, &sampler.name);
     sampler.name = 0;
@@ -732,7 +816,7 @@ Uint DeviceState::linkProgram(const std::vector<Uint> &shaders, std::string &err
 }
 
 void DeviceState::destroyProgram(Uint program) {
-    if (!program)
+    if (!program || deferredToContextThread(ObjectKind::Program, program))
         return;
     makeCurrent();
     driver.deleteProgram(program);
@@ -748,9 +832,10 @@ bool DeviceState::createVertexArray(Uint &vertexArray, std::string &error) {
 }
 
 void DeviceState::destroyVertexArray(Uint vertexArray) {
+    if (!vertexArray || deferredToContextThread(ObjectKind::VertexArray, vertexArray))
+        return;
     makeCurrent();
-    if (vertexArray)
-        driver.deleteVertexArrays(1, &vertexArray);
+    driver.deleteVertexArrays(1, &vertexArray);
 }
 
 bool DeviceState::createFramebuffer(Uint &framebuffer, std::string &error) {
@@ -763,9 +848,10 @@ bool DeviceState::createFramebuffer(Uint &framebuffer, std::string &error) {
 }
 
 void DeviceState::destroyFramebuffer(Uint framebuffer) {
+    if (!framebuffer || deferredToContextThread(ObjectKind::Framebuffer, framebuffer))
+        return;
     makeCurrent();
-    if (framebuffer)
-        driver.deleteFramebuffers(1, &framebuffer);
+    driver.deleteFramebuffers(1, &framebuffer);
 }
 
 void DeviceState::destroyAttachmentFramebuffers() {

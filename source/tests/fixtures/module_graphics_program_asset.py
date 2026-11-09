@@ -61,7 +61,7 @@ class ComputeGeneratedGraphics(vd.Module):
         draw: vd.DrawCommand,
         dynamic_state: vd.DynamicState,
     ) -> Any:
-        vertices = vd.empty(dtype=vd.f32, shape=(3, 2))
+        vertices = vd.storage.empty(dtype=vd.f32, shape=(3, 2))
         generate_vertices(vertices, grid=(grid_x, grid_y, grid_z))
         module_pipeline(
             vertices=vertices,

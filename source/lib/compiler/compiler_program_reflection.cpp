@@ -536,6 +536,9 @@ mlir::FailureOr<std::optional<ProgramReflection>> buildProgramReflection(mlir::M
                 for (int64_t extent : {1, 1, 1})
                     grid.emplace_back(extent);
             node["grid"] = std::move(grid);
+            if (auto compute = mlir::dyn_cast<mlir::vernon::program::ComputeOp>(operation))
+                if (std::optional<llvm::StringRef> counts = compute.getGridCounts())
+                    node["grid_counts"] = counts->str();
 
             llvm::json::Object request;
             request["id"] = requestId;

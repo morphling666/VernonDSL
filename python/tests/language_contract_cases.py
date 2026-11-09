@@ -1574,7 +1574,7 @@ def copy(source: vd.TensorView[vd.f32, (1,), vd.read],
 
 class Copy(vd.Module):
     def forward(self, source: vd.TensorStorage) -> vd.TensorStorage:
-        output = vd.zeros_like(source)
+        output = vd.storage.zeros_like(source)
         copy(source, output, grid=(1, 1, 1))
         return output
 
@@ -1883,6 +1883,13 @@ INFERENCE_CALL_INVALID_CASES: Final = (
         "@fragment\ndef main(mask: Vector[f32, 3], value: Vector[f32, 2]) -> f32:\n"
         "    return select(mask < 0.0, value, value)[0]\n",
         "needs values of its shape",
+    ),
+    _invalid_body(
+        "LANG-MATH-001",
+        "integer-fma",
+        "fma of integers",
+        "@fragment\ndef main(value: i32) -> f32:\n    return f32(fma(value, value, value))\n",
+        "fma requires three floating-point arguments",
     ),
     _invalid_body(
         "LANG-ENTRY-002",
@@ -2271,6 +2278,170 @@ FRONTEND_BOUNDARY_CASES: Final = (
         "unknown DSL type 'RawBuffer'",
         invalid_regions=DEVICE_REGIONS,
     ),
+    _invalid_source(
+        "LANG-SUBGROUP-001",
+        "fragment-region",
+        "subgroup_add() in fragment",
+        "from vernon_dsl import *\n@fragment\ndef bad() -> None:\n    total = subgroup_add(1)\n",
+        "supported only in compute kernels",
+        valid_regions=frozenset({"compute"}),
+        invalid_regions=frozenset({"vertex", "fragment", "func"}),
+        capabilities=frozenset({"compute"}),
+    ),
+    _invalid_source(
+        "LANG-SUBGROUP-001",
+        "bool-value",
+        "subgroup_add() of a bool",
+        "from vernon_dsl import *\n"
+        "@kernel(workgroup_size=(32, 1, 1))\n"
+        "def bad(output: TensorView[u32, (dyn,), write]) -> None:\n"
+        "    output[0] = subgroup_add(True)\n",
+        "takes an i32, u32, f32 or f64 value",
+        valid_regions=frozenset({"compute"}),
+        invalid_regions=frozenset({"compute"}),
+        capabilities=frozenset({"compute"}),
+    ),
+    _invalid_source(
+        "LANG-TENSOR-003",
+        "constructor-extent",
+        "tensor.zeros(f32, (0,))",
+        "from vernon_dsl import *\n@func\ndef main() -> f32:\n    return tensor.zeros(f32, (0,))[0]\n",
+        "vd.tensor.zeros extents must be positive compile-time integers",
+    ),
+    _invalid_source(
+        "LANG-TENSOR-003",
+        "constructor-keywords",
+        "tensor.zeros(dtype=f32, shape=(2,))",
+        "from vernon_dsl import *\n@func\ndef main() -> f32:\n    return tensor.zeros(dtype=f32, shape=(2,))[0]\n",
+        r"a Tensor constructor is spelled vd.tensor.zeros\(T, shape\)",
+    ),
+    _invalid_source(
+        "LANG-STORAGE-001",
+        "device-allocation",
+        "storage.zeros() in a kernel",
+        "from vernon_dsl import *\n"
+        "@kernel(workgroup_size=(1, 1, 1))\n"
+        "def main(output: TensorView[f32, (dyn,), write]) -> None:\n"
+        "    lanes = storage.zeros(dtype=f32, shape=(2,))\n"
+        "    output[0] = 1.0\n",
+        "vd.storage.zeros allocates storage, which only host code does",
+    ),
+    _invalid_source(
+        "LANG-TENSOR-006",
+        "element-assignment",
+        "value[0] = x on a Tensor Value",
+        "from vernon_dsl import *\n"
+        "@func\ndef main(value: Vector[f32, 3]) -> f32:\n    value[0] = 1.0\n    return value[0]\n",
+        r"is a Tensor value, which is never written into; build a new one with value = value.at\[0\].set\(x\)",
+    ),
+    _invalid_source(
+        "LANG-TENSOR-006",
+        "unknown-update",
+        "value.at[0].mul(2.0)",
+        "from vernon_dsl import *\n"
+        "@func\ndef main(value: Vector[f32, 3]) -> f32:\n    return value.at[0].mul(2.0)[0]\n",
+        r"\.at\[\.\.\.\] has set\(x\) and add\(x\), not mul",
+    ),
+    _invalid_source(
+        "LANG-TENSOR-006",
+        "bool-add",
+        "value.at[0].add(True) of bool elements",
+        "from vernon_dsl import *\n"
+        "@func\ndef main(value: Vector[bool, 3]) -> bool:\n    return value.at[0].add(True)[0]\n",
+        r"\.at\[\.\.\.\]\.add needs numeric elements",
+    ),
+    _invalid_source(
+        "LANG-VIEW-008",
+        "selection-shape",
+        "output[e] = a[e][0] stores a row into a 2x2 selection",
+        "from vernon_dsl import *\n"
+        "@kernel(workgroup_size=(64, 1, 1))\n"
+        "def main(\n"
+        "    a: TensorView[f32, (dyn, 2, 2), read],\n"
+        "    output: TensorView[f32, (dyn, 2, 2), write],\n"
+        "    gid: Annotated[Vector[u32, 3], builtin('global_invocation_id')],\n"
+        ") -> None:\n"
+        "    output[gid[0]] = a[gid[0]][0]\n",
+        r"cannot store Tensor\[f32, \(2,\)\] into a selection of Tensor\[f32, \(2, 2\)\]",
+        valid_regions=frozenset({"compute"}),
+        invalid_regions=frozenset({"compute"}),
+        capabilities=frozenset({"compute", "storage_buffers"}),
+    ),
+    _invalid_source(
+        "LANG-DISPATCH-002",
+        "scatter-value",
+        "x = scatter(...)",
+        "from vernon_dsl import *\n"
+        "@kernel(workgroup_size=(64, 1, 1))\n"
+        "def main(\n"
+        "    output: TensorView[f32, (dyn,), write],\n"
+        "    gid: Annotated[Vector[u32, 3], builtin('global_invocation_id')],\n"
+        ") -> None:\n"
+        "    x = scatter(output, gid[0], 1.0)\n",
+        "scatter is a statement and has no value",
+        valid_regions=frozenset({"compute"}),
+        invalid_regions=frozenset({"compute"}),
+        capabilities=frozenset({"compute", "storage_buffers"}),
+    ),
+    _invalid_source(
+        "LANG-DISPATCH-002",
+        "scatter-workgroup",
+        "scatter into workgroup storage",
+        "from vernon_dsl import *\n"
+        "@kernel(workgroup_size=(64, 1, 1))\n"
+        "def main(\n"
+        "    output: TensorView[f32, (dyn,), write],\n"
+        "    lane: Annotated[Vector[u32, 3], builtin('local_invocation_id')],\n"
+        ") -> None:\n"
+        "    shared = workgroup_storage(f32, shape=(64,))\n"
+        "    scatter(shared, 63 - lane[0], 1.0)\n"
+        "    workgroup_barrier()\n"
+        "    output[lane[0]] = shared[lane[0]]\n",
+        "scatter requires device TensorView storage",
+        valid_regions=frozenset({"compute"}),
+        invalid_regions=frozenset({"compute"}),
+        capabilities=frozenset({"compute", "workgroup_memory"}),
+    ),
+    _invalid_source(
+        "LANG-CONTROL-005",
+        "source-string",
+        "static(range(4)) compiled from a source string",
+        "from vernon_dsl import *\n"
+        "@func\n"
+        "def main(values: Vector[f32, 4]) -> f32:\n"
+        "    total = 0.0\n"
+        "    for i in static(range(4)):\n"
+        "        total = total + values[i]\n"
+        "    return total\n",
+        "vd.static loops expand when a module is loaded",
+        invalid_regions=frozenset({"func"}),
+    ),
+    _invalid_source(
+        "LANG-BARRIER-002",
+        "non-scalar",
+        "workgroup_uniform() of a vector",
+        "from vernon_dsl import *\n"
+        "@kernel(workgroup_size=(4, 1, 1))\n"
+        "def main(\n"
+        "    output: TensorView[u32, (dyn,), write],\n"
+        "    group: Annotated[Vector[u32, 3], builtin('workgroup_id')],\n"
+        ") -> None:\n"
+        "    output[0] = workgroup_uniform(group)[0]\n",
+        "workgroup_uniform takes a scalar value",
+        valid_regions=frozenset({"compute"}),
+        invalid_regions=frozenset({"compute"}),
+        capabilities=frozenset({"compute"}),
+    ),
+    _invalid_source(
+        "LANG-BARRIER-002",
+        "fragment-region",
+        "workgroup_uniform() in fragment",
+        "from vernon_dsl import *\n@fragment\ndef main(value: f32) -> f32:\n    return workgroup_uniform(value)\n",
+        "workgroup_uniform is supported only in compute kernels",
+        valid_regions=frozenset({"compute"}),
+        invalid_regions=frozenset({"vertex", "fragment", "func"}),
+        capabilities=frozenset({"compute"}),
+    ),
 )
 
 HOST_CONTRACT_CASES: Final = (
@@ -2291,6 +2462,42 @@ HOST_CONTRACT_CASES: Final = (
         valid_regions=frozenset({"host"}),
         capabilities=frozenset({"storage_buffers"}),
         expected="overlap",
+    ),
+    _valid_source(
+        "LANG-DISPATCH-003",
+        "counts-argument",
+        "mark(groups, marks, grid=groups) in a Module forward",
+        "mark(groups, marks, grid=groups)",
+        valid_regions=frozenset({"host"}),
+        capabilities=frozenset({"compute", "storage_buffers"}),
+        expected="workgroup_counts",
+    ),
+    _invalid_source(
+        "LANG-DISPATCH-003",
+        "foreign-counts",
+        "counts that are not an argument of the call",
+        "mark(other, marks, grid=groups)",
+        "must be one of the kernel's arguments",
+        invalid_regions=frozenset({"host"}),
+        capabilities=frozenset({"compute", "storage_buffers"}),
+    ),
+    _invalid_source(
+        "LANG-DISPATCH-003",
+        "counts-type",
+        "counts of i32 elements or of four elements",
+        "signed_groups(signed, marks, grid=signed)",
+        r"must be a TensorView\[u32, \(3,\), read\]",
+        invalid_regions=frozenset({"host"}),
+        capabilities=frozenset({"compute", "storage_buffers"}),
+    ),
+    _invalid_source(
+        "LANG-DISPATCH-003",
+        "written-counts",
+        "counts the sized call can write",
+        "written_groups(groups, marks, grid=groups)",
+        "read-only for the call they size",
+        invalid_regions=frozenset({"host"}),
+        capabilities=frozenset({"compute", "storage_buffers"}),
     ),
 )
 
@@ -2348,8 +2555,8 @@ class Branches:
 
 class FanOut(vd.Module):
     def forward(self, source: vd.TensorStorage) -> Branches:
-        squared = vd.empty_like(source)
-        cubed = vd.empty_like(source)
+        squared = vd.storage.empty_like(source)
+        cubed = vd.storage.empty_like(source)
         square(source, squared, grid=(1, 1, 1))
         cube(source, cubed, grid=(1, 1, 1))
         return Branches(squared, cubed)
@@ -2402,6 +2609,73 @@ SPECIALIZED_FRONTEND_IR_CASES: Final = (
         valid_regions=frozenset({"compute"}),
         capabilities=frozenset({"compute", "storage_buffers", "program_vjp"}),
         expected="first_order_vjp",
+    ),
+    _valid_source(
+        "LANG-SPECIALIZE-001",
+        "sized-local-tensor",
+        "N * (N + 1) // 2 sizes a Tensor and a static range",
+        "from vernon_dsl import *\n"
+        'N = specialization("N", i32)\n'
+        "@kernel(workgroup_size=(1, 1, 1))\n"
+        "def main(values: TensorView[f32, (dyn,), read], sums: TensorView[f32, (dyn,), write]) -> None:\n"
+        "    packed = tensor.zeros(f32, (N * (N + 1) // 2,))\n"
+        "    for i in range(N):\n"
+        "        packed = packed.at[i].set(values[i])\n"
+        "    total = 0.0\n"
+        "    for k in static(range(N * (N + 1) // 2)):\n"
+        "        total = total + packed[k]\n"
+        "    sums[0] = total\n",
+        valid_regions=frozenset({"compute"}),
+        capabilities=frozenset({"compute", "storage_buffers"}),
+        expected=MlirOracle(required=("tensor<15xf32>",), counts=(("arith.addf", 15),)),
+    ),
+    _valid_source(
+        "LANG-CONTROL-005",
+        "triangular-expansion",
+        "for j in static(range(i)) inside for i in static(range(4))",
+        "from vernon_dsl import *\n"
+        "@func\n"
+        "def main(values: Vector[f32, 4]) -> f32:\n"
+        "    total = 0.0\n"
+        "    for i in static(range(4)):\n"
+        "        for j in static(range(i)):\n"
+        "            total = total + values[i] * values[j]\n"
+        "    return total\n",
+        valid_regions=frozenset({"func"}),
+        capabilities=frozenset(),
+        expected=MlirOracle(forbidden=("scf.for",), counts=(("arith.mulf", 6),)),
+    ),
+)
+
+# `vd.static` expands when a source file is loaded, so these compile from a file.
+STATIC_LOOP_INVALID_CASES: Final = (
+    _invalid_source(
+        "LANG-CONTROL-005",
+        "not-a-range",
+        "static(4)",
+        "from vernon_dsl import *\n"
+        "@func\n"
+        "def main(values: Vector[f32, 4]) -> f32:\n"
+        "    total = 0.0\n"
+        "    for i in static(4):\n"
+        "        total = total + values[i]\n"
+        "    return total\n",
+        r"vd.static takes one range\(\.\.\.\)",
+        invalid_regions=frozenset({"func"}),
+    ),
+    _invalid_source(
+        "LANG-CONTROL-005",
+        "runtime-bound",
+        "static(range(n)) of a parameter n",
+        "from vernon_dsl import *\n"
+        "@func\n"
+        "def main(values: Vector[f32, 4], n: i32) -> f32:\n"
+        "    total = 0.0\n"
+        "    for i in static(range(n)):\n"
+        "        total = total + values[i]\n"
+        "    return total\n",
+        "vd.static range bounds must be compile-time expressions",
+        invalid_regions=frozenset({"func"}),
     ),
 )
 
@@ -2808,6 +3082,135 @@ ADDITIONAL_FRONTEND_IR_SOURCE_CASES: Final = (
         expected='"vernon.barrier"',
     ),
     _valid_source(
+        "LANG-SUBGROUP-001",
+        "compute-subgroup-operations",
+        "every subgroup intrinsic in a 32-invocation workgroup",
+        "from vernon_dsl import *\n"
+        "@kernel(workgroup_size=(32, 1, 1))\n"
+        "def main(\n"
+        "    output: TensorView[u32, (dyn,), write],\n"
+        "    gid: Annotated[Vector[u32, 3], builtin('global_invocation_id')],\n"
+        ") -> None:\n"
+        "    i = gid[0]\n"
+        "    flag = i > 4\n"
+        "    extremes = subgroup_min(i) + subgroup_max(i)\n"
+        "    counts = subgroup_count(flag) + subgroup_exclusive_count(flag)\n"
+        "    lanes = subgroup_shuffle(i, subgroup_lane() ^ 1) + subgroup_size()\n"
+        "    output[i] = subgroup_add(i) + extremes + counts + lanes\n",
+        valid_regions=frozenset({"compute"}),
+        capabilities=frozenset({"compute", "storage_buffers"}),
+        expected=(
+            '"vernon.subgroup_reduce"',
+            'kind = "umin"',
+            'kind = "umax"',
+            '"vernon.subgroup_shuffle"',
+            '"vernon.subgroup_count"',
+            "exclusive",
+            '"vernon.subgroup_lane"',
+            '"vernon.subgroup_size"',
+        ),
+    ),
+    _valid_source(
+        "LANG-TENSOR-003",
+        "value-constructors",
+        "vd.tensor.eye, zeros and full",
+        "from vernon_dsl import *\n"
+        "@func\n"
+        "def main(scale: f32) -> Matrix[f32, 3, 3]:\n"
+        "    return tensor.eye(f32, 3) + tensor.zeros(f32, (3, 3)) + tensor.full(f32, (3, 3), scale)\n",
+        valid_regions=frozenset({"func"}),
+        capabilities=frozenset(),
+        expected=(
+            "arith.constant dense<[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]> : tensor<3x3xf32>",
+            "arith.constant dense<0.0> : tensor<3x3xf32>",
+            '{name = "construct"}',
+        ),
+    ),
+    _valid_source(
+        "LANG-TENSOR-006",
+        "dynamic-updates",
+        "v.at[i].set(x) and v.at[i].add(x) at lane-dependent indices",
+        "from vernon_dsl import *\n"
+        "@kernel(workgroup_size=(64, 1, 1))\n"
+        "def main(\n"
+        "    output: TensorView[f32, (dyn,), write],\n"
+        "    gid: Annotated[Vector[u32, 3], builtin('global_invocation_id')],\n"
+        ") -> None:\n"
+        "    lanes = tensor.zeros(f32, (8,))\n"
+        "    for i in range(8):\n"
+        "        lanes = lanes.at[(gid[0] + u32(i)) % 8].set(f32(i))\n"
+        "    lanes = lanes.at[gid[0] % 8].add(1.0)\n"
+        "    output[gid[0]] = lanes[gid[0] % 8]\n",
+        valid_regions=frozenset({"compute"}),
+        capabilities=frozenset({"compute", "storage_buffers"}),
+        expected="tensor.insert",
+    ),
+    _valid_source(
+        "LANG-VIEW-008",
+        "subtensor-load-store",
+        "a[e] loads a 2x2 Tensor and output[e] stores one",
+        "from vernon_dsl import *\n"
+        "@kernel(workgroup_size=(64, 1, 1))\n"
+        "def main(\n"
+        "    a: TensorView[f32, (dyn, 2, 2), read],\n"
+        "    output: TensorView[f32, (dyn, 2, 2), write],\n"
+        "    gid: Annotated[Vector[u32, 3], builtin('global_invocation_id')],\n"
+        ") -> None:\n"
+        "    m = a[gid[0]]\n"
+        "    output[gid[0]] = m * 2.0\n",
+        valid_regions=frozenset({"compute"}),
+        capabilities=frozenset({"compute", "storage_buffers"}),
+        expected=MlirOracle(
+            required=('{name = "construct"} : (f32, f32, f32, f32) -> tensor<2x2xf32>',),
+            counts=(('"vernon.store"', 4),),
+        ),
+    ),
+    _valid_source(
+        "LANG-DISPATCH-002",
+        "scatter-permutation",
+        "scatter(output, destinations[i], values[i])",
+        "from vernon_dsl import *\n"
+        "@kernel(workgroup_size=(64, 1, 1))\n"
+        "def main(\n"
+        "    destinations: TensorView[u32, (dyn,), read],\n"
+        "    values: TensorView[f32, (dyn,), read],\n"
+        "    output: TensorView[f32, (dyn,), write],\n"
+        "    gid: Annotated[Vector[u32, 3], builtin('global_invocation_id')],\n"
+        ") -> None:\n"
+        "    i = gid[0]\n"
+        "    if i < values.shape[0]:\n"
+        "        scatter(output, destinations[i], values[i])\n",
+        valid_regions=frozenset({"compute"}),
+        capabilities=frozenset({"compute", "storage_buffers"}),
+        expected='{distinct} : (f32, !vernon.tensor_view<f32, [-1], "write", "device">, index) -> ()',
+    ),
+    _valid_source(
+        "LANG-BARRIER-002",
+        "uniform-loop-bound",
+        "workgroup_uniform(shared[0]) bounds a loop of barriers",
+        "from vernon_dsl import *\n"
+        "@kernel(workgroup_size=(4, 1, 1))\n"
+        "def main(\n"
+        "    totals: TensorView[i32, (dyn,), read],\n"
+        "    output: TensorView[i32, (dyn,), write],\n"
+        "    lane: Annotated[Vector[u32, 3], builtin('local_invocation_id')],\n"
+        "    group: Annotated[Vector[u32, 3], builtin('workgroup_id')],\n"
+        ") -> None:\n"
+        "    shared = workgroup_storage(i32, shape=(1,))\n"
+        "    if lane[0] == 0:\n"
+        "        shared[0] = totals[group[0]]\n"
+        "    workgroup_barrier()\n"
+        "    count = workgroup_uniform(shared[0])\n"
+        "    chunks = 0\n"
+        "    for i in range(count):\n"
+        "        workgroup_barrier()\n"
+        "        chunks = chunks + 1\n"
+        "    output[group[0] * 4 + lane[0]] = chunks\n",
+        valid_regions=frozenset({"compute"}),
+        capabilities=frozenset({"compute", "storage_buffers", "workgroup_memory"}),
+        expected=('"vernon.workgroup_uniform"', '"vernon.barrier"'),
+    ),
+    _valid_source(
         "LANG-ENTRY-002",
         "annotated-signature",
         "fully annotated entry parameters and result",
@@ -2865,7 +3268,7 @@ HOST_API_CONTRACT_CASES: Final = (
         "LANG-STORAGE-001",
         "owning-storage",
         "TensorStorage owns mutable host/runtime storage",
-        "import vernon_dsl as vd\nvalue = vd.TensorStorage.zeros(dtype=vd.f32, shape=(2,))\n",
+        "import vernon_dsl as vd\nvalue = vd.storage.zeros(dtype=vd.f32, shape=(2,))\n",
         valid_regions=frozenset({"host"}),
         capabilities=frozenset({"storage_buffers"}),
         expected="TensorStorage",
@@ -3494,6 +3897,7 @@ _LANGUAGE_CONTRACT_CASES: Final = (
     + FRONTEND_BOUNDARY_CASES
     + HOST_CONTRACT_CASES
     + SPECIALIZED_FRONTEND_IR_CASES
+    + STATIC_LOOP_INVALID_CASES
     + PAIRWISE_IR_SOURCE_CASES
     + PAIRWISE_SPECIALIZED_CASES
     + HOST_API_CONTRACT_CASES
@@ -3524,6 +3928,7 @@ CONTRACT_CASE_GROUPS: Final = {
     "GENERATED_BUILTIN_VALID_CASES": GENERATED_BUILTIN_VALID_CASES,
     "FRONTEND_IR_SOURCE_CASES": FRONTEND_IR_SOURCE_CASES,
     "FRONTEND_BOUNDARY_CASES": FRONTEND_BOUNDARY_CASES,
+    "STATIC_LOOP_INVALID_CASES": STATIC_LOOP_INVALID_CASES,
     "PAIRWISE_IR_SOURCE_CASES": PAIRWISE_IR_SOURCE_CASES,
     "TENSOR_ELEMENT_INVALID_CASES": TENSOR_ELEMENT_INVALID_CASES,
     "STRUCT_FIELD_INVALID_CASES": STRUCT_FIELD_INVALID_CASES,

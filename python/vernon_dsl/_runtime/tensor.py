@@ -24,10 +24,13 @@ from ..host_values import (
 from ..language.slicing import runtime_key
 from ..types import Tensor, TypeExpr, _Scalar
 from .residency import _BufferRegion, _ResidencySet, _ResourceControlBlock, _scoped_host_access
-from .session import _InvocationContext, cpu
+from .session import _invocation_context, _InvocationContext, _session_state, cpu, cuda
 
 _ACCESS_MODES = frozenset({"read", "write", "read_write"})
 _VALUE_FIELD = "__value"
+_DLPACK_CUDA = 2
+_DLPACK_LEGACY_STREAMS = (None, 1)
+_DLPACK_TYPE_CODES = {"i": 0, "u": 1, "f": 2, "b": 6}
 
 
 def _storage_array_dtype(layout: HostAbiLayout | TangentLayout) -> np.dtype[Any]:
@@ -451,10 +454,14 @@ def _move_preserved_memory(owner: TensorStorage | RawBuffer) -> None:
     into the memory it read, so the memory must stay with the snapshot rather than the copy. The caller holds the
     owner's lock."""
     control = owner._control
-    references = control.__dict__.pop("preserved", None) or ()
+    references = control.__dict__.get("preserved") or ()
     holders = [holder for holder in (reference() for reference in references) if holder is not None]
     if not holders:
+        control.__dict__.pop("preserved", None)
         return
+    if control.shared_views:
+        raise RuntimeError("a write live pullbacks preserve would move memory DLPack consumers share")
+    control.__dict__.pop("preserved", None)
     _synchronize_buffer(owner, owner._region)
     snapshot = object.__new__(type(owner))
     snapshot.__dict__.update(owner.__dict__)
@@ -520,6 +527,66 @@ def _owner_controls(values: Any) -> tuple[_ResourceControlBlock, ...]:
             continue
         controls[value._control.owner_id] = value._control
     return tuple(controls.values())
+
+
+def _publish_buffer_write(owner: TensorStorage | RawBuffer, session: Any, regions: tuple[_BufferRegion, ...]) -> None:
+    """Makes the write `session` completed over `regions` the owner's latest; the caller holds its control lock."""
+
+    if not regions:
+        return
+    control = owner._control
+    coherence = control.coherence
+    byte_ranges = [byte_range for region in regions for byte_range in region.ranges]
+    if session.arch == cpu:
+        control.publish_host_write(host_complete=True)
+        coherence.device_dirty = False
+        coherence.dirty_ranges.mark(byte_ranges, allow_full=True)
+        return
+    control.publish_device_write(session)
+    coherence.device_dirty = True
+    coherence.device_dirty_ranges = _coalesced_byte_ranges([*coherence.device_dirty_ranges, *byte_ranges])
+    coherence.dirty_ranges.clear()
+
+
+def _dlpack_device(session: Any) -> tuple[int, int]:
+    if session.arch != cuda:
+        raise BufferError("DLPack export requires a CUDA RuntimeSession")
+    return (_DLPACK_CUDA, session.device.device_index)
+
+
+class _DLPackLease:
+    """The owner of one exported DLPack tensor: while it lives the session's buffer is the storage's only copy, and
+    when the consumer frees the tensor that buffer becomes the latest write (specs/runtime/dlpack_sharing.md).
+
+    A lease holds one of the storage's shared views from the claim on. It publishes only once armed with the buffer
+    the capsule views, so an export that fails before the consumer has the capsule leaves the storage as it was."""
+
+    __slots__ = ("_ended", "_handle", "_session", "_storage")
+
+    def __init__(self, storage: TensorStorage, session: Any) -> None:
+        self._storage = storage
+        self._session = session
+        self._handle: Any = None
+        self._ended = False
+
+    def arm(self, handle: Any) -> None:
+        self._handle = handle
+
+    def end(self) -> None:
+        if self._ended:
+            return
+        self._ended = True
+        storage = self._storage
+        control = storage._control
+        with control.lock:
+            control.shared_views -= 1
+            if not control.shared_views:
+                control.shared_session = None
+            if self._handle is not None and control.residencies.get(self._session) is not None:
+                _publish_buffer_write(storage, self._session, (storage._region,))
+
+    def __del__(self) -> None:
+        self.end()
 
 
 class TensorStorage:
@@ -1181,6 +1248,49 @@ class TensorStorage:
         """Blocks until every device write submitted to this storage has completed, without copying it to the host."""
         _wait_buffer(self)
 
+    def __dlpack_device__(self) -> tuple[int, int]:
+        """The CUDA device of the current session, which `__dlpack__` exports from."""
+        return _dlpack_device(_session_state())
+
+    def __dlpack__(
+        self,
+        *,
+        stream: Any = None,
+        max_version: tuple[int, int] | None = None,
+        dl_device: tuple[int, int] | None = None,
+        copy: bool | None = None,
+    ) -> Any:
+        """A DLPack capsule viewing this storage's CUDA buffer in the current session, without a copy."""
+        del max_version
+        if copy:
+            raise BufferError("TensorStorage exports through DLPack without a copy")
+        type_code = _DLPACK_TYPE_CODES.get(self._array.dtype.kind) if self._element_layout is None else None
+        if type_code is None:
+            raise BufferError("only scalar-element TensorStorages export through DLPack")
+        if not self._array.nbytes:
+            raise BufferError("an empty TensorStorage has no device buffer to export")
+        with _invocation_context() as context:
+            session = context.session
+            device = _dlpack_device(session)
+            if dl_device is not None and tuple(dl_device) != device:
+                raise BufferError(f"TensorStorage exports to DLPack device {device}, not {tuple(dl_device)}")
+            control = self._control
+            with control.lock:
+                control.validate_device_claim(self._region, "read_write", session.identity)
+                control.shared_views += 1
+                control.shared_session = session.identity
+            lease = _DLPackLease(self, session)
+            try:
+                handle = self._resident_buffer(context)
+                if stream not in _DLPACK_LEGACY_STREAMS:
+                    self.wait()
+                capsule = handle.dlpack(list(self._array.shape), type_code, self._array.dtype.itemsize * 8, lease)
+            except BaseException:
+                lease.end()
+                raise
+            lease.arm(handle)
+            return capsule
+
     def _detach_host_array(self) -> None:
         """Moves the elements into an array of the storage's own, before the memory its array views is freed."""
 
@@ -1212,26 +1322,7 @@ class TensorStorage:
         context: _InvocationContext,
         regions: tuple[_BufferRegion, ...],
     ) -> None:
-        if not regions:
-            return
-        coherence = self._control.coherence
-        if context.session.arch == cpu:
-            self._control.publish_host_write(host_complete=True)
-            coherence.device_dirty = False
-            coherence.dirty_ranges.mark(
-                [byte_range for region in regions for byte_range in region.ranges],
-                allow_full=True,
-            )
-            return
-        self._control.publish_device_write(context.session)
-        coherence.device_dirty = True
-        coherence.device_dirty_ranges = _coalesced_byte_ranges(
-            [
-                *coherence.device_dirty_ranges,
-                *(byte_range for region in regions for byte_range in region.ranges),
-            ]
-        )
-        coherence.dirty_ranges.clear()
+        _publish_buffer_write(self, context.session, regions)
 
 
 class RawBuffer:
@@ -1362,26 +1453,7 @@ class RawBuffer:
         context: _InvocationContext,
         regions: tuple[_BufferRegion, ...],
     ) -> None:
-        if not regions:
-            return
-        coherence = self._control.coherence
-        if context.session.arch == cpu:
-            self._control.publish_host_write(host_complete=True)
-            coherence.device_dirty = False
-            coherence.dirty_ranges.mark(
-                [byte_range for region in regions for byte_range in region.ranges],
-                allow_full=True,
-            )
-            return
-        self._control.publish_device_write(context.session)
-        coherence.device_dirty = True
-        coherence.device_dirty_ranges = _coalesced_byte_ranges(
-            [
-                *coherence.device_dirty_ranges,
-                *(byte_range for region in regions for byte_range in region.ranges),
-            ]
-        )
-        coherence.dirty_ranges.clear()
+        _publish_buffer_write(self, context.session, regions)
 
 
 class TensorView:

@@ -18,7 +18,7 @@ class Bag:
         self.counts[value % 3] = self.counts.get(value % 3, 0) + 1
         self.label = f"{self.label}+"
         if len(self.grid) < len(self.items):
-            self.grid = vd.zeros(dtype=f32, shape=(len(self.items) * 2,))
+            self.grid = vd.storage.zeros(dtype=f32, shape=(len(self.items) * 2,))
         self.grid[len(self.items) - 1] = f32(value)
         return len(self.items)
 

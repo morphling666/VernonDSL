@@ -185,6 +185,13 @@ struct PlannedPass {
     // Per parameter, what an argument of an internal buffer whose size follows the call points into.
     std::vector<InternalShape> internalShapes;
     VernonLaunchSize grid{};
+    // A dispatch whose workgroup counts the device reads when it runs dispatches the three contiguous uint32_t at
+    // byte `offset` of `buffer` in place of `grid`.
+    struct IndirectCounts {
+        VernonRuntimeProviderResourceReference buffer{};
+        uint64_t offset{};
+    };
+    std::optional<IndirectCounts> counts;
     // The id of the cached plan this is, or zero for a plan of one call.
     uint64_t plan{};
     // The table's debug commands after its last entry.

@@ -674,15 +674,15 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         if (point >= next_)
             return failure<void>("the timeline point was not signalled yet");
-        bool failed = false;
+        std::optional<std::string> reason;
         while (!pending_.empty() && pending_.front().point <= point) {
             const Pending retired = pending_.front();
             pending_.pop_front();
-            if (waitForValue(state_, retired.value).isErr())
-                failed = true;
+            if (auto waited = waitForValue(state_, retired.value); waited.isErr() && !reason)
+                reason = waited.error();
         }
-        if (failed)
-            return failure<void>("a pass submission failed on the device");
+        if (reason)
+            return failure<void>("a pass submission failed on the device: " + *reason);
         return Made<void>{ok()};
     }
 
@@ -1310,6 +1310,14 @@ Made<void> Builder::buildCompute(size_t at) {
     }
     dispatch.c = static_cast<uint32_t>(recording_.uses.size()) - dispatch.b;
     dispatch.e = static_cast<uint32_t>(recording_.dispatchSets.size()) - dispatch.d;
+    if (pass.counts) {
+        // The counts are a parameter, so the uses of the dispatch's sets make their buffer resident.
+        auto buffer = nativeOf<metal::Buffer>(pass.counts->buffer, Kind::Buffer);
+        if (buffer.isErr())
+            return failure<void>(name + "its workgroup counts: " + buffer.error());
+        dispatch.source = buffer.value()->buffer;
+        dispatch.sourceOffset = pass.counts->offset;
+    }
     add(dispatch);
     return Made<void>{ok()};
 }
@@ -2017,6 +2025,12 @@ Made<void> MetalDevice::encode(const Recording &recording, Slot &slot, id<MTLCom
             }
             for (uint32_t index = op.b; index < op.b + op.c; ++index)
                 [encoder useResource:recording.uses[index].resource usage:recording.uses[index].usage];
+            if (op.source) {
+                [encoder dispatchThreadgroupsWithIndirectBuffer:op.source
+                                           indirectBufferOffset:op.sourceOffset
+                                          threadsPerThreadgroup:op.stage->workgroup];
+                break;
+            }
             const VernonLaunchSize &grid = launches[op.a]->grid;
             [encoder dispatchThreadgroups:MTLSizeMake(grid.x, grid.y, grid.z)
                     threadsPerThreadgroup:op.stage->workgroup];

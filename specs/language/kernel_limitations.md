@@ -61,19 +61,25 @@ proven lane-exclusive").
 - Workaround: `field_kernels._cull_fill` fills each bucket's own range of
   zeroed storage with `atomic_add`, which serves as a store. That only works
   for `i32`/`u32`; `f32`/`f64` atomic add is capability-checked.
-- Wanted: a way to declare ranges as owned, such as CSR offsets from a prefix
-  sum, so an ordinary store can be accepted. Or an explicitly unchecked store.
+- `vd.scatter(out, index, value)` is the explicitly asserted store for these
+  cases (language contract, atomics and scatter).
 
-**No stream compaction or prefix sum.** A kernel cannot produce an output whose
-size depends on the data. `atomic_add` does return the previous value, so an
-append slot works, but the order is nondeterministic.
-- Workaround: two launches. `_cull_count` counts per bucket, the host takes a
-  cumulative sum, and `_cull_fill` fills.
-- Wanted: a deterministic device scan and compaction in the library.
+**Stream compaction and prefix sums are library Modules.** A single kernel
+cannot produce an output whose size depends on the data. `atomic_add` does
+return the previous value, so an append slot works, but the order is
+nondeterministic.
+- `vernon_dsl.lib.ExclusiveScan`, `Compact` and `RadixSort`
+  ([`device_library.md`](device_library.md)) do it deterministically on the
+  device. Their own grids cover the static capacity; a later launch over the
+  count they produce passes `lib.WorkgroupCounts` of it as `grid=`
+  ([`device_grids.md`](device_grids.md)).
+- `_cull_count` / `_cull_fill`, with a host cumulative sum between them, still
+  predate the library.
 
-**Zero-size launches are rejected** ("grid must contain three positive
+**Zero-size host grids are rejected** ("grid must contain three positive
 integers"). Every entry point special-cases empty input (`nearest`, `blended`,
-`relief_heights`). Binding zero-length storage works.
+`relief_heights`). Binding zero-length storage works. Device workgroup counts
+of zero dispatch nothing ([`device_grids.md`](device_grids.md)).
 
 **Outputs are not optional.** A kernel that only sometimes needs an output
 still gets one bound.
@@ -85,25 +91,10 @@ still gets one bound.
 
 ## Local data and intrinsics
 
-**No mutable local arrays.** Assigning into a local Tensor, as in
-`acc[j] = ...`, fails ("indexed assignment requires TensorView storage").
-Reading a local Tensor at a dynamic index works.
-- Workaround: `ground_kernels._store` carries five weights as five scalars with
-  `if` chains for the argmax and the rounding remainder. `field_kernels._blend`
-  cannot keep a fixed-capacity per-polyline table, so it scans the candidates
-  twice and relies on each polyline's segments being consecutive.
-- Wanted: fixed-size mutable local arrays, which the roadmap's fixed-capacity
-  containers would provide.
-
-**Missing intrinsics.** The available ones are `sin`, `cos`, `acos`, `atan2`,
-`exp`, `log`, `sqrt`, `floor`, `abs`, `min`, `max`, `pow` and `clamp`, plus
-the vector and atomic operations. These are absent: `ceil`, `round`/`rint`,
-`trunc`, `fract`, `fmod`, `sign`, `mix`, `step`, `smoothstep`, `isinf`,
-`isnan`, `isfinite`, `select`, `fma`, `tan`, `asin`, `atan`, `tanh`, `exp2`
-and `log2`.
-- Workaround: `ground_kernels._rint` rounds half to even through `floor`
-  to match numpy. `_ease`/`_step` write out smoothstep. `_paint` tests
-  finiteness with `w - w == 0.0`.
+**Missing intrinsics.** [math_intrinsics.md](math_intrinsics.md) lists the
+available ones. These are absent: `fract`, `fmod`, `mix`, `step`,
+`smoothstep`, `isinf`, `exp2` and `log2`.
+- Workaround: `ground_kernels._ease`/`_step` write out smoothstep.
 
 ## Authoring
 

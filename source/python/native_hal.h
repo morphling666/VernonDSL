@@ -7,11 +7,13 @@
 #include "VernonTextureTypes.h"
 
 #include <nanobind/nanobind.h>
+#include <nanobind/ndarray.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace nb = nanobind;
 
@@ -19,6 +21,12 @@ struct RuntimeState;
 
 // The message of this thread's last failed HAL call.
 std::string halError();
+
+// Destroys the OpenGL devices that were dropped on another thread than the one that made them, for the calling
+// thread. Every native creation calls it, and so does interpreter exit.
+void destroyOrphanedDevices();
+// The dropped OpenGL devices waiting for their threads.
+size_t orphanedDevicesWaiting();
 
 struct HalContextOwner {
     virtual ~HalContextOwner() = default;
@@ -35,6 +43,7 @@ struct HalDeviceState {
     VernonRuntimeContext *runtimeContext() const noexcept { return vernonHalDeviceGetRuntime(device); }
 
     VernonRuntimeBackend backend;
+    uint32_t deviceIndex{};
     std::shared_ptr<HalContextOwner> contextOwner;
     VernonHalDevice *device{};
     // The one RuntimeState of the device's runtime, shared by every Runtime made on the device.
@@ -51,6 +60,8 @@ struct HalBuffer {
     nb::list downloadRanges(const nb::list &ranges) const;
     // The address kernels take the buffer by on the CPU and CUDA devices, looked up on first use.
     void *address();
+    // A DLPack capsule viewing a CUDA buffer row-major; `owner` lives as long as any consumer's tensor.
+    nb::ndarray<> dlpack(const std::vector<size_t> &shape, uint8_t typeCode, uint8_t bits, nb::handle owner);
 
     std::shared_ptr<HalDeviceState> host;
     VernonHalBuffer *handle{};

@@ -157,10 +157,9 @@ struct Slot {
 Context::~Context() {
     if (slots_.empty())
         return;
-    auto held = lock();
+    std::lock_guard<std::mutex> held(state_->mutex);
     for (const std::unique_ptr<Slot> &slot : slots_)
-        if (slot->arena)
-            driver().deleteBuffers(1, &slot->arena);
+        state_->destroyBufferName(slot->arena);
 }
 
 void Context::pool(std::unique_ptr<Slot> slot) {
@@ -171,9 +170,8 @@ void Context::pool(std::unique_ptr<Slot> slot) {
             return;
         }
     }
-    auto held = lock();
-    if (slot->arena)
-        driver().deleteBuffers(1, &slot->arena);
+    std::lock_guard<std::mutex> held(state_->mutex);
+    state_->destroyBufferName(slot->arena);
 }
 
 std::unique_ptr<Slot> Context::pooled() {
@@ -286,7 +284,7 @@ public:
     ~StageObjects() {
         if (!program)
             return;
-        auto held = context_->lock();
+        std::lock_guard<std::mutex> held(context_->state().mutex);
         context_->state().destroyProgram(program);
     }
 
@@ -361,6 +359,8 @@ enum class Op : uint8_t {
     MultiDrawCount,
     HostDraws,
     Dispatch,
+    // Dispatches the counts at `offset` of the bound dispatch indirect buffer.
+    DispatchIndirect,
     Barrier,
     CopyBuffer,
     Timestamp,
@@ -1664,9 +1664,22 @@ Made<void> Builder::buildCompute(size_t at) {
     }
     set(Tracker::Program, 0, {stageObjects.program}, {Op::UseProgram, stageObjects.program});
     bindings(stageObjects, sets);
-    add({Op::Dispatch, static_cast<uint32_t>(recording_.groups.size())});
-    recording_.dispatchPasses.push_back(static_cast<uint32_t>(at));
-    recording_.groups.push_back({});
+    if (pass.counts) {
+        if (!state_.driver.dispatchComputeIndirect)
+            return failure<void>(name + "the OpenGL context has no indirect dispatch");
+        // The barrier after every dispatch orders the earlier writes of the counts before this indirect read.
+        auto buffer = nameOf(pass.counts->buffer, Kind::Buffer);
+        if (buffer.isErr())
+            return failure<void>(name + "its workgroup counts: " + buffer.error());
+        bindBuffer(gl::kDispatchIndirectBuffer, buffer.value());
+        Command dispatch{Op::DispatchIndirect};
+        dispatch.offset = pass.counts->offset;
+        add(dispatch);
+    } else {
+        add({Op::Dispatch, static_cast<uint32_t>(recording_.groups.size())});
+        recording_.dispatchPasses.push_back(static_cast<uint32_t>(at));
+        recording_.groups.push_back({});
+    }
     // What follows reads what the dispatch wrote: as vertices, indices, indirect records, images or in shaders.
     add({Op::Barrier, kAllBarriers});
     return Made<void>{ok()};
@@ -2503,6 +2516,9 @@ void OpenGLDevice::execute(const Recording &recording, const Slot &slot, const s
             driver.dispatchCompute(groups[0], groups[1], groups[2]);
             break;
         }
+        case Op::DispatchIndirect:
+            driver.dispatchComputeIndirect(static_cast<gl::IntPtr>(op.offset));
+            break;
         case Op::Barrier:
             driver.memoryBarrier(op.a);
             break;

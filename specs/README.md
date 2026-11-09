@@ -62,6 +62,9 @@ Architecture and tutorials link to the contract instead of redefining fields.
    lowering, reflection, target routing, and artifact cooking.
 4. [`compiler/invocation_index_ownership.md`](compiler/invocation_index_ownership.md)
    defines ordinary device-write injectivity and dispatch residuals.
+   [`compiler/local_value_lowering.md`](compiler/local_value_lowering.md)
+   defines `tensor.insert` and the promotion of dynamically indexed local
+   Tensor Values to per-invocation private arrays.
 5. [`runtime/design.md`](runtime/design.md) defines Program execution,
    HAL device ownership, transfers, scheduling, and backend behavior.
 6. [`runtime/image_resources.md`](runtime/image_resources.md) defines current
@@ -110,9 +113,16 @@ Architecture and tutorials link to the contract instead of redefining fields.
   performance on that runtime: targets, the source epoch, ISPC-style
   SIMT-to-SIMD CPU kernels, host-CPU targets, aliasing classes, exact
   floating point, fusion, 64-bit integers and the Vulkan high tier.
+- [`runtime/graphics_linked_kernels.md`](runtime/graphics_linked_kernels.md)
+  links eager kernel calls on Vulkan, D3D12, OpenGL and Metal as the
+  executable's pass schedule with a native argument record, as the CPU and
+  CUDA link them over their kernel fragments.
 - [`runtime/presentable_surfaces.md`](runtime/presentable_surfaces.md)
   defines HAL surfaces for host windows, whose acquired images schedules
   bind as ordinary color targets.
+- [`runtime/dlpack_sharing.md`](runtime/dlpack_sharing.md) designs DLPack
+  export of CUDA storages to torch and other consumers, and the leases that
+  keep Vernon's copies coherent while consumers hold views.
 - [`runtime/gpu_profiling.md`](runtime/gpu_profiling.md) proposes per-Node
   and recorded debug groups and opt-in timed scopes.
 - [`testing/cross_backend_language_testing_plan.md`](testing/cross_backend_language_testing_plan.md)
@@ -126,6 +136,21 @@ Architecture and tutorials link to the contract instead of redefining fields.
   records the rationale for static specialization branches, `When`
   predicates, params, typed method resolution, and type-valued
   specializations, whose rules are in `language/contract.md` section 6.
+- [`language/static_loops.md`](language/static_loops.md) designs
+  `vd.static(range(...))` compile-time loops.
+- [`language/subtensor_values.md`](language/subtensor_values.md) designs
+  sub-tensor TensorView loads and stores and the device `zeros`, `full` and
+  `eye` constructors.
+- [`language/math_intrinsics.md`](language/math_intrinsics.md) designs the
+  `tan`, `asin`, `atan`, `tanh`, `ceil`, `round`, `trunc`, `sign`, `fma`,
+  `rsqrt`, `isnan` and `isfinite` intrinsics, their lowering on every
+  backend and their VJP rules.
+- [`language/device_library.md`](language/device_library.md) designs the
+  `vernon_dsl.lib` scan, compaction, sort, segment-sum and distinct Modules.
+- [`language/device_grids.md`](language/device_grids.md) designs launches
+  whose workgroup counts a device tensor holds.
+- [`language/subgroups.md`](language/subgroups.md) designs the subgroup
+  intrinsics, their CPU emulation and their lowering on every backend.
 - [`language/future_language_roadmap.md`](language/future_language_roadmap.md)
   lists remaining language-v4 gates.
 - [`language/kernel_limitations.md`](language/kernel_limitations.md) records

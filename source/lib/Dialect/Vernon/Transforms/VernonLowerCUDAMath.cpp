@@ -90,8 +90,18 @@ struct VernonLowerCUDAMathPass final : PassWrapper<VernonLowerCUDAMathPass, Oper
     void runOnOperation() override {
         RewritePatternSet patterns(&getContext());
         patterns.add<SqrtPattern, CosPattern, RemFPattern>(&getContext());
-        if (failed(applyPatternsGreedily(getOperation(), std::move(patterns))))
+        if (failed(applyPatternsGreedily(getOperation(), std::move(patterns)))) {
             signalPassFailure();
+            return;
+        }
+        // Without `contract` NVPTX pins every multiply and add to `.rn`, which ptxas may not fuse; Vulkan and D3D12
+        // drivers fuse them unless told otherwise, so CUDA contracts as they do. The CPU backend stays uncontracted.
+        getOperation().walk([](arith::ArithFastMathInterface op) {
+            arith::FastMathFlagsAttr current = op.getFastMathFlagsAttr();
+            arith::FastMathFlags flags = current ? current.getValue() : arith::FastMathFlags::none;
+            op->setAttr(op.getFastMathAttrName(),
+                        arith::FastMathFlagsAttr::get(op->getContext(), flags | arith::FastMathFlags::contract));
+        });
     }
 };
 

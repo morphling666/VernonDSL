@@ -603,7 +603,7 @@ class ParamsKernelRuntimeTests(unittest.TestCase):
 
 class AffineModule(vd.Module):
     def forward(self, terms: Affine, source: vd.TensorStorage) -> vd.TensorStorage:
-        output = vd.empty_like(source)
+        output = vd.storage.empty_like(source)
         affine(terms, output, grid=(3, 1, 1))
         return output
 

@@ -1110,7 +1110,7 @@ RuntimeCore and the Core device are deleted.
   - A pass parameter that reads an earlier pass's color or depth output
     reads it through the RenderPass slot of the first pass rendering to
     it, as an image argument built when the pass is planned.
-  - An owned Storage whose extents follow an input (`vd.empty_like`) is
+  - An owned Storage whose extents follow an input (`vd.storage.empty_like`) is
     an internal buffer sized when its pass is planned, from the input's
     ARGUMENT slot. Internal buffers, carriers and tape launch counts are
     buffers of the device's own pool. An internal buffer

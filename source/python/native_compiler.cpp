@@ -6,6 +6,8 @@
 #include "runtime/dirty_range_set.h"
 #include "runtime/runtime_python_bridge.h"
 
+#include <nanobind/stl/vector.h>
+
 #include <algorithm>
 #include <stdexcept>
 #include <string>
@@ -18,6 +20,7 @@ nb::dict runtimeCapabilitiesDict(const VernonRuntimeCapabilities &capabilities) 
     result["compute"] = capabilities.supports_compute != 0;
     result["graphics"] = capabilities.supports_graphics != 0;
     result["storage_buffers"] = capabilities.supports_storage_buffers != 0;
+    result["subgroups"] = capabilities.supports_subgroups != 0;
     result["api_version"] = nb::make_tuple(capabilities.api_version_major, capabilities.api_version_minor);
     result["graphics_draw_abi_version"] = capabilities.graphics_draw_abi_version;
     result["diagnostic"] =
@@ -100,6 +103,8 @@ void bindNativeCompiler(nb::module_ &module) {
         return result;
     });
 #endif
+    module.def("orphaned_devices_waiting", &orphanedDevicesWaiting);
+    nb::module_::import_("atexit").attr("register")(nb::cpp_function(&destroyOrphanedDevices));
     module.def("_plan_value_abi", &planValueAbi, nb::arg("module"), nb::arg("logical_dtypes"));
     nb::class_<StructuredVjp>(module, "_StructuredVjp")
         .def_prop_ro("tape_bytes", &StructuredVjp::tapeBytes)
@@ -148,6 +153,7 @@ void bindNativeCompiler(nb::module_ &module) {
                     nb::arg("user_data"), nb::arg("make_current"), nb::arg("get_proc_address"), nb::arg("api_major"),
                     nb::arg("api_minor"))
         .def_prop_ro("backend", [](const HalDevice &value) { return value.state->backend; })
+        .def_prop_ro("device_index", [](const HalDevice &value) { return value.state->deviceIndex; })
         .def("create_buffer", &HalDevice::createBuffer)
         .def("create_image", &HalDevice::createImage, nb::arg("width"), nb::arg("height"),
              nb::arg("format") = VERNON_TEXTURE_RGBA8_UNORM, nb::arg("dimension") = VERNON_TEXTURE_2D,
@@ -167,7 +173,8 @@ void bindNativeCompiler(nb::module_ &module) {
         .def("upload", &HalBuffer::upload, nb::arg("data"), nb::arg("offset") = 0)
         .def("upload_ranges", &HalBuffer::uploadRanges, nb::arg("ranges"))
         .def("download", &HalBuffer::download)
-        .def("download_ranges", &HalBuffer::downloadRanges, nb::arg("ranges"));
+        .def("download_ranges", &HalBuffer::downloadRanges, nb::arg("ranges"))
+        .def("dlpack", &HalBuffer::dlpack, nb::arg("shape"), nb::arg("type_code"), nb::arg("bits"), nb::arg("owner"));
     nb::class_<HalImage>(module, "HalImage")
         .def_prop_ro("width", [](const HalImage &value) { return value.width; })
         .def_prop_ro("height", [](const HalImage &value) { return value.height; })

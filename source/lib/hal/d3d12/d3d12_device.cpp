@@ -971,17 +971,18 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         if (point >= next_)
             return failure<void>("the timeline point was not signalled yet");
-        bool failed = false;
+        std::optional<std::string> reason;
         while (!pending_.empty() && pending_.front().point <= point) {
             Pending retired = std::move(pending_.front());
             pending_.pop_front();
-            if (waitForValue(state_, retired.value).isErr())
-                failed = true;
-            else
+            if (auto waited = waitForValue(state_, retired.value); waited.isErr()) {
+                if (!reason)
+                    reason = waited.error();
+            } else
                 keepTimings(retired);
         }
-        if (failed)
-            return failure<void>("a pass submission failed on the device");
+        if (reason)
+            return failure<void>("a pass submission failed on the device: " + *reason);
         return Made<void>{ok()};
     }
 
@@ -1749,6 +1750,22 @@ Made<void> Builder::buildCompute(size_t at) {
             return Made<void>{err(name + made.error())};
         sets[set] = made.value();
     }
+    Command dispatch{Op::Dispatch};
+    if (pass.counts) {
+        auto buffer = nativeOf<dx::Buffer>(pass.counts->buffer, Kind::Buffer);
+        if (buffer.isErr())
+            return Made<void>{err(name + "its workgroup counts: " + buffer.error())};
+        use(buffers, buffer.value()->resource, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        // The counts parameter is read-only, but another parameter of the dispatch may write the same buffer.
+        if (buffers[buffer.value()->resource] == D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+            return Made<void>{err(name + "its workgroup counts share a buffer the dispatch writes")};
+        dispatch.source = buffer.value()->resource;
+        dispatch.sourceOffset = pass.counts->offset;
+    } else {
+        // Indirect, so that a call whose grid changed submits the recording again after it wrote its group counts.
+        dispatch.sourceOffset = arena(sizeof(D3D12_DISPATCH_ARGUMENTS), sizeof(uint32_t));
+        recording_.dispatches.emplace_back(static_cast<uint32_t>(at), dispatch.sourceOffset);
+    }
     for (const auto &[buffer, needed] : buffers)
         transition(buffer, needed);
     for (const ImageUse &use : images)
@@ -1770,10 +1787,6 @@ Made<void> Builder::buildCompute(size_t at) {
         if (setPlan.samplerTable != kNone)
             add({Op::ComputeTable, setPlan.samplerTable, 1, instance.samplerBase});
     }
-    // Indirect, so that a call whose grid changed submits the recording again after it wrote its group counts.
-    Command dispatch{Op::Dispatch};
-    dispatch.sourceOffset = arena(sizeof(D3D12_DISPATCH_ARGUMENTS), sizeof(uint32_t));
-    recording_.dispatches.emplace_back(static_cast<uint32_t>(at), dispatch.sourceOffset);
     add(dispatch);
     // What follows in the same state reads what the dispatch wrote; other states transition.
     add({Op::UavBarrier});
@@ -2618,7 +2631,8 @@ Made<void> DirectX12Device::recordCommands(Recording &recording, Slot &slot) {
             break;
         }
         case Op::Dispatch:
-            list->ExecuteIndirect(dispatchSignature_, 1, slot.arena, op.sourceOffset, nullptr, 0);
+            list->ExecuteIndirect(dispatchSignature_, 1, op.source ? op.source : slot.arena, op.sourceOffset, nullptr,
+                                  0);
             break;
         case Op::ExpandStream:
             list->SetComputeRootSignature(streamRoot_);

@@ -93,6 +93,11 @@ class _ResourceControlBlock:
     # path refuses to write such an owner, so every write passes that admission.
     preserved: list[Any] | None = None
 
+    # The DLPack leases on this owner and the session whose buffer they view (specs/runtime/dlpack_sharing.md). Consumer
+    # writes bypass versioning, so while one lives only that session's device and no host access may touch the owner.
+    shared_views: int = 0
+    shared_session: int | None = None
+
     # The lock and condition are created on first use: most owners are a call's outputs and gradients, which no other
     # thread ever sees. `dict.setdefault` is atomic, so threads racing to create them share the one that wins.
     @property
@@ -139,6 +144,8 @@ class _ResourceControlBlock:
     ) -> None:
         if self.poisoned:
             raise RuntimeError("resource contents are unknown after a failed device write")
+        if self.shared_views and session_identity != self.shared_session:
+            raise RuntimeError("resource is shared through DLPack with another RuntimeSession")
         for claim in self._claims:
             if claim.session_identity is not None and claim.session_identity != session_identity:
                 raise RuntimeError("resource is already borrowed by another RuntimeSession")
@@ -171,6 +178,8 @@ class _ResourceControlBlock:
         with self.lock:
             if access == "read" and self.poisoned:
                 raise RuntimeError(f"host reads require recovery of poisoned {resource_name}")
+            if self.shared_views:
+                raise RuntimeError(f"host access is forbidden while DLPack consumers share {resource_name}")
             for claim in self._claims:
                 if not region.overlaps(claim.region):
                     continue

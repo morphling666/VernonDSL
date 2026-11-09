@@ -5,7 +5,7 @@ import copy
 import importlib.machinery
 import re
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock, RLock
@@ -21,6 +21,7 @@ from .diagnostics import (
 )
 from .frontend.abi import attribute_layout
 from .frontend.model import ConcreteType
+from .language.ast_utils import call_name
 from .language.ast_utils import decorator_name as _decorator_name
 from .language.ast_utils import dotted_name as _dotted_name
 from .language.scalar_types import SCALAR_ALIASES, SCALAR_TYPES
@@ -522,6 +523,34 @@ def _fold_static(
     return fold(node)
 
 
+_STATIC_EXPANSION_BUDGET = 65_536
+
+
+def _loop_level_nodes(statement: ast.stmt) -> Iterator[ast.AST]:
+    """The nodes of `statement` whose `break` or `continue` would leave the loop that holds it."""
+
+    yield statement
+    if isinstance(statement, (ast.For, ast.While, ast.FunctionDef, ast.ClassDef, ast.Lambda)):
+        return
+    for child in ast.iter_child_nodes(statement):
+        if isinstance(child, ast.stmt):
+            yield from _loop_level_nodes(child)
+        elif isinstance(child, ast.excepthandler):
+            for nested in child.body:
+                yield from _loop_level_nodes(nested)
+
+
+class _SubstituteName(ast.NodeTransformer):
+    def __init__(self, name: str, value: int):
+        self.name = name
+        self.value = value
+
+    def visit_Name(self, node: ast.Name) -> ast.expr:
+        if node.id == self.name and isinstance(node.ctx, ast.Load):
+            return copy_location(ast.Constant(value=self.value), node)
+        return node
+
+
 class _Specializer(ast.NodeTransformer):
     """Applies one specialization key to a definition before method resolution, reachability, and typing.
 
@@ -533,6 +562,7 @@ class _Specializer(ast.NodeTransformer):
         self.graph = graph
         self.module = module
         self.emitted_names = emitted_names
+        self._expanded_statements = 0
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
         self._infer_interface_locations(node)
@@ -727,6 +757,64 @@ class _Specializer(ast.NodeTransformer):
             return self.generic_visit(node)
         selected = node.body if self._static_condition(node.test) else node.orelse
         return self._specialize_statements(selected)
+
+    def visit_For(self, node: ast.For) -> ast.AST | list[ast.stmt]:
+        bounds = self._static_range(node.iter)
+        if bounds is None:
+            return self.generic_visit(node)
+        if not isinstance(node.target, ast.Name):
+            self._fail(node.target, "a static loop variable is a single name")
+        if node.orelse:
+            self._fail(node, "a static loop has no else clause")
+        name = node.target.id
+        for statement in node.body:
+            for value in _loop_level_nodes(statement):
+                if isinstance(value, (ast.Break, ast.Continue)):
+                    self._fail(value, "break and continue cannot target a static loop")
+            for value in ast.walk(statement):
+                if isinstance(value, ast.Name) and value.id == name and not isinstance(value.ctx, ast.Load):
+                    self._fail(value, f"static loop variable '{name}' is assigned in its body")
+        expanded: list[ast.stmt] = []
+        for index in range(*bounds):
+            body = [_SubstituteName(name, index).visit(copy.deepcopy(statement)) for statement in node.body]
+            expanded.extend(self._specialize_statements(body))
+            self._expanded_statements += sum(isinstance(value, ast.stmt) for value in ast.walk(ast.Module(body, [])))
+            if self._expanded_statements > _STATIC_EXPANSION_BUDGET:
+                self._fail(node, "static expansion exceeds budget")
+        return expanded or [copy_location(ast.Pass(), node)]
+
+    def _static_range(self, expression: ast.expr) -> tuple[int, int, int] | None:
+        """The `range` arguments of `vd.static(range(...))`; None when `expression` is not a static range."""
+
+        if (
+            not isinstance(expression, ast.Call)
+            or call_name(expression.func) != "static"
+            or "static" in self.module.definitions
+        ):
+            return None
+        message = "vd.static takes one range(...)"
+        if len(expression.args) != 1 or expression.keywords:
+            self._fail(expression, message)
+        inner = expression.args[0]
+        if (
+            not isinstance(inner, ast.Call)
+            or _dotted_name(inner.func) != "range"
+            or not 1 <= len(inner.args) <= 3
+            or inner.keywords
+        ):
+            self._fail(expression, message)
+        values: list[int] = []
+        for argument in inner.args:
+            value = _fold_static(self.visit(argument), self._static_leaf, self._fail)
+            if type(value) is not int:
+                self._fail(argument, "vd.static range bounds must be compile-time expressions")
+            values.append(value)
+        if len(values) == 3 and values[2] == 0:
+            self._fail(inner.args[2], "range step must not be zero")
+        start, stop, step = (
+            (0, values[0], 1) if len(values) == 1 else (values[0], values[1], 1 if len(values) == 2 else values[2])
+        )
+        return start, stop, step
 
     def visit_IfExp(self, node: ast.IfExp) -> ast.expr:
         if not self._references_specialization(node.test):

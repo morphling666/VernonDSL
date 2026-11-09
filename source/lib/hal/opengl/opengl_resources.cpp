@@ -232,7 +232,6 @@ public:
     ~NativeBuffer() {
         serials().remove(serial_);
         std::lock_guard<std::mutex> guard(access_->mutex);
-        access_->makeCurrent();
         access_->destroyBuffer(buffer_);
     }
 
@@ -322,7 +321,6 @@ struct OpenGLSampler final : VernonHalSampler {
         if (serial)
             nativeSamplers().remove(serial);
         std::lock_guard<std::mutex> guard(access->mutex);
-        access->makeCurrent();
         access->destroySampler(sampler);
     }
 

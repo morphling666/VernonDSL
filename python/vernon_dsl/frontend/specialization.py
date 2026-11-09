@@ -69,6 +69,33 @@ def specialize_frontend_module(module: ast.Module, request: FrontendCompileReque
                 return copy_location(ast.Constant(constants[node.id]), node)
             return node
 
+        def visit_BinOp(self, node: ast.BinOp) -> ast.expr:
+            self.generic_visit(node)
+            if isinstance(node.op, ast.MatMult):
+                call = ast.Call(func=ast.Name(id="matmul", ctx=ast.Load()), args=[node.left, node.right], keywords=[])
+                return copy_location(call, node)
+            left, right = _integer_literal(node.left), _integer_literal(node.right)
+            if left is None or right is None:
+                return node
+            if isinstance(node.op, ast.Add):
+                return copy_location(ast.Constant(left + right), node)
+            if isinstance(node.op, ast.Sub):
+                return copy_location(ast.Constant(left - right), node)
+            if isinstance(node.op, ast.Mult):
+                return copy_location(ast.Constant(left * right), node)
+            # Device integer division truncates; it agrees with Python only for non-negative operands.
+            if left >= 0 and right > 0 and isinstance(node.op, ast.FloorDiv):
+                return copy_location(ast.Constant(left // right), node)
+            if left >= 0 and right > 0 and isinstance(node.op, ast.Mod):
+                return copy_location(ast.Constant(left % right), node)
+            return node
+
     specialized = ConstantSpecializer().visit(tree)
     assert isinstance(specialized, ast.Module)
     return fix_missing_locations(specialized)
+
+
+def _integer_literal(node: ast.expr) -> int | None:
+    if isinstance(node, ast.Constant) and type(node.value) is int:
+        return node.value
+    return None

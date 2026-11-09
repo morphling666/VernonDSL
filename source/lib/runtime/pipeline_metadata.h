@@ -88,7 +88,16 @@ const char *physicalValueProfileName(VernonRuntimeBackend backend, const std::st
 
 std::optional<VernonProgramArgumentKind> pipelineArgumentKind(const std::string &kind);
 
+// Accepts both the plain spellings ("u32") and the canonical MLIR ones a Program's values carry ("ui32").
 std::optional<VernonDataType> pipelineDataType(const std::string &dtype);
+
+struct IntegerScalarType {
+    uint32_t bytes{};
+    bool isSigned{};
+};
+
+// A 32- or 64-bit integer dtype in either spelling; "index" is an unsigned 64-bit integer.
+std::optional<IntegerScalarType> integerScalarType(const std::string &dtype);
 
 VernonValueLayoutView pipelineValueLayout(const ValueLayout &layout);
 

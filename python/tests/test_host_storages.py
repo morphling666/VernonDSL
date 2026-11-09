@@ -231,8 +231,14 @@ def _compile_error(tmp_path: Path, body: str) -> str:
     ("body", "message"),
     [
         ("def f(self) -> None:\n    self.a = self.b\n", "assign a storage only from a creation"),
-        ("def f(self, n: i32) -> None:\n    s = vd.zeros(dtype=f32, shape=(n,))\n    t = s\n", "is a TensorStorage"),
-        ("def f(self) -> i32:\n    return len(vd.zeros(dtype=f32, shape=(2,)))\n", "creates a TensorStorage only"),
+        (
+            "def f(self, n: i32) -> None:\n    s = vd.storage.zeros(dtype=f32, shape=(n,))\n    t = s\n",
+            "is a TensorStorage",
+        ),
+        (
+            "def f(self) -> i32:\n    return len(vd.storage.zeros(dtype=f32, shape=(2,)))\n",
+            "creates a TensorStorage only",
+        ),
         ("def f(self) -> f32:\n    return self.a[:, 0][0]\n", "a dyn axis is selected by an index or a window"),
         ("def f(self, n: i32) -> f32:\n    return self.a[0:n, 0][0]\n", "or the slice is a window i:i+n"),
         ("def f(self) -> f32:\n    return self.b[0, 3:1][0]\n", "selects nothing"),
@@ -241,10 +247,10 @@ def _compile_error(tmp_path: Path, body: str) -> str:
         ("def f(self) -> None:\n    x = self.a.size\n", "no attribute 'size'"),
         ("def f(self) -> None:\n    x = self.a.to_values()\n", "dyn extents"),
         ("def f(self, t: Tensor[i32, 2, 3]) -> None:\n    self.b.copy_from_values(t)\n", "element type and shape"),
-        ("def f(self, n: i32) -> None:\n    self.b = vd.zeros(dtype=f32, shape=(n, 3))\n", "cannot store"),
-        ("def f(self) -> None:\n    s = vd.zeros(dtype=f32, shape=(-1,))\n", "cannot be negative"),
-        ("def f(self) -> None:\n    s = vd.zeros(shape=(2,))\n", "dtype= and shape="),
-        ("def f(self) -> None:\n    s = vd.zeros(dtype=i64, shape=(2,))\n", "bool, i32, u32, f32 or f64"),
+        ("def f(self, n: i32) -> None:\n    self.b = vd.storage.zeros(dtype=f32, shape=(n, 3))\n", "cannot store"),
+        ("def f(self) -> None:\n    s = vd.storage.zeros(dtype=f32, shape=(-1,))\n", "cannot be negative"),
+        ("def f(self) -> None:\n    s = vd.storage.zeros(shape=(2,))\n", "dtype= and shape="),
+        ("def f(self) -> None:\n    s = vd.storage.zeros(dtype=i64, shape=(2,))\n", "bool, i32, u32, f32 or f64"),
         ("c: TensorStorage[f16, (2,)]\n", "bool, i32, u32, f32 or f64"),
         ("c: TensorStorage[f32, ()]\n", "element type and a shape"),
         ("def f(self) -> None:\n    for x in self.a:\n        pass\n", "for loops"),
@@ -261,7 +267,8 @@ def test_helpers_and_structs_hold_no_storages(tmp_path: Path) -> None:
     source = tmp_path / "bad_helpers.py"
     source.write_text(
         "import vernon_dsl as vd\nfrom vernon_dsl import TensorStorage, f32, i32\n\n\n"
-        "@vd.func(shared=True)\ndef helper(n: i32) -> i32:\n    s = vd.zeros(dtype=f32, shape=(2,))\n    return n\n\n\n"
+        "@vd.func(shared=True)\ndef helper(n: i32) -> i32:\n"
+        "    s = vd.storage.zeros(dtype=f32, shape=(2,))\n    return n\n\n\n"
         "@vd.host\ndef run(n: i32) -> i32:\n    return helper(n)\n",
         encoding="utf-8",
     )

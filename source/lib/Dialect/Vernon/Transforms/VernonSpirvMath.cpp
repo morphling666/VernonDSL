@@ -72,4 +72,34 @@ Value lowerRemFToSpirv(Location location, Value dividend, Value divisor, OpBuild
     return spirv::SelectOp::create(builder, location, dividend.getType(), finiteOverInfinite, dividend, remainder);
 }
 
+FailureOr<Value> lowerTruncToSpirv(Location location, Type resultType, Value value, OpBuilder &builder) {
+    // The MLIR SPIR-V dialect has no GLSL.std.450 Trunc. floor(|x|) is exact, and the sign bit restored from x keeps
+    // trunc(-0.5) == -0.0.
+    auto elementType = dyn_cast<FloatType>(getElementTypeOrSelf(resultType));
+    if (!elementType)
+        return failure();
+    Type integerElementType = builder.getIntegerType(elementType.getWidth());
+    Type integerType = integerElementType;
+    Attribute mask = builder.getIntegerAttr(integerElementType, APInt::getSignMask(elementType.getWidth()));
+    if (auto vectorType = dyn_cast<mlir::VectorType>(resultType)) {
+        integerType = mlir::VectorType::get(vectorType.getShape(), integerElementType);
+        mask = DenseElementsAttr::get(cast<mlir::VectorType>(integerType), cast<TypedAttr>(mask));
+    }
+    Value magnitude = spirv::GLFloorOp::create(builder, location, resultType,
+                                               spirv::GLFAbsOp::create(builder, location, resultType, value));
+    Value sign =
+        spirv::BitwiseAndOp::create(builder, location, spirv::BitcastOp::create(builder, location, integerType, value),
+                                    spirv::ConstantOp::create(builder, location, integerType, cast<TypedAttr>(mask)));
+    Value bits = spirv::BitwiseOrOp::create(builder, location,
+                                            spirv::BitcastOp::create(builder, location, integerType, magnitude), sign);
+    return spirv::BitcastOp::create(builder, location, resultType, bits).getResult();
+}
+
+Value lowerIsFiniteToSpirv(Location location, Value value, OpBuilder &builder) {
+    // OpIsFinite needs the Kernel capability, which Vulkan does not have.
+    Value special = spirv::LogicalOrOp::create(builder, location, spirv::IsNanOp::create(builder, location, value),
+                                               spirv::IsInfOp::create(builder, location, value));
+    return spirv::LogicalNotOp::create(builder, location, special);
+}
+
 } // namespace mlir::vernon

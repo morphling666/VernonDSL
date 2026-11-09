@@ -548,9 +548,12 @@ public:
             for (const RecordAddress &address : command.recordAddresses)
                 if (address.at > size || sizeof(uint64_t) > size - address.at || address.target >= size)
                     return Submitted{err(std::string("CUDA record address lies outside its record"))};
+            if (command.counts.present())
+                if (auto counts = deviceCounts(command.counts, record, size); counts.isErr())
+                    return Submitted{err("CUDA dispatch: " + counts.error())};
             uint32_t grid[3];
             std::memcpy(grid, record + command.gridOffset, sizeof(grid));
-            graphable = graphable && grid[0] && grid[1] && grid[2];
+            graphable = graphable && grid[0] && grid[1] && grid[2] && !command.counts.present();
         }
         cuda::Result status = state_.makeCurrent();
         if (status != cuda::kSuccess)
@@ -609,7 +612,20 @@ public:
                 continue;
             }
             // cuLaunchKernel copies the parameters it is pointed at, so the record is free once the launch returns.
-            const cuda::KernelNodeParams launch = kernelParams(tape, record, command);
+            cuda::KernelNodeParams launch = kernelParams(tape, record, command);
+            if (command.counts.present()) {
+                // CUDA launches no grid it reads from the device, so the stream drains before the counts are read.
+                uint32_t counts[3]{};
+                if (status = readCounts(record, size, command.counts, counts); status != cuda::kSuccess)
+                    return Submitted{err(cuda::describeResult(status, "CUDA workgroup counts"))};
+                if (auto checked = checkedCounts(command.counts, counts); checked.isErr())
+                    return Submitted{err("CUDA dispatch: " + checked.error())};
+                launch.gridDimX = counts[0];
+                launch.gridDimY = counts[1];
+                launch.gridDimZ = counts[2];
+                if (!launch.gridDimX || !launch.gridDimY || !launch.gridDimZ)
+                    continue;
+            }
             const DebugRange range(labels_, command.label);
             if (timed) {
                 if (status = recordEvent(call); status != cuda::kSuccess)
@@ -792,6 +808,16 @@ private:
                                       nullptr,
                                       nullptr,
                                       nullptr};
+    }
+
+    // Reads the counts a dispatch runs; submit checked that `record` holds their fields.
+    cuda::Result readCounts(const uint8_t *record, size_t size, const DeviceCounts &counts, uint32_t read[3]) const {
+        cuda::Driver &api = cuda::driver();
+        const auto at = static_cast<cuda::DevicePointer>(deviceCounts(counts, record, size).value());
+        if (cuda::Result status = api.copyDeviceToHostAsync(read, at, 3 * sizeof(uint32_t), state_.stream);
+            status != cuda::kSuccess)
+            return status;
+        return api.streamSynchronize(state_.stream);
     }
 
     // The one parameter of an indirect twin: the device address of its arguments, and the parameter array the driver

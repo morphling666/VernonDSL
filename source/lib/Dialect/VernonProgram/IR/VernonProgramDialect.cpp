@@ -28,6 +28,13 @@ LogicalResult ComputeOp::verify() {
         return emitOpError("operand_names must match operands");
     if (getResultNames().size() != getResults().size())
         return emitOpError("result_names must match results");
+    if (StringAttr counts = getGridCountsAttr()) {
+        if (!llvm::is_contained(getOperandNames(), counts))
+            return emitOpError("grid_counts must name an operand");
+        if (!llvm::all_of(getGrid(), [](int64_t value) { return value == 1; }) ||
+            (*this)->hasAttr("vernon_program.grid_control_arguments"))
+            return emitOpError("a dispatch with grid_counts has the grid [1, 1, 1] and no grid controls");
+    }
     return success();
 }
 

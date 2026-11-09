@@ -10,6 +10,10 @@
 
 namespace mlir::vernon {
 
+/// The most components a native vector holds on every target (SPIR-V, GLSL, HLSL, MSL and PTX vectors and SPIR-V
+/// matrix columns). A Tensor of at most this many elements indexes dynamically in registers.
+constexpr int64_t kNativeVectorElementLimit = 4;
+
 /// The row-major element index of `indices` into `shape` when every index is an in-bounds constant.
 std::optional<int64_t> constantLinearIndex(ArrayRef<int64_t> shape, ValueRange indices);
 

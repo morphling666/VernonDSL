@@ -52,6 +52,8 @@ typedef struct VernonRuntimeCapabilities {
     uint8_t supports_compute;
     uint8_t supports_graphics;
     uint8_t supports_storage_buffers;
+    /* Compute kernels can use subgroup operations; known only for a created context. */
+    uint8_t supports_subgroups;
     uint16_t api_version_major;
     uint16_t api_version_minor;
     uint32_t graphics_draw_abi_version;

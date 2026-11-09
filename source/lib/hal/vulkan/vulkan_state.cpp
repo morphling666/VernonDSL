@@ -179,6 +179,16 @@ bool DeviceState::initialize(uint32_t deviceIndex, std::string &error) {
     apiVersion = properties.apiVersion;
     descriptorBufferOffsetAlignment = (std::max)(properties.limits.minUniformBufferOffsetAlignment,
                                                  properties.limits.minStorageBufferOffsetAlignment);
+    {
+        VkPhysicalDeviceSubgroupProperties subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+        VkPhysicalDeviceProperties2 properties2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        properties2.pNext = &subgroup;
+        api.getPhysicalDeviceProperties2(physicalDevice, &properties2);
+        const VkSubgroupFeatureFlags required = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+                                                VK_SUBGROUP_FEATURE_BALLOT_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+        computeSubgroups = (subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0 &&
+                           (subgroup.supportedOperations & required) == required;
+    }
     float priority = 1.0f;
     VkDeviceQueueCreateInfo queueInfo{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     queueInfo.queueFamilyIndex = queueFamily;
@@ -361,6 +371,7 @@ void DeviceState::shutdown() {
     drawIndirectCount = false;
     multiDrawIndirect = false;
     shaderBufferFloat32AtomicAdd = false;
+    computeSubgroups = false;
     presentation = false;
     portabilityEnumeration = false;
     portabilitySubset = false;

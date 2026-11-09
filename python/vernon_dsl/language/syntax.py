@@ -23,6 +23,17 @@ def handle_method_name(handle: str, method: str) -> str:
     return f"{snake_case(handle)}_{method}"
 
 
+# Each device Tensor Value constructor's argument count and spelling.
+VALUE_CONSTRUCTORS: dict[str, tuple[int, str]] = {
+    "tensor.zeros": (2, "tensor.zeros(T, shape)"),
+    "tensor.full": (3, "tensor.full(T, shape, value)"),
+    "tensor.eye": (2, "tensor.eye(T, n)"),
+}
+# The host and Module TensorStorage allocations.
+STORAGE_CREATIONS = frozenset(
+    {"storage.zeros", "storage.empty", "storage.zeros_like", "storage.empty_like", "storage.from_values"}
+)
+
 INTRINSIC_METHODS = frozenset(
     {
         "norm",

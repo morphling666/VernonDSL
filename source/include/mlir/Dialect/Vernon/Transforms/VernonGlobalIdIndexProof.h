@@ -57,5 +57,6 @@ bool usesScalarGlobalInvocationId(ValueRange values);
 std::optional<ConditionalIndexProof> proveInvocationOwnedIndex(ValueRange indices);
 std::optional<ConditionalIndexProof> proveStrictInvocationOwnedIndex(ValueRange indices);
 std::optional<ConditionalIndexProof> proveLeaderGuardedWorkgroupOwnedIndex(Operation *operation, ValueRange indices);
+std::optional<ConditionalIndexProof> proveLaneStridedWorkgroupOwnedIndex(Operation *operation, ValueRange indices);
 
 } // namespace mlir::vernon

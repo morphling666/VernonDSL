@@ -1922,6 +1922,23 @@ private:
         for (size_t index = 0; index < kernel.slots.size(); ++index)
             if (auto checked = bindKernelSlot(kernel, index, node, bound[index], carriers); checked.isErr())
                 return checked;
+        // The record's grid, tape, carriers and results are sized before the dispatch runs, and its counts only then.
+        std::optional<size_t> countsSlot;
+        if (const nlohmann::json *counts = member(*operation, "workgroup_counts")) {
+            uint32_t argument = 0;
+            if (readUint(counts, argument))
+                for (size_t index = 0; index < kernel.slots.size(); ++index)
+                    if (kernel.slotArguments[index] == argument)
+                        countsSlot = index;
+            if (!countsSlot || kernel.slots[*countsSlot].kind != VERNON_SCHEDULE_SLOT_BUFFER ||
+                kernel.slots[*countsSlot].dtype != VERNON_DATA_U32 || kernel.slots[*countsSlot].rank != 1 ||
+                kernel.slots[*countsSlot].access != VERNON_SCHEDULE_ACCESS_READ ||
+                bound[*countsSlot].tapeCarrier != DeviceTapeCarrier::None)
+                return failCheck("Program node takes its workgroup counts from no read-only u32 TensorView argument");
+            if (kernel.operations.front().tape.present() || !kernel.operations.front().results.empty() ||
+                kernel.elementGrid)
+                return failCheck("Program node sizes an autodiff tape or a result by its device workgroup counts");
+        }
 
         // A zeroed transient is filled just before the node that first uses it, a carrier's Storage before the gather.
         std::vector<Bound> filled = bound;
@@ -2006,6 +2023,8 @@ private:
             if (kernel.slotInvocationCarrier[field.slot] &&
                 (field.kind == VERNON_SCHEDULE_FIELD_EXTENT || field.kind == VERNON_SCHEDULE_FIELD_STRIDE)) {
                 if (field.dimension == 0) {
+                    if (countsSlot)
+                        return failCheck("Program node sizes an autodiff carrier by its device workgroup counts");
                     const uint32_t *workgroup = kernel.executables.front().workgroup;
                     const uint64_t volume = uint64_t{workgroup[0]} * workgroup[1] * workgroup[2];
                     if (callerGrid && field.kind == VERNON_SCHEDULE_FIELD_EXTENT) {
@@ -2027,6 +2046,21 @@ private:
         }
 
         Dispatch dispatch = kernel.operations.front();
+        if (countsSlot) {
+            dispatch.counts.address = base + kernel.slots[*countsSlot].offset;
+            std::copy_n(dispatch.unitGridAxes, 3, dispatch.counts.unitAxes);
+            for (const VernonScheduleField &field : kernel.fields) {
+                if (field.slot != *countsSlot || field.dimension != 0)
+                    continue;
+                if (field.kind == VERNON_SCHEDULE_FIELD_OFFSET) {
+                    dispatch.counts.offset = base + field.offset;
+                    dispatch.counts.offsetBytes = field.size;
+                } else if (field.kind == VERNON_SCHEDULE_FIELD_STRIDE) {
+                    dispatch.counts.stride = base + field.offset;
+                    dispatch.counts.strideBytes = field.size;
+                }
+            }
+        }
         for (ResultUse &result : dispatch.results) {
             const auto sameResult = [&](const ResultUse &other) { return other.result == result.result; };
             // Physical leaves are numbered in frame order, which need not be the order the kernel reflects them in.

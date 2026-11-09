@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 import dataclasses
 import operator
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Any
 
 from .._markers import dsl_kind
@@ -95,7 +95,44 @@ def interpret_module_forward(
     capture = ProgramCapture(module, inputs)
     interpreter = _ForwardInterpreter(capture, module)
     outputs = interpreter.interpret(module, type(module)._module_definition.assemble_arguments(inputs))
+    _drop_unused_allocations(capture, outputs)
     return capture, outputs
+
+
+def _graph_buffers(value: Any) -> Iterator[GraphBuffer]:
+    if isinstance(value, GraphBuffer):
+        yield value
+    elif isinstance(value, (tuple, list)):
+        for member in value:
+            yield from _graph_buffers(member)
+    elif isinstance(value, Mapping):
+        for member in value.values():
+            yield from _graph_buffers(member)
+    elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+        for field in dataclasses.fields(value):
+            yield from _graph_buffers(getattr(value, field.name))
+    elif is_params(type(value)):
+        for field in declared_fields(type(value)):
+            yield from _graph_buffers(getattr(value, field))
+
+
+def _drop_unused_allocations(capture: Any, outputs: Any) -> None:
+    """Removes the transients that no call, output or used transient's `like=` reaches. A Program plans storage only
+    for values an operation produces or consumes, and a child Module may allocate scratch that its configuration
+    never touches, such as a one-pass `RadixSort`'s spare buffers."""
+    from ..program import CapturedAlloc
+
+    used = {id(buffer) for op in capture.ops if not isinstance(op, CapturedAlloc) for buffer in _graph_buffers(op)}
+    used.update(id(buffer) for buffer in _graph_buffers(outputs))
+    allocations = [op for op in capture.ops if isinstance(op, CapturedAlloc)]
+    grown = True
+    while grown:
+        grown = False
+        for op in allocations:
+            if id(op.result) in used and op.like is not None and id(op.like) not in used:
+                used.add(id(op.like))
+                grown = True
+    capture.ops = [op for op in capture.ops if not isinstance(op, CapturedAlloc) or id(op.result) in used]
 
 
 def _is_graph(value: Any) -> bool:
@@ -291,6 +328,15 @@ class _ForwardInterpreter:
             return tuple(self._expr(element, owner, locals_, globals_) for element in expression.elts)
         if isinstance(expression, ast.List):
             return [self._expr(element, owner, locals_, globals_) for element in expression.elts]
+        if isinstance(expression, ast.Dict):
+            if any(key is None for key in expression.keys):
+                raise TypeError("Module.forward() does not support dictionary unpacking")
+            return {
+                _require_comptime(self._expr(key, owner, locals_, globals_), what="dictionary key"): _require_comptime(
+                    self._expr(value, owner, locals_, globals_), what="dictionary value"
+                )
+                for key, value in zip(expression.keys, expression.values, strict=True)
+            }
         if isinstance(expression, ast.UnaryOp):
             operation = _UNARY.get(type(expression.op))
             if operation is None:
@@ -379,7 +425,8 @@ class _ForwardInterpreter:
         if id(callee) in _HOST_STORAGE:
             raise TypeError(
                 "vd.storage.from_numpy() and vd.storage.tangent_zeros() are host session operations and cannot "
-                "appear in Module.forward(); pass Storage as a forward argument or use vd.from_values for constants"
+                "appear in Module.forward(); pass Storage as a forward argument or use vd.storage.from_values for "
+                "constants"
             )
         allocator = _PROGRAM_ALLOCS.get(id(callee))
         if allocator is not None:
@@ -398,8 +445,14 @@ class _ForwardInterpreter:
             specializations = keywords.pop("specializations", None)
             if keywords:
                 raise TypeError(f"{callee.__name__} got unexpected Module.forward() keywords {sorted(keywords)}")
+            specialization_value = _require_comptime(specializations, what="specializations")
+            assignments = specialization_key(specialization_value)
+            lowered = callee._lower(assignments)
+            leaves = callee._launch_leaves(lowered, tuple(args))
             grid_value = None
-            if grid is not None:
+            if isinstance(grid, GraphBuffer):
+                grid_value = callee._device_grid(lowered, leaves, grid)
+            elif grid is not None:
                 if (
                     not isinstance(grid, tuple)
                     or len(grid) != 3
@@ -411,9 +464,6 @@ class _ForwardInterpreter:
                 ):
                     raise TypeError("grid must contain three positive compile-time integers or scalar Program values")
                 grid_value = grid
-            specialization_value = _require_comptime(specializations, what="specializations")
-            assignments = specialization_key(specialization_value)
-            leaves = callee._launch_leaves(callee._lower(assignments), tuple(args))
             self.capture.capture_kernel(callee, tuple(value for _, value in leaves), grid_value, assignments)
             return None
         if _is_pipeline(callee):
@@ -469,7 +519,7 @@ class _ForwardInterpreter:
         if any(_contains_graph(value) for value in (*args, *keywords.values())):
             raise TypeError(
                 f"{getattr(callee, '__name__', type(callee).__name__)} cannot take Program invocation arguments "
-                "in Module.forward(); call a Kernel, child Module, or vd.empty/vd.zeros/vd.from_values"
+                "in Module.forward(); call a Kernel, child Module, or vd.storage.empty/zeros/from_values"
             )
         if not callable(callee):
             raise TypeError(f"Module.forward() tried to call non-callable {callee!r}")
@@ -478,26 +528,26 @@ class _ForwardInterpreter:
     def _allocate(self, kind: str, args: list[Any], keywords: dict[str, Any]) -> GraphBuffer:
         if kind in {"empty_like", "zeros_like"}:
             if keywords:
-                raise TypeError(f"vd.{kind}() does not take keywords")
+                raise TypeError(f"vd.storage.{kind}() does not take keywords")
             if len(args) != 1:
-                raise TypeError(f"vd.{kind}() takes one Storage argument")
-            source = _require_graph(args[0], what=f"vd.{kind}()")
+                raise TypeError(f"vd.storage.{kind}() takes one Storage argument")
+            source = _require_graph(args[0], what=f"vd.storage.{kind}()")
             return self.capture.capture_allocation(kind, source.dtype, source.shape, like=source)
         if kind in {"empty", "zeros"}:
             if args:
-                raise TypeError(f"vd.{kind}() takes only dtype= and shape=")
+                raise TypeError(f"vd.storage.{kind}() takes only dtype= and shape=")
             dtype = _require_comptime(keywords.pop("dtype", None), what="dtype")
             shape = _require_comptime(keywords.pop("shape", None), what="shape")
             if keywords or dtype is None or shape is None:
-                raise TypeError(f"vd.{kind}() requires dtype= and shape=")
+                raise TypeError(f"vd.storage.{kind}() requires dtype= and shape=")
             return self.capture.capture_allocation(kind, dtype, tuple(shape))
         if kind == "from_values":
             if len(args) != 1:
-                raise TypeError("vd.from_values() takes values and dtype=")
+                raise TypeError("vd.storage.from_values() takes values and dtype=")
             values = _require_comptime(args[0], what="from_values values")
             dtype = _require_comptime(keywords.pop("dtype", None), what="dtype")
             if keywords or dtype is None:
-                raise TypeError("vd.from_values() requires dtype=")
+                raise TypeError("vd.storage.from_values() requires dtype=")
             shape = tuple(_logical_collection_shape(values, dtype))
             return self.capture.capture_allocation("from_values", dtype, shape, values=values)
         raise RuntimeError(f"unknown Program allocation {kind!r}")

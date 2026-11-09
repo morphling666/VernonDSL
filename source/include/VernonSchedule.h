@@ -318,8 +318,9 @@ VERNON_RUNTIME_CAPI const int64_t *vernonScheduleSlotShape(const VernonLinkedSch
 /*
  * The linked slot an ARGUMENT slot of a schedule linked from a compute Program executable writes: its kind (BUFFER or
  * SCALAR), element type and size and rank, with the union of the accesses of every node slot the argument feeds. Kind
- * zero for an argument that writes no slot itself, an output that republishes an input's Storage. Null for any other
- * slot.
+ * zero for an argument that writes no slot itself, an output that republishes an input's Storage. On a graphics device,
+ * the ARGUMENT slot's boundary described the same way, a buffer view with the boundary's access or a scalar; null for
+ * every slot when any slot of the schedule is neither. Null for any other slot.
  */
 VERNON_RUNTIME_CAPI const VernonScheduleSlot *vernonScheduleArgumentSlot(const VernonLinkedSchedule *schedule,
                                                                          size_t slot);

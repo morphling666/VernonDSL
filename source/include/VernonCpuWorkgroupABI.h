@@ -8,7 +8,7 @@
 #define VERNON_CPU_WORKGROUP_ADDRESS_SYMBOL "vernonCpuWorkgroupAddress"
 #define VERNON_CPU_LANE_ADDRESS_SYMBOL "vernonCpuLaneAddress"
 #define VERNON_CPU_WORKGROUP_BARRIER_SYMBOL "vernonCpuWorkgroupBarrier"
-#define VERNON_CPU_WORKGROUP_IS_LEADER_SYMBOL "vernonCpuWorkgroupIsLeader"
+#define VERNON_CPU_WORKGROUP_LANE_SYMBOL "vernonCpuWorkgroupLane"
 #define VERNON_CPU_RANGE_ARGUMENTS_SIZE SIZE_MAX
 #define VERNON_CPU_RANGE_COMPLETE 0
 #define VERNON_CPU_RANGE_YIELDED 1
@@ -63,7 +63,8 @@ VERNON_CPU_WORKGROUP_CAPI uint64_t vernonCpuWorkgroupAddress(uint64_t site, uint
 VERNON_CPU_WORKGROUP_CAPI uint64_t vernonCpuLaneAddress(uint64_t site, uint64_t size, uint64_t alignment,
                                                         uint64_t offset);
 VERNON_CPU_WORKGROUP_CAPI void vernonCpuWorkgroupBarrier(uint64_t site);
-VERNON_CPU_WORKGROUP_CAPI bool vernonCpuWorkgroupIsLeader(void);
+/* The workgroup-linear index of the lane that calls it. */
+VERNON_CPU_WORKGROUP_CAPI uint64_t vernonCpuWorkgroupLane(void);
 
 #ifdef __cplusplus
 }

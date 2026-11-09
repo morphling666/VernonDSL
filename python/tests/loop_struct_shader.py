@@ -58,6 +58,33 @@ def layered_fragment(
     return vd.Vector([luminance, 1.0])
 
 
+@vd.func
+def turn(x: vd.f32):
+    return vd.Matrix([[x, 0.0, 1.0], [0.0, x * 2.0, 0.0], [3.0, 0.0, x + 1.0]])
+
+
+# The loop builds a matrix, an array in SPIR-V, that a branch may replace and that is read whole after the branch, so
+# SPIRV-Cross hoists it out of the loop; the compiler must not leave it an initializer list to assign.
+@vd.kernel(workgroup_size=(1, 1, 1))
+def branch_matrix_sums(
+    values: vd.TensorView[vd.f32, (vd.dyn,), vd.read],
+    counts: vd.TensorView[vd.i32, (vd.dyn,), vd.read],
+    sums: vd.TensorView[vd.f32, (vd.dyn,), vd.write],
+    gid: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("global_invocation_id")],
+) -> None:
+    w = gid[0]
+    total = vd.f32(0.0)
+    for k in range(counts[w]):
+        m = turn(values[w] + vd.f32(k))
+        if k % 2 == 1:
+            m = turn(values[w]) @ turn(values[w] + 1.0)
+        total = total + m[0, 2] + m[2, 0]
+    sums[w] = total
+
+
+branch_matrix_asset = vd.program_asset(id="compute/branch_matrix_sums", program=branch_matrix_sums)
+
+
 layered_asset = vd.program_asset(
     id="pipelines/layered",
     program=vd.pipeline(

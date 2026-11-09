@@ -135,6 +135,12 @@ driver may contract each stage differently. An opt-in annotation would make
 the failure a silent z-fight in whichever pipeline forgot it, and the cost of
 forbidding contraction on one output per vertex is negligible.
 
+CUDA marks every floating-point arithmetic operation `contract`
+(`vernon-lower-cuda-math`). Without the flag NVPTX emits each multiply and add
+rounded separately (`.rn`), which ptxas does not fuse. Vulkan and D3D12
+drivers fuse unless told otherwise, so CUDA results then round as theirs do.
+The CPU backend stays uncontracted, so its f64 results are the reference.
+
 Vulkan compute uses the same shape-based small value-Tensor normalization
 before MLIR GPU-to-SPIR-V conversion. SPIR-V ABI materialization assigns
 storage-buffer descriptors to both Tensor resources and scalar kernel inputs.
@@ -473,7 +479,13 @@ artifact generation pipeline is registered. An IR-only prototype must return
 `VERNON_STATUS_UNSUPPORTED_TARGET`. Source artifacts are valid terminal
 compiler products: Metal availability means MSL generation works. DirectX
 availability means SPIRV-Cross HLSL generation and pinned DXC compilation both
-work, producing a validated DXIL container. Compiler target availability is
+work, producing a validated DXIL container. SPIRV-Cross builds a struct or
+array value as an initializer list, which HLSL accepts only in a declaration,
+and it declares a value that leaves its block ahead of that block and assigns
+it there. So the DirectX path first reads composites built only to be read
+through their members, then builds each remaining struct or array that leaves
+its block in a function variable, member by member, and loads it; SPIRV-Cross
+stays unpatched. Compiler target availability is
 distinct from Runtime availability: cooked MSL is consumed by the stable Metal
 compute and offscreen graphics Runtime on supported Apple Silicon Macs.
 
@@ -522,6 +534,14 @@ barrier yield. Coroutine handles and frames use reserved lane-allocation sites;
 allocation overflow or failure returns an internal error rather than
 dereferencing a null frame. The runtime advances a workgroup only when every
 range reports the same barrier site or every lane completes.
+
+An entry with workgroup storage begins with a preflight that allocates it and,
+when the entry has barriers, ends in its own barrier, the coroutine's first
+suspend. The rest of the body runs under the preflight's success. LLVM's
+coroutine split breaks an alloca that follows a suspend point ("does not
+dominate all uses"), so static stack slots stay in the entry block ahead of
+the preflight: private arrays of promoted local Tensors, with their constant
+sizes.
 
 Relocatable objects are the canonical persistent CPU artifact. Desktop Python
 uses LLJIT to load the same host object directly for immediate execution.

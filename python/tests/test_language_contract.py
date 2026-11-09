@@ -20,6 +20,7 @@ from language_contract_cases import (
     READONLY_ATOMIC_INVALID_CASES,
     REMOVED_PUBLIC_NAMES,
     SCALAR_CONVERSION_INVALID_CASES,
+    STATIC_LOOP_INVALID_CASES,
     STRUCT_FIELD_INVALID_CASES,
     TENSOR_ELEMENT_INVALID_CASES,
     TUPLE_INDEX_INVALID_CASES,
@@ -29,6 +30,7 @@ from language_contract_runner import (
     assert_frontend_ir,
     assert_frontend_rejects,
     assert_verified_ir,
+    compile_loaded,
     contract_oracle,
 )
 from language_contract_traceability import covers_case, covers_case_group
@@ -113,6 +115,23 @@ class LanguageVersionTests(unittest.TestCase):
             disabled.semantic_inputs["specializations"],
             enabled.semantic_inputs["specializations"],
         )
+
+    @covers_case("LANG-SPECIALIZE-001/sized-local-tensor", layers="FI")
+    def test_canonical_sized_specialization_case(self) -> None:
+        assert_frontend_ir(
+            self,
+            case_by_id("LANG-SPECIALIZE-001/sized-local-tensor"),
+            compile_loaded("main", (SpecializationAssignment("N", "i32", 5),)),
+        )
+
+    @covers_case("LANG-CONTROL-005/triangular-expansion", layers="FI")
+    def test_canonical_static_loop_case(self) -> None:
+        assert_frontend_ir(self, case_by_id("LANG-CONTROL-005/triangular-expansion"), compile_loaded())
+
+    @covers_case_group("STATIC_LOOP_INVALID_CASES", layers="F")
+    def test_canonical_static_loop_boundaries(self) -> None:
+        for case in STATIC_LOOP_INVALID_CASES:
+            assert_frontend_rejects(self, case, compile_loaded())
 
     def test_stage_registry_is_canonical(self) -> None:
         self.assertEqual(
@@ -1722,6 +1741,19 @@ class NumericInferenceTests(unittest.TestCase):
                 "from vernon_dsl import *\n@fragment\ndef main(value: f32) -> f32:\n    return atan2(value)\n",
                 "bad_atan2.py",
             )
+        for call, parameter, message in (
+            ("fma(value, value, value)", "i32", "fma requires three floating-point arguments"),
+            ("floor(value)", "i32", "floor requires one floating-point argument"),
+            ("pow(value, value)", "i32", "pow requires two floating-point arguments"),
+            ("clamp(value, 0.0)", "f32", "clamp requires three numeric arguments"),
+            ("cross(value, value)", "Vector[f32, 2]", "cross requires two numeric three-component vectors"),
+        ):
+            with self.subTest(call=call), self.assertRaisesRegex(CompileError, message):
+                compile_source(
+                    f"from vernon_dsl import *\n@fragment\ndef main(value: {parameter}) -> f32:\n"
+                    f"    probe = {call}\n    return 0.0\n",
+                    "bad_math.py",
+                )
 
     def test_branch_and_loop_carried_values_widen_safely(self) -> None:
         output = compile_source(

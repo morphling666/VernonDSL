@@ -1556,6 +1556,20 @@ public:
         return true;
     }
 
+    // Whether the record last packed binds no written owner twice, which the Program path rejects and reports.
+    bool disjointWrites() {
+        owners_.clear();
+        for (const BufferArgument &buffer : buffers_)
+            if (buffer.owner)
+                owners_.push_back({reinterpret_cast<uintptr_t>(buffer.owner), buffer.writes});
+        std::sort(owners_.begin(), owners_.end());
+        for (size_t index = 1; index < owners_.size(); ++index)
+            if (owners_[index].first == owners_[index - 1].first &&
+                (owners_[index].second || owners_[index - 1].second))
+                return false;
+        return true;
+    }
+
     // Publishes the writes of the call that last packed this record, which signalled `point`, or poisons what it wrote
     // when it failed.
     void publish(VernonStatus status, uint64_t point, const BoundSlots *bound, const nb::object &timeline) {
@@ -1592,6 +1606,7 @@ private:
     std::vector<Argument> arguments_;
     std::vector<BufferArgument> buffers_;
     std::vector<PyObject *> values_;
+    std::vector<std::pair<uintptr_t, bool>> owners_;
 };
 
 struct VjpDeleter {
@@ -2019,6 +2034,88 @@ private:
     std::shared_ptr<LinkedVjpState> state_;
 };
 
+// An eager kernel linked on a graphics device (specs/runtime/graphics_linked_kernels.md): the forward pass schedule of
+// its executable with an ArgumentRecord over the schedule's ARGUMENT slots. Each slot takes the kernel parameter its
+// boundary names, or the grid axis of `__grid_x`, `__grid_y` or `__grid_z`. A call takes the kernel's arguments and
+// grid, as ScheduleKernel::call does, and returns false, having run nothing, when a value does not pack.
+class ProgramKernel {
+public:
+    ProgramKernel(nb::object executable, const std::vector<std::string> &parameters, nb::object storageType,
+                  nb::object viewType, nb::object residencyKey)
+        : executableObject_(std::move(executable)), executable_(nb::cast<PythonProgramExecutable *>(executableObject_)),
+          parameterCount_(parameters.size()) {
+        VernonScheduleProgramDescriptor descriptor{};
+        descriptor.struct_size = sizeof(descriptor);
+        descriptor.graph = {"forward", 7};
+        descriptor.executable = executable_->executable;
+        schedule_.reset(vernonScheduleLinkProgram(executable_->runtime, &descriptor));
+        if (!schedule_)
+            throw std::invalid_argument(nativeStringView(vernonRuntimeGetLastError(executable_->runtime)));
+        for (size_t slot = 0; slot < vernonScheduleSlotCount(schedule_.get()); ++slot) {
+            const std::string name =
+                boundaryName(executable_->executable, vernonScheduleSlotBoundary(schedule_.get(), slot),
+                             {VERNON_PROGRAM_BOUNDARY_INPUT, VERNON_PROGRAM_BOUNDARY_OUTPUT});
+            const auto parameter = std::find(parameters.begin(), parameters.end(), name);
+            if (parameter != parameters.end())
+                order_.push_back(static_cast<int32_t>(parameter - parameters.begin()));
+            else if (name.size() == 8 && name.compare(0, 7, "__grid_") == 0 && name[7] >= 'x' && name[7] <= 'z')
+                order_.push_back(-1 - (name[7] - 'x'));
+            else
+                throw std::invalid_argument("kernel schedule slot '" + name + "' takes no parameter or grid axis");
+        }
+        record_ =
+            std::make_unique<ArgumentRecord>(executable_->owner, executable_->executable, schedule_.get(),
+                                             std::move(storageType), std::move(viewType), std::move(residencyKey));
+        const uint8_t *bytes = vernonScheduleRecordTemplate(schedule_.get());
+        template_.assign(bytes, bytes + vernonScheduleRecordSize(schedule_.get()));
+        timeline_ = nb::cast(ScheduleTimeline(executable_->owner));
+    }
+
+    bool call(nb::handle argumentsHandle, nb::handle gridHandle) {
+        PyObject *arguments = argumentsHandle.ptr();
+        PyObject *grid = gridHandle.ptr();
+        if (!PyTuple_CheckExact(arguments) || static_cast<size_t>(PyTuple_GET_SIZE(arguments)) != parameterCount_ ||
+            !PyTuple_Check(grid) || PyTuple_GET_SIZE(grid) != 3)
+            return false;
+        for (Py_ssize_t axis = 0; axis < 3; ++axis) {
+            int64_t count = 0;
+            if (!readIndex(PyTuple_GET_ITEM(grid, axis), count) || count <= 0 ||
+                count > std::numeric_limits<uint32_t>::max())
+                return false;
+        }
+        nb::object ordered = nb::steal(PyTuple_New(static_cast<Py_ssize_t>(order_.size())));
+        for (size_t slot = 0; slot < order_.size(); ++slot) {
+            PyObject *value = order_[slot] >= 0 ? PyTuple_GET_ITEM(arguments, order_[slot])
+                                                : PyTuple_GET_ITEM(grid, -1 - order_[slot]);
+            Py_INCREF(value);
+            PyTuple_SET_ITEM(ordered.ptr(), static_cast<Py_ssize_t>(slot), value);
+        }
+        recordBytes_ = template_;
+        BufferViews views;
+        if (!record_->pack(ordered.ptr(), nullptr, recordBytes_.data(), views) || !record_->disjointWrites())
+            return false;
+        uint64_t point = 0;
+        const VernonStatus status =
+            vernonScheduleCall(schedule_.get(), recordBytes_.data(), recordBytes_.size(), &point);
+        record_->publish(status, point, nullptr, timeline_);
+        if (status != VERNON_STATUS_OK)
+            throwScheduleError(status, executable_->runtime);
+        return true;
+    }
+
+private:
+    nb::object executableObject_;
+    PythonProgramExecutable *executable_;
+    size_t parameterCount_;
+    std::unique_ptr<VernonLinkedSchedule, ScheduleDeleter> schedule_;
+    // Per slot, the index of the kernel parameter it takes, or -1 - axis for a grid axis.
+    std::vector<int32_t> order_;
+    std::unique_ptr<ArgumentRecord> record_;
+    std::vector<uint8_t> template_;
+    std::vector<uint8_t> recordBytes_;
+    nb::object timeline_;
+};
+
 } // namespace
 
 void bindNativeSchedule(nb::module_ &module) {
@@ -2059,6 +2156,14 @@ void bindNativeSchedule(nb::module_ &module) {
         .def("call", &BoundSchedule::call, nb::arg("arguments"), nb::arg("grid").none())
         .def("call_producing", &BoundSchedule::callProducing, nb::arg("arguments"))
         .def("call_consuming", &BoundSchedule::callConsuming, nb::arg("arguments"), nb::arg("block"));
+    nb::class_<ProgramKernel>(module, "_ProgramKernel")
+        .def(nb::init<nb::object, const std::vector<std::string> &, nb::object, nb::object, nb::object>(),
+             nb::arg("executable"), nb::arg("parameters"), nb::arg("storage_type"), nb::arg("view_type"),
+             nb::arg("residency_key"))
+        .def(
+            "call",
+            [](ProgramKernel &self, nb::handle arguments, nb::handle grid) { return self.call(arguments, grid); },
+            nb::arg("arguments"), nb::arg("grid").none());
     nb::class_<ProgramSchedule>(module, "_ProgramSchedule")
         .def(nb::init<nb::object>(), nb::arg("executable"))
         .def("builder", &ProgramSchedule::builder, nb::keep_alive<0, 1>())

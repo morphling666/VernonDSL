@@ -25,6 +25,7 @@ from ._runtime.tensor import (
 )
 from .operation_graph import (
     AttachmentProjection,
+    DeviceGrid,
     GraphAttachmentOutput,
     GraphBuffer,
     GraphControlInput,
@@ -285,7 +286,7 @@ class CapturedKernelCall:
     name: str
     kernel: Any
     arguments: tuple[Any, ...]
-    grid: tuple[Any, Any, Any]
+    grid: tuple[Any, Any, Any] | DeviceGrid
     specializations: tuple[SpecializationAssignment, ...]
 
 
@@ -357,17 +358,18 @@ class ProgramCapture:
         self,
         kernel: Any,
         arguments: tuple[Any, ...],
-        grid: tuple[Any, Any, Any] | None,
+        grid: tuple[Any, Any, Any] | DeviceGrid | None,
         specializations: tuple[SpecializationAssignment, ...],
     ) -> None:
         dispatch_grid = grid or (1, 1, 1)
-        if len(dispatch_grid) != 3:
-            raise ValueError("grid must contain three components")
-        for value in dispatch_grid:
-            if isinstance(value, GraphValueInput):
-                continue
-            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-                raise ValueError("grid components must be positive integers or invocation Values")
+        if not isinstance(dispatch_grid, DeviceGrid):
+            if len(dispatch_grid) != 3:
+                raise ValueError("grid must contain three components")
+            for value in dispatch_grid:
+                if isinstance(value, GraphValueInput):
+                    continue
+                if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                    raise ValueError("grid components must be positive integers or invocation Values")
         base = ".".join((*self._scopes, kernel.__name__))
         ordinal = self._name_counts.get(base, 0)
         self._name_counts[base] = ordinal + 1
@@ -447,7 +449,7 @@ class KernelCallTemplate:
     kernel: Any
     parameter_names: tuple[str, ...]
     parameters: tuple[KernelParameter, ...]
-    grid: tuple[Any, Any, Any]
+    grid: tuple[Any, Any, Any] | DeviceGrid
     specializations: tuple[SpecializationAssignment, ...]
 
 
@@ -796,9 +798,25 @@ def _join_storage_access(left: str, right: str) -> str:
 
 def _module_storage_constraint(annotation: Any) -> Any:
     from .frontend.runtime_types import StorageParameterConstraint, storage_parameter_constraint
+    from .types import Specialization, TypeExpr, dyn, f32
 
     if annotation is TensorStorage:
         return StorageParameterConstraint(None, None, None, False)
+    # A params leaf typed by the specializations of the Kernels it reaches: forward is not specialized, so those
+    # Kernels' reflected types decide what the specializations left open.
+    if (
+        isinstance(annotation, TypeExpr)
+        and annotation.name in {"TensorView", "TensorStorage"}
+        and len(annotation.arguments) == 3
+    ):
+        dtype, shape, access = annotation.arguments
+        extents = shape if isinstance(shape, tuple) else (shape,)
+        if isinstance(dtype, Specialization) or any(isinstance(extent, Specialization) for extent in extents):
+            loose_shape = tuple(dyn if isinstance(extent, Specialization) else extent for extent in extents)
+            parsed = storage_parameter_constraint(TypeExpr(annotation.name, (f32, loose_shape, access)))
+            return StorageParameterConstraint(
+                None if isinstance(dtype, Specialization) else dtype, parsed.shape, parsed.access, False
+            )
     return storage_parameter_constraint(annotation)
 
 
@@ -873,6 +891,7 @@ def _reflect_module_parameter_types(module: Any) -> dict[str, Any]:
 
     from ._runtime.pipeline import Pipeline
     from .frontend.model import SemanticCategory
+    from .frontend.runtime_types import storage_access
     from .module import Module
     from .types import TypeExpr, dyn, read_write
 
@@ -896,7 +915,8 @@ def _reflect_module_parameter_types(module: Any) -> dict[str, Any]:
                 f"conflicting reflected types for Module parameter {name!r} in {type(owner).__name__}.forward"
             )
         merged_shape = _merge_storage_shapes(tuple(existing_shape), tuple(shape), parameter=name)
-        if existing_access != access:
+        # A kernel reflects its access as a token and a child Module as its spelling.
+        if storage_access(existing_access) != storage_access(access):
             constraints[name] = TypeExpr("TensorView", (dtype, merged_shape, read_write))
         else:
             constraints[name] = TypeExpr("TensorView", (dtype, merged_shape, access))
@@ -911,8 +931,42 @@ def _reflect_module_parameter_types(module: Any) -> dict[str, Any]:
             return getattr(base, expression.attr, None) if base is not None else None
         return None
 
+    def call_specializations(call: ast.Call, owner: Any, globals_: Mapping[str, Any]) -> tuple[Any, ...] | None:
+        """The specializations a call passes, or None when they are not known before `forward` runs. The types are
+        reflected to capture `forward`, so they cannot come from the captured calls."""
+        from .types import Specialization, specialization_key
+
+        keyword = next((keyword for keyword in call.keywords if keyword.arg == "specializations"), None)
+        if keyword is None:
+            return ()
+        if isinstance(keyword.value, ast.Dict):
+            if any(key is None for key in keyword.value.keys):
+                return None
+            values = {
+                resolve(key, owner, globals_): value.value
+                if isinstance(value, ast.Constant)
+                else resolve(value, owner, globals_)
+                for key, value in zip(keyword.value.keys, keyword.value.values, strict=True)
+                if key is not None
+            }
+        else:
+            values = resolve(keyword.value, owner, globals_)
+        if not isinstance(values, Mapping) or any(
+            not isinstance(parameter, Specialization) or value is None for parameter, value in values.items()
+        ):
+            return None
+        return specialization_key(values)
+
+    def concrete_shape(annotation: TypeExpr) -> TypeExpr:
+        dtype, shape, access = annotation.arguments
+        if not isinstance(shape, tuple):
+            return annotation
+        extents = tuple(extent if extent is dyn or isinstance(extent, int) else dyn for extent in shape)
+        return TypeExpr("TensorView", (dtype, extents, access))
+
     def target_types(
         target: Any,
+        specializations: tuple[Any, ...] = (),
     ) -> tuple[inspect.Signature, dict[str, TypeExpr]] | None:
         if isinstance(target, Module):
             definition = type(target)._module_definition
@@ -954,14 +1008,14 @@ def _reflect_module_parameter_types(module: Any) -> dict[str, Any]:
         function = getattr(target, "_function", None)
         if function is None:
             return None
-        from .frontend.runtime_types import resolved_annotations
+        from .frontend.runtime_types import resolved_leaf_annotations
 
         try:
-            annotations = resolved_annotations(function)
+            annotations = resolved_leaf_annotations(function, specializations)
         except TypeError:
             return None
         reflected = {
-            name: annotation
+            name: concrete_shape(annotation)
             for name, annotation in annotations.items()
             if isinstance(annotation, TypeExpr) and annotation.name == "TensorView"
         }
@@ -986,7 +1040,8 @@ def _reflect_module_parameter_types(module: Any) -> dict[str, Any]:
         globals_ = function.__globals__
         for call in (node for node in ast.walk(function_ast) if isinstance(node, ast.Call)):
             target = resolve(call.func, owner, globals_)
-            reflected = target_types(target)
+            specializations = call_specializations(call, owner, globals_)
+            reflected = target_types(target, specializations) if specializations is not None else None
             if reflected is None:
                 continue
             signature, types = reflected
@@ -1632,7 +1687,7 @@ def _capture_recipes(
             else:
                 raise TypeError(
                     "Module.forward() captured an unregistered Program buffer; "
-                    "use vd.empty(), vd.zeros(), vd.from_values(), or an invocation parameter"
+                    "use vd.storage.empty(), vd.storage.zeros(), vd.storage.from_values(), or an invocation parameter"
                 )
             return _ValueRecipe(source, key, access=value.access, as_view=value.as_view)
         for name, supplied in capture.inputs.items():

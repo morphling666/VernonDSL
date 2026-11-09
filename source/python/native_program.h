@@ -37,7 +37,7 @@ struct Compiler {
             throw std::runtime_error("cannot create Vernon compiler");
         const VernonCpuRuntimeHelpers cpuHelpers{sizeof(VernonCpuRuntimeHelpers), &vernonCpuWorkgroupAddress,
                                                  &vernonCpuLaneAddress, &vernonCpuWorkgroupBarrier,
-                                                 &vernonCpuWorkgroupIsLeader};
+                                                 &vernonCpuWorkgroupLane};
         if (vernonCompilerRegisterCpuRuntimeHelpers(context, &cpuHelpers) != VERNON_STATUS_OK) {
             vernonCompilerDestroy(context);
             context = nullptr;

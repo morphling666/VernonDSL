@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import gc
 import unittest
 from collections.abc import Iterator
 from typing import Annotated, Any
@@ -175,7 +176,8 @@ class CudaLinkedScheduleTests(unittest.TestCase):
         self.assertEqual(control.version, version + 1)
         self.assertTrue(control.coherence.device_dirty)
         self.assertEqual(max(r.version for r in control.residencies._entries.values()), control.version)
-        np.testing.assert_array_equal(out.to_numpy(), 3.0 * xs + ys)
+        # CUDA fuses the multiply and add, rounding once where numpy rounds twice.
+        np.testing.assert_allclose(out.to_numpy(), 3.0 * xs + ys, rtol=1e-15, atol=0.0)
 
     def test_a_host_write_falls_back_once_to_upload(self) -> None:
         xs, ys = self.rng.random(16), self.rng.random(16)
@@ -224,8 +226,143 @@ class CudaLinkedScheduleTests(unittest.TestCase):
         self.assertGreater(points[1], points[0])
         self.assertTrue(out._control.coherence.device_dirty)
         np.testing.assert_array_equal(out._array, xs + ys)
-        np.testing.assert_array_equal(out.to_numpy(), 3.0 * xs + ys)
+        np.testing.assert_allclose(out.to_numpy(), 3.0 * xs + ys, rtol=1e-15, atol=0.0)
         out.wait()
+
+
+@vd.kernel(workgroup_size=(8, 1, 1))
+def scaled_sum32(
+    x: vd.TensorView[vd.f32, (vd.dyn,), vd.read],
+    y: vd.TensorView[vd.f32, (vd.dyn,), vd.read],
+    out: vd.TensorView[vd.f32, (vd.dyn,), vd.write],
+    a: vd.f32,
+    count: vd.u32,
+    gid: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("global_invocation_id")],
+) -> None:
+    i = gid[0]
+    if i < count:
+        out[i] = a * x[i] + y[i]
+
+
+class _GraphicsLinkedScheduleTests:
+    """Kernels linked as their executable's pass schedule on a graphics device
+    (specs/runtime/graphics_linked_kernels.md)."""
+
+    arch: Any
+
+    def setUp(self) -> None:
+        require_available(probe_backend(backend_row(self.arch), BackendRequirements(gpu=True, compute=True)))
+        self.rng = np.random.default_rng(7)
+
+    def tearDown(self) -> None:
+        vd.init(arch=vd.cpu)
+
+    def _inputs(self, n: int) -> tuple[np.ndarray, np.ndarray, vd.TensorStorage, vd.TensorStorage]:
+        xs = self.rng.random(n, dtype=np.float32)
+        ys = self.rng.random(n, dtype=np.float32)
+        return xs, ys, vd.storage.from_numpy(xs), vd.storage.from_numpy(ys)
+
+    def test_linked_calls_use_and_publish_the_session_residency(self) -> None:
+        xs, ys, x, y = self._inputs(100)
+        out = vd.storage.zeros(dtype=vd.f32, shape=(100,))
+        scaled_sum32(x, y, out, 2.0, 100, grid=(13, 1, 1))
+        np.testing.assert_allclose(out.to_numpy(), 2.0 * xs + ys, rtol=1e-6)
+        schedule = scaled_sum32._linked.schedule
+        self.assertEqual(type(schedule).__name__, "_ProgramKernel")
+        version = out._control.version
+        self.assertTrue(schedule.call((x, y, out, 3.0, 100), (13, 1, 1)))
+        control = out._control
+        self.assertEqual(control.version, version + 1)
+        self.assertTrue(control.coherence.device_dirty)
+        self.assertEqual(max(r.version for r in control.residencies._entries.values()), control.version)
+        np.testing.assert_allclose(out.to_numpy(), 3.0 * xs + ys, rtol=1e-6)
+
+    def test_a_host_write_falls_back_once_to_upload(self) -> None:
+        _, ys, x, y = self._inputs(16)
+        out = vd.storage.zeros(dtype=vd.f32, shape=(16,))
+        scaled_sum32(x, y, out, 1.0, 16, grid=(2, 1, 1))
+        schedule = scaled_sum32._linked.schedule
+        x[:] = np.ones(16, dtype=np.float32)
+        self.assertFalse(schedule.call((x, y, out, 1.0, 16), (2, 1, 1)))
+        scaled_sum32(x, y, out, 1.0, 16, grid=(2, 1, 1))
+        self.assertTrue(schedule.call((x, y, out, 2.0, 16), (2, 1, 1)))
+        np.testing.assert_allclose(out.to_numpy(), 2.0 + ys, rtol=1e-6)
+
+    def test_views_and_rank_two_read_write_arguments(self) -> None:
+        xs, ys, x, y = self._inputs(64)
+        out = vd.storage.zeros(dtype=vd.f32, shape=(64,))
+        forward = x.view(shape=(20,), strides=(3,), offset=2, access="read")
+        backward = y.view(shape=(20,), strides=(-2,), offset=50, access="read")
+        target = out.view(shape=(20,), strides=(2,), offset=5, access="write")
+        expected = np.zeros(64, dtype=np.float32)
+        expected[5:45:2] = 0.5 * xs[2:62:3] + ys[50:10:-2]
+        for _ in range(2):
+            scaled_sum32(forward, backward, target, 0.5, 20, grid=(3, 1, 1))
+        np.testing.assert_allclose(out.to_numpy(), expected, rtol=1e-6)
+
+        table = self.rng.integers(-50, 50, size=(9, 3), dtype=np.int32)
+        sums = vd.storage.from_numpy(np.arange(9, dtype=np.int32))
+        stored = vd.storage.from_numpy(table)
+        for _ in range(3):
+            row_sums(stored, sums, grid=(3, 1, 1))
+        self.assertIsNotNone(row_sums._linked)
+        np.testing.assert_array_equal(sums.to_numpy(), np.arange(9, dtype=np.int32) + 3 * table.sum(axis=1))
+
+    def test_a_written_owner_borrowed_twice_takes_the_program_path(self) -> None:
+        xs, ys, x, y = self._inputs(16)
+        scaled_sum32(x, y, vd.storage.zeros(dtype=vd.f32, shape=(16,)), 1.0, 16, grid=(2, 1, 1))
+        schedule = scaled_sum32._linked.schedule
+        source = x.view(shape=(8,), strides=(1,), offset=0, access="read")
+        target = x.view(shape=(8,), strides=(1,), offset=8, access="write")
+        self.assertFalse(schedule.call((source, y, target, 2.0, 8), (1, 1, 1)))
+        expected = xs.copy()
+        expected[8:16] = 2.0 * xs[0:8] + ys[0:8]
+        scaled_sum32(source, y, target, 2.0, 8, grid=(1, 1, 1))
+        np.testing.assert_allclose(x.to_numpy(), expected, rtol=1e-6)
+
+    def test_unsupported_arguments_fall_back_with_the_program_diagnostics(self) -> None:
+        _, _, x, y = self._inputs(16)
+        out = vd.storage.zeros(dtype=vd.f32, shape=(16,))
+        scaled_sum32(x, y, out, 1.0, 16, grid=(2, 1, 1))
+        self.assertIsNotNone(scaled_sum32._linked)
+        with self.assertRaisesRegex(TypeError, "dtype float64 does not match f32"):
+            scaled_sum32(x, y, vd.storage.zeros(dtype=vd.f64, shape=(16,)), 1.0, 16, grid=(2, 1, 1))
+        with self.assertRaisesRegex(ValueError, "grid must contain three positive integers"):
+            scaled_sum32(x, y, out, 1.0, 16, grid=(2, 0, 1))
+        with self.assertRaisesRegex(TypeError, "access 'read' does not satisfy 'write'"):
+            scaled_sum32(x, y, out.view(access="read"), 1.0, 16, grid=(2, 1, 1))
+
+    def test_wait_completes_the_last_write_without_a_download(self) -> None:
+        xs, ys, x, y = self._inputs(4096)
+        out = vd.storage.zeros(dtype=vd.f32, shape=(4096,))
+        scaled_sum32(x, y, out, 1.0, 4096, grid=(512, 1, 1))
+        np.testing.assert_allclose(out.to_numpy(), xs + ys, rtol=1e-6)
+        points = []
+        for scale in (2.0, 3.0):
+            scaled_sum32(x, y, out, scale, 4096, grid=(512, 1, 1))
+            points.append(out._control.residencies.latest().write_point)
+            out.view(access="read").wait()
+        self.assertGreater(points[1], points[0])
+        self.assertTrue(out._control.coherence.device_dirty)
+        np.testing.assert_allclose(out.to_numpy(), 3.0 * xs + ys, rtol=1e-6)
+
+    def test_a_link_does_not_outlive_its_session(self) -> None:
+        _, _, x, y = self._inputs(16)
+        out = vd.storage.zeros(dtype=vd.f32, shape=(16,))
+        scaled_sum32(x, y, out, 1.0, 16, grid=(2, 1, 1))
+        self.assertIsNotNone(scaled_sum32._linked)
+        del x, y, out
+        vd.init(arch=vd.cpu)
+        gc.collect()
+        self.assertIsNone(scaled_sum32._linked)
+
+
+class VulkanLinkedScheduleTests(_GraphicsLinkedScheduleTests, unittest.TestCase):
+    arch = vd.vulkan
+
+
+class DirectXLinkedScheduleTests(_GraphicsLinkedScheduleTests, unittest.TestCase):
+    arch = vd.directx
 
 
 @vd.kernel(workgroup_size=(8, 1, 1))
@@ -255,8 +392,8 @@ class Doubled(vd.Module):
     """Three nodes over a zeroed allocation that is not an output, so the schedule holds it in its arena."""
 
     def forward(self, source: vd.TensorView[vd.f32, (vd.dyn,), vd.read], factor: vd.f32) -> vd.TensorStorage:
-        total = vd.zeros_like(source)
-        output = vd.empty_like(source)
+        total = vd.storage.zeros_like(source)
+        output = vd.storage.empty_like(source)
         accumulate(total, source, grid=(128, 1, 1))
         accumulate(total, source, grid=(128, 1, 1))
         scale(total, output, factor, grid=(128, 1, 1))
@@ -271,8 +408,8 @@ class Scaled:
 
 class FanOut(vd.Module):
     def forward(self, source: vd.TensorView[vd.f32, (vd.dyn,), vd.read]) -> Scaled:
-        twice = vd.empty_like(source)
-        thrice = vd.empty_like(source)
+        twice = vd.storage.empty_like(source)
+        thrice = vd.storage.empty_like(source)
         scale(source, twice, 2.0, grid=(128, 1, 1))
         scale(source, thrice, 3.0, grid=(128, 1, 1))
         return Scaled(twice, thrice)
@@ -280,7 +417,7 @@ class FanOut(vd.Module):
 
 class FixedSum(vd.Module):
     def forward(self, source: vd.TensorView[vd.f32, (vd.dyn,), vd.read]) -> vd.TensorStorage:
-        total = vd.zeros(dtype=vd.f32, shape=(16,))
+        total = vd.storage.zeros(dtype=vd.f32, shape=(16,))
         accumulate(total, source, grid=(2, 1, 1))
         accumulate(total, source, grid=(2, 1, 1))
         return total
@@ -290,8 +427,8 @@ class ScaledChain(vd.Module):
     """Two nodes whose backward graph captures the scalar factor and the intermediate as a residual."""
 
     def forward(self, source: vd.TensorView[vd.f32, (vd.dyn,), vd.read], factor: vd.f32) -> vd.TensorStorage:
-        middle = vd.empty_like(source)
-        output = vd.empty_like(source)
+        middle = vd.storage.empty_like(source)
+        output = vd.storage.empty_like(source)
         scale(source, middle, factor, grid=(128, 1, 1))
         scale(middle, output, factor, grid=(128, 1, 1))
         return output
@@ -321,10 +458,10 @@ class WeightedChain(vd.Module):
         w2: vd.TensorView[vd.f32, (vd.dyn,), vd.read],
         factor: vd.f32,
     ) -> vd.TensorStorage:
-        a = vd.empty_like(source)
-        b = vd.empty_like(source)
-        c = vd.empty_like(source)
-        output = vd.empty_like(source)
+        a = vd.storage.empty_like(source)
+        b = vd.storage.empty_like(source)
+        c = vd.storage.empty_like(source)
+        output = vd.storage.empty_like(source)
         weigh(source, w0, a, grid=(128, 1, 1))
         weigh(a, w1, b, grid=(128, 1, 1))
         weigh(b, w2, c, grid=(128, 1, 1))
@@ -357,8 +494,8 @@ class RepeatedChain(vd.Module):
         weight: vd.TensorView[vd.f32, (vd.dyn,), vd.read],
         count: vd.i32,
     ) -> vd.TensorStorage:
-        middle = vd.empty_like(source)
-        output = vd.empty_like(source)
+        middle = vd.storage.empty_like(source)
+        output = vd.storage.empty_like(source)
         weigh_repeatedly(source, weight, middle, count, grid=(128, 1, 1))
         weigh_repeatedly(middle, weight, output, count, grid=(128, 1, 1))
         return output

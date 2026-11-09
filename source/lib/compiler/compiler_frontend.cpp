@@ -269,6 +269,13 @@ mlir::FailureOr<TargetPreparationResult> prepareTargetModule(PreparedModule &pre
     TargetPreparationProvenance provenance(*result.module, prepared.logicalReflection());
     if (!preparer || mlir::failed(preparer(*result.module, provenance)))
         return mlir::failure();
+    // Preparation may validate barriers again, so the uniformity assertions it reads go only after it.
+    llvm::SmallVector<mlir::vernon::WorkgroupUniformOp> assertions;
+    result.module->walk([&](mlir::vernon::WorkgroupUniformOp assertion) { assertions.push_back(assertion); });
+    for (mlir::vernon::WorkgroupUniformOp assertion : assertions) {
+        assertion.getResult().replaceAllUsesWith(assertion.getValue());
+        assertion.erase();
+    }
     mlir::FailureOr<std::vector<PhysicalEntryProvenance>> resolved = provenance.resolve(*result.module);
     if (mlir::failed(resolved))
         return mlir::failure();

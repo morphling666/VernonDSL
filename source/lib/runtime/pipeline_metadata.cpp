@@ -630,9 +630,9 @@ std::optional<VernonProgramArgumentKind> pipelineArgumentKind(const std::string 
 std::optional<VernonDataType> pipelineDataType(const std::string &dtype) {
     if (dtype == "bool")
         return VERNON_DATA_BOOL;
-    if (dtype == "i32")
+    if (dtype == "i32" || dtype == "si32")
         return VERNON_DATA_I32;
-    if (dtype == "u32")
+    if (dtype == "u32" || dtype == "ui32")
         return VERNON_DATA_U32;
     if (dtype == "f16")
         return VERNON_DATA_F16;
@@ -640,8 +640,20 @@ std::optional<VernonDataType> pipelineDataType(const std::string &dtype) {
         return VERNON_DATA_F32;
     if (dtype == "f64")
         return VERNON_DATA_F64;
-    if (dtype == "u8")
+    if (dtype == "u8" || dtype == "ui8")
         return VERNON_DATA_U8;
+    return std::nullopt;
+}
+
+std::optional<IntegerScalarType> integerScalarType(const std::string &dtype) {
+    if (dtype == "u32" || dtype == "ui32")
+        return IntegerScalarType{4, false};
+    if (dtype == "i32" || dtype == "si32")
+        return IntegerScalarType{4, true};
+    if (dtype == "u64" || dtype == "ui64" || dtype == "index")
+        return IntegerScalarType{8, false};
+    if (dtype == "i64" || dtype == "si64")
+        return IntegerScalarType{8, true};
     return std::nullopt;
 }
 

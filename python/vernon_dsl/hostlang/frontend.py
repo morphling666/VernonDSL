@@ -20,12 +20,14 @@ from ..frontend.monomorphize import infer_and_monomorphize_helpers
 from ..frontend.type_parser import TypeParser
 from ..frontend.type_solver import common_type
 from ..language.ast_utils import (
+    call_name,
     decorator_name,
     detach_shared_nodes,
     dotted_name,
     strip_docstrings,
     tensor_update_parts,
 )
+from ..language.syntax import STORAGE_CREATIONS
 from ..module_graph import load_project
 from ..shader_contracts import DEVICE_ONLY_OPERATION_NAMES
 from ..struct_methods import method_tables, normalize_struct_methods
@@ -54,22 +56,34 @@ _INTRINSICS = frozenset(
         "acos",
         "all",
         "any",
+        "asin",
+        "atan",
         "atan2",
+        "ceil",
         "clamp",
         "cos",
         "cross",
         "dot",
         "exp",
         "floor",
+        "fma",
+        "isfinite",
+        "isnan",
         "log",
         "max",
         "min",
         "norm",
         "normalize",
         "pow",
+        "round",
+        "rsqrt",
         "select",
+        "sign",
         "sin",
         "sqrt",
+        "tan",
+        "tanh",
+        "trunc",
     }
 )
 _AGGREGATES = frozenset({"Vector", "Matrix", "Tensor", "Tuple"})
@@ -79,8 +93,7 @@ _DICT_VIEWS = frozenset({"keys", "values", "items"})
 _STORAGE_METHODS = frozenset({"fill", "copy_from_values", "to_values", "copy"})
 # `copy.deepcopy`, spelled through the module or imported from it.
 _DEEPCOPY = frozenset({"deepcopy", "copy.deepcopy"})
-_STORAGE_LIKE = frozenset({"zeros_like", "empty_like"})
-_STORAGE_CREATIONS = frozenset({"zeros", "empty", "from_values", *_STORAGE_LIKE})
+_STORAGE_LIKE = frozenset({"storage.zeros_like", "storage.empty_like"})
 
 
 def _targets(statement: ast.Assign | ast.AnnAssign) -> list[ast.expr]:
@@ -205,10 +218,10 @@ def _root_exports(path: Path) -> tuple[list[str], list[str]]:
 
 def _check_python_imports(module: ast.Module, python_imports: Mapping[str, str], filename: str) -> None:
     """Rejects Host code naming what a Python import brought in: Python mode would run it, but the compiler sees
-    only Host sources."""
+    only Host sources. An intrinsic counts as one only when it comes from vernon_dsl. Host code spells rounding
+    `vd.round`: a bare `round` is Python's builtin wherever an import does not shadow it, and the builtin returns an
+    int where the intrinsic keeps the float type."""
 
-    if not python_imports:
-        return
     scopes: list[ast.AST] = []
     for node in module.body:
         if isinstance(node, ast.FunctionDef):
@@ -220,16 +233,23 @@ def _check_python_imports(module: ast.Module, python_imports: Mapping[str, str],
             "enum",
         }:
             scopes.extend(item for item in node.body if not isinstance(item, ast.Expr))
+    defined = {node.name for node in module.body if isinstance(node, (ast.FunctionDef, ast.ClassDef))}
     for scope in scopes:
         decorators = {id(node) for decorator in getattr(scope, "decorator_list", []) for node in ast.walk(decorator)}
+        local = {node.arg for node in ast.walk(scope) if isinstance(node, ast.arg)} | {
+            node.id for node in ast.walk(scope) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+        }
         for value in ast.walk(scope):
-            if (
-                isinstance(value, ast.Name)
-                and isinstance(value.ctx, ast.Load)
-                and value.id in python_imports
-                and value.id not in _INTRINSICS
-                and id(value) not in decorators
-            ):
+            if not isinstance(value, ast.Name) or not isinstance(value.ctx, ast.Load) or id(value) in decorators:
+                continue
+            source = python_imports.get(value.id)
+            if value.id == "round" and value.id not in defined | local:
+                raise CompileError(
+                    "a bare 'round' is Python's builtin, which returns an int; Host code rounds with vd.round, which "
+                    "keeps the float type",
+                    node_location(value, filename),
+                )
+            if source is not None and not (value.id in _INTRINSICS and source == "vernon_dsl"):
                 raise CompileError(
                     f"'{value.id}' comes from '{python_imports[value.id]}', which is not a Host source: Host code "
                     "reaches another module only when it imports vernon_dsl and is found in the project or along "
@@ -998,7 +1018,7 @@ class _Validator:
             if (
                 isinstance(parent, ast.Call)
                 and parent.args == [node]
-                and (dotted_name(parent.func) or "").split(".")[-1] in {"len", "deepcopy", *_STORAGE_LIKE}
+                and call_name(parent.func) in {"len", "deepcopy", *_STORAGE_LIKE}
             ):
                 return
         raise self.error(
@@ -1163,7 +1183,7 @@ class _Validator:
     def _host_str_parameter(self, call: ast.Call, node: ast.expr) -> bool:
         """Whether `node` is passed to a str parameter of a Host function or method, which copies it on entry."""
 
-        name = call.func.id if isinstance(call.func, ast.Name) else (dotted_name(call.func) or "").split(".")[-1]
+        name = call_name(call.func)
         callee = self.program.functions.get(name)
         if callee is None or callee.kind != "host":
             return False
@@ -1279,8 +1299,8 @@ class _Validator:
             )
 
     def _validate_call(self, info: HostFunctionInfo, node: ast.Call) -> None:
-        name = node.func.id if isinstance(node.func, ast.Name) else (dotted_name(node.func) or "").split(".")[-1]
-        if name in _STORAGE_CREATIONS and info.expression_type(node).kind == "storage":
+        name = call_name(node.func)
+        if name in STORAGE_CREATIONS and info.expression_type(node).kind == "storage":
             return
         if dotted_name(node.func) in _DEEPCOPY and name not in self.program.functions:
             if info.kind != "host":
