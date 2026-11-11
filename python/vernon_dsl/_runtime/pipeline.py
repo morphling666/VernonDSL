@@ -197,6 +197,47 @@ class Pipeline:
         except OSError:
             return False
 
+    @staticmethod
+    def _stage_parameters(stage: Any, frontend: Any) -> tuple[Any, ...]:
+        """The typed parameters a stage takes from the pipeline's arguments, without builtins, implicit values
+        and fragment varyings."""
+        function = stage.function
+        entry = next(
+            (typed for typed in frontend.typed_functions if typed.source.name == function.__name__),
+            None,
+        )
+        if entry is None:
+            raise RuntimeError(f"compiled graphics stage {function.__name__!r} has no typed entry")
+        parameters = []
+        for parameter in entry.parameters:
+            interface = {item.kind for item in parameter.interface}
+            if parameter.builtin is not None or "implicit" in interface:
+                continue
+            if stage.kind == "fragment" and "varying" in interface:
+                continue
+            parameters.append(parameter)
+        return tuple(parameters)
+
+    def _reflected_parameters(self, frontends: tuple[Any, ...]) -> tuple[dict[str, tuple[Any, Any]], dict[str, Any]]:
+        """The pipeline's parameters, each with the last stage declaring it, and their annotations, merged over the
+        stages that declare them; stages must agree on both."""
+        reflected: dict[str, tuple[Any, Any]] = {}
+        annotations: dict[str, Any] = {}
+        for stage, frontend in zip(self._stages, frontends, strict=True):
+            stage_annotations = resolved_leaf_annotations(stage.function, frontend.request.specializations)
+            for parameter in self._stage_parameters(stage, frontend):
+                previous = reflected.get(parameter.name)
+                if previous is not None and previous[0].type != parameter.type:
+                    raise TypeError(f"graphics stages disagree on parameter {parameter.name!r}")
+                reflected[parameter.name] = (parameter, stage)
+                annotation = stage_annotations.get(parameter.name)
+                if annotation is not None:
+                    previous_annotation = annotations.get(parameter.name)
+                    if previous_annotation is not None and previous_annotation != annotation:
+                        raise TypeError(f"graphics stages disagree on annotation for {parameter.name!r}")
+                    annotations[parameter.name] = annotation
+        return reflected, annotations
+
     def _parameter_types(
         self,
         arguments: Mapping[str, Any] | None,
@@ -218,33 +259,7 @@ class Pipeline:
             if fragment_outputs != color_attachments:
                 raise ValueError("compiled fragment outputs must exactly match the color attachments")
 
-        reflected: dict[str, tuple[Any, Any]] = {}
-        annotations: dict[str, Any] = {}
-        for stage, frontend in zip(self._stages, frontends, strict=True):
-            function = stage.function
-            entry = next(
-                (typed for typed in frontend.typed_functions if typed.source.name == function.__name__),
-                None,
-            )
-            if entry is None:
-                raise RuntimeError(f"compiled graphics stage {function.__name__!r} has no typed entry")
-            stage_annotations = resolved_leaf_annotations(function, frontend.request.specializations)
-            for parameter in entry.parameters:
-                interface = {item.kind for item in parameter.interface}
-                if parameter.builtin is not None or "implicit" in interface:
-                    continue
-                if stage.kind == "fragment" and "varying" in interface:
-                    continue
-                previous = reflected.get(parameter.name)
-                if previous is not None and previous[0].type != parameter.type:
-                    raise TypeError(f"graphics stages disagree on parameter {parameter.name!r}")
-                reflected[parameter.name] = (parameter, stage)
-                annotation = stage_annotations.get(parameter.name)
-                if annotation is not None:
-                    previous_annotation = annotations.get(parameter.name)
-                    if previous_annotation is not None and previous_annotation != annotation:
-                        raise TypeError(f"graphics stages disagree on annotation for {parameter.name!r}")
-                    annotations[parameter.name] = annotation
+        reflected, annotations = self._reflected_parameters(frontends)
         if arguments is not None and set(reflected) != set(arguments):
             missing = set(reflected) - set(arguments)
             unexpected = set(arguments) - set(reflected)

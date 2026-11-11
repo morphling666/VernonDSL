@@ -33,7 +33,7 @@
 
 // CHECK-LABEL: func.func @full_workgroup_storage(
 // CHECK: call @vernonCpuWorkgroupAddress(%{{.*}}, %c256_i64,
-// CHECK: call @vernonCpuWorkgroupAddress(%{{.*}}, %c16384_i64,
+// CHECK: call @vernonCpuWorkgroupAddress(%{{.*}}, %c65536_i64,
 // CHECK: arith.maxnumf %{{.*}}, %{{.*}} : f64
 
 module {
@@ -47,10 +47,10 @@ module {
     return
   }
 
-  // A full 16 KiB of workgroup storage leaves room for the emulation's scratch, which GPU targets do not need.
+  // A full 64 KiB of workgroup storage leaves room for the emulation's scratch, which GPU targets do not need.
   func.func @full_workgroup_storage(%value: f64)
       attributes {vernon.entry, vernon.stage = "compute", vernon.workgroup_size = array<i32: 32, 1, 1>} {
-    %shared = "vernon.workgroup_alloc"() : () -> !vernon.tensor_view<f64, [2048], "read_write", "workgroup">
+    %shared = "vernon.workgroup_alloc"() : () -> !vernon.tensor_view<f64, [8192], "read_write", "workgroup">
     %max = "vernon.subgroup_reduce"(%value) {kind = "max"} : (f64) -> f64
     return
   }

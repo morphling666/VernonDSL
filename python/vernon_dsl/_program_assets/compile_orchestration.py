@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Mapping
@@ -29,6 +30,7 @@ from ..program_frontend import (
     ProviderChain,
 )
 from ..types import SpecializationAssignment
+from . import stage_cache
 from .capture import CapturedProgram
 from .deployment_validation import validate_canonical_deployment
 
@@ -114,17 +116,42 @@ def _compile_stage(
     retained_programs: list[tuple[CompiledStage, Any]] | None = None,
     graphics_binding_layout: str = "",
 ) -> CompiledStage:
-    result = compiler.compile_program_result(
-        mlir, native_target, **target.native_options, graphics_binding_layout=graphics_binding_layout
+    key = stage_cache.stage_key(entry, target, mlir, graphics_binding_layout)
+    # The results are read-only native objects, so several Programs may hold one.
+    compiled, result = stage_cache.cached_stage(
+        key,
+        lambda: _compile_native_stage(
+            key, module_id, entry, target, compiler, native_target, mlir, graphics_binding_layout
+        ),
     )
-    compiled = compiled_stage_from_program(
-        result,
-        module=module_id,
-        entry=entry,
-        target=target,
-    )
+    if compiled.module != module_id:
+        compiled = dataclasses.replace(compiled, module=module_id)
     if compiled.stage != stage:
         raise ProgramCompileError(f"compiler reflected {entry} as {compiled.stage}, expected {stage}")
+    if retained_programs is not None:
+        retained_programs.append((compiled, result))
+    return compiled
+
+
+def _compile_native_stage(
+    key: str,
+    module_id: str,
+    entry: str,
+    target: TargetOptions,
+    compiler: Any,
+    native_target: Any,
+    mlir: str,
+    graphics_binding_layout: str,
+) -> tuple[CompiledStage, Any]:
+    result = stage_cache.compile_or_load(
+        compiler,
+        native_target,
+        key,
+        lambda: compiler.compile_program_result(
+            mlir, native_target, **target.native_options, graphics_binding_layout=graphics_binding_layout
+        ),
+    )
+    compiled = compiled_stage_from_program(result, module=module_id, entry=entry, target=target)
     if target.target == "cpu":
         compiled = CompiledStage(
             compiled.module,
@@ -138,9 +165,7 @@ def _compile_stage(
         )
         if compiled.artifact.format != "relocatable_object":
             raise ProgramCompileError("CPU cooking requires the compiler relocatable object artifact")
-    if retained_programs is not None:
-        retained_programs.append((compiled, result))
-    return compiled
+    return compiled, result
 
 
 def _link_graphics_bindings(compiler: Any, modules: list[str], implementation: str) -> list[str]:
@@ -164,26 +189,35 @@ def _specialize_program_implementations(
     for implementation in implementations:
         if not implementation.host_constants:
             specialized.append(implementation)
-            continue
-        names = [name for name, _ in implementation.host_constants]
-        values = [value for _, value in implementation.host_constants]
-        try:
-            mlir = native._specialize_kernel_constants(implementation.mlir, implementation.entry, names, values)
-        except ValueError as error:
-            raise ProgramCompileError(
-                f"cannot specialize Program callee {implementation.callee!r} host constants: {error}"
-            ) from None
-        specialized.append(
-            ProgramImplementation(
-                implementation.callee,
-                implementation.entry,
-                implementation.kind,
-                mlir,
-                implementation.host_constants,
-                implementation.graphics_stages,
+        elif implementation.graphics_stages:
+            stages = tuple(
+                (role, entry, _fold_host_constants(native, implementation, mlir, entry, declared), declared)
+                for role, entry, mlir, declared in implementation.graphics_stages
             )
-        )
+            specialized.append(dataclasses.replace(implementation, mlir=stages[0][2], graphics_stages=stages))
+        else:
+            names = tuple(name for name, _ in implementation.host_constants)
+            mlir = _fold_host_constants(native, implementation, implementation.mlir, implementation.entry, names)
+            specialized.append(dataclasses.replace(implementation, mlir=mlir))
     return tuple(specialized)
+
+
+def _fold_host_constants(
+    native: Any, implementation: ProgramImplementation, mlir: str, entry: str, declared: Sequence[str]
+) -> str:
+    """`mlir` with the implementation's host constants that `entry` declares folded in; a graphics stage declares
+    only some of its call's parameters."""
+    constants = [(name, value) for name, value in implementation.host_constants if name in declared]
+    if not constants:
+        return mlir
+    try:
+        return native._specialize_kernel_constants(
+            mlir, entry, [name for name, _ in constants], [value for _, value in constants]
+        )
+    except ValueError as error:
+        raise ProgramCompileError(
+            f"cannot specialize Program callee {implementation.callee!r} host constants: {error}"
+        ) from None
 
 
 def _compile_program_variant(
@@ -263,9 +297,9 @@ def _compile_program_variant(
                     raise ProgramCompileError(f"graphics Program implementation {hint!r} has no shader stages")
                 compiled_graphics: list[CompiledStage] = []
                 layouts = _link_graphics_bindings(
-                    compiler, [stage_mlir for _, _, stage_mlir in implementation.graphics_stages], hint
+                    compiler, [stage_mlir for _, _, stage_mlir, _ in implementation.graphics_stages], hint
                 )
-                for (role, entry, stage_mlir), layout in zip(implementation.graphics_stages, layouts, strict=True):
+                for (role, entry, stage_mlir, _), layout in zip(implementation.graphics_stages, layouts, strict=True):
                     module_id = f"{program_id}/{hint}/{entry}"
                     compiled_stage = _compile_stage(
                         module_id,

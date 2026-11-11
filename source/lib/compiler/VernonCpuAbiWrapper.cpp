@@ -155,6 +155,8 @@ llvm::Expected<llvm::Function *> createPhaseCoroutine(llvm::Module &module, llvm
         returnInstruction->eraseFromParent();
     }
 
+    // The frame lives in the lane's arena and owns nothing else, so a workgroup that fails mid-phase abandons its
+    // suspended lanes without destroying them. A frame allocated or holding memory of its own would leak there.
     builder.SetInsertPoint(cleanup);
     llvm::Function *coroFree = llvm::Intrinsic::getOrInsertDeclaration(&module, llvm::Intrinsic::coro_free);
     builder.CreateCall(coroFree, {id, handle});
@@ -251,8 +253,11 @@ llvm::Error emitCpuAbiWrapper(llvm::Module &module, const CpuAbiWrapperMetadata 
     llvm::IntegerType *sizeType = llvm::IntegerType::get(context, pointerBits);
     auto *invocationType = llvm::StructType::get(context, {pointerType, sizeType, pointerType, sizeType, pointerType});
     auto wrapperType = llvm::FunctionType::get(llvm::Type::getInt32Ty(context), {pointerType}, false);
-    llvm::Function *laneWrapper = llvm::Function::Create(wrapperType, llvm::GlobalValue::InternalLinkage,
-                                                         metadata.exportedWrapperSymbol + ".lane", module);
+    llvm::Function *laneWrapper =
+        llvm::Function::Create(metadata.requiresPhases ? llvm::FunctionType::get(llvm::Type::getInt32Ty(context),
+                                                                                 {pointerType, pointerType}, false)
+                                                       : wrapperType,
+                               llvm::GlobalValue::InternalLinkage, metadata.exportedWrapperSymbol + ".lane", module);
     laneWrapper->addFnAttr(llvm::Attribute::AlwaysInline);
     llvm::BasicBlock *entryBlock = llvm::BasicBlock::Create(context, "entry", laneWrapper);
     llvm::BasicBlock *sizeBlock = llvm::BasicBlock::Create(context, "check_sizes", laneWrapper);
@@ -356,70 +361,28 @@ llvm::Error emitCpuAbiWrapper(llvm::Module &module, const CpuAbiWrapperMetadata 
     argumentsToCall.push_back(textures);
     if (metadata.requiresPhases) {
         argumentsToCall.push_back(results);
-        llvm::FunctionCallee laneAddress = module.getOrInsertFunction(
-            VERNON_CPU_LANE_ADDRESS_SYMBOL,
-            llvm::FunctionType::get(
-                builder.getInt64Ty(),
-                {builder.getInt64Ty(), builder.getInt64Ty(), builder.getInt64Ty(), builder.getInt64Ty()}, false));
-        llvm::Value *slotInteger =
-            builder.CreateCall(laneAddress, {builder.getInt64(VERNON_CPU_LANE_COROUTINE_HANDLE_SITE),
-                                             builder.getInt64(module.getDataLayout().getPointerSize()),
-                                             builder.getInt64(module.getDataLayout().getPointerABIAlignment(0).value()),
-                                             builder.getInt64(0)});
-        llvm::BasicBlock *slotReady = llvm::BasicBlock::Create(context, "phase.slot.ready", laneWrapper);
-        llvm::BasicBlock *slotFailed = llvm::BasicBlock::Create(context, "phase.slot.failed", laneWrapper);
-        builder.CreateCondBr(builder.CreateICmpNE(slotInteger, builder.getInt64(0)), slotReady, slotFailed);
-        builder.SetInsertPoint(slotFailed);
-        builder.CreateRet(builder.getInt32(VERNON_STATUS_INTERNAL_ERROR));
-        builder.SetInsertPoint(slotReady);
-        llvm::Value *slot = builder.CreateIntToPtr(slotInteger, pointerType);
-        llvm::LoadInst *existingHandle = builder.CreateLoad(pointerType, slot, "coro.handle");
-        existingHandle->setAlignment(module.getDataLayout().getPointerABIAlignment(0));
-
-        llvm::BasicBlock *create = llvm::BasicBlock::Create(context, "phase.create", laneWrapper);
-        llvm::BasicBlock *resume = llvm::BasicBlock::Create(context, "phase.resume", laneWrapper);
-        llvm::BasicBlock *joined = llvm::BasicBlock::Create(context, "phase.join", laneWrapper);
         llvm::BasicBlock *createReady = llvm::BasicBlock::Create(context, "phase.create.ready", laneWrapper);
         llvm::BasicBlock *createFailed = llvm::BasicBlock::Create(context, "phase.create.failed", laneWrapper);
         llvm::BasicBlock *completed = llvm::BasicBlock::Create(context, "phase.complete", laneWrapper);
         llvm::BasicBlock *yielded = llvm::BasicBlock::Create(context, "phase.yield", laneWrapper);
-        builder.CreateCondBr(builder.CreateICmpEQ(existingHandle, llvm::ConstantPointerNull::get(
-                                                                      llvm::cast<llvm::PointerType>(pointerType))),
-                             create, resume);
-
-        builder.SetInsertPoint(create);
         llvm::Value *createdHandle = builder.CreateCall(function, argumentsToCall, "coro.created");
-        builder.CreateCondBr(builder.CreateICmpNE(createdHandle, llvm::ConstantPointerNull::get(
-                                                                     llvm::cast<llvm::PointerType>(pointerType))),
-                             createReady, createFailed);
+        builder.CreateCondBr(builder.CreateIsNotNull(createdHandle), createReady, createFailed);
 
         builder.SetInsertPoint(createFailed);
         builder.CreateRet(builder.getInt32(VERNON_STATUS_INTERNAL_ERROR));
 
         builder.SetInsertPoint(createReady);
-        builder.CreateStore(createdHandle, slot)->setAlignment(module.getDataLayout().getPointerABIAlignment(0));
-        builder.CreateBr(joined);
-
-        builder.SetInsertPoint(resume);
-        llvm::Function *coroResume = llvm::Intrinsic::getOrInsertDeclaration(&module, llvm::Intrinsic::coro_resume);
-        builder.CreateCall(coroResume, {existingHandle});
-        builder.CreateBr(joined);
-
-        builder.SetInsertPoint(joined);
-        llvm::PHINode *handle = builder.CreatePHI(pointerType, 2, "coro.active");
-        handle->addIncoming(createdHandle, createReady);
-        handle->addIncoming(existingHandle, resume);
         llvm::Function *coroDone = llvm::Intrinsic::getOrInsertDeclaration(&module, llvm::Intrinsic::coro_done);
-        builder.CreateCondBr(builder.CreateCall(coroDone, {handle}), completed, yielded);
+        builder.CreateCondBr(builder.CreateCall(coroDone, {createdHandle}), completed, yielded);
 
         builder.SetInsertPoint(completed);
         llvm::Function *coroDestroy = llvm::Intrinsic::getOrInsertDeclaration(&module, llvm::Intrinsic::coro_destroy);
-        builder.CreateCall(coroDestroy, {handle});
-        builder.CreateStore(llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(pointerType)), slot)
-            ->setAlignment(module.getDataLayout().getPointerABIAlignment(0));
+        builder.CreateCall(coroDestroy, {createdHandle});
         builder.CreateRet(builder.getInt32(kLanePhaseComplete));
 
         builder.SetInsertPoint(yielded);
+        builder.CreateStore(createdHandle, laneWrapper->getArg(1))
+            ->setAlignment(module.getDataLayout().getPointerABIAlignment(0));
         builder.CreateRet(builder.getInt32(0));
     } else {
         llvm::CallInst *call = builder.CreateCall(function, argumentsToCall);
@@ -463,17 +426,34 @@ llvm::Error emitCpuAbiWrapper(llvm::Module &module, const CpuAbiWrapperMetadata 
     llvm::Type *i8 = llvm::Type::getInt8Ty(context);
     llvm::Type *i32 = llvm::Type::getInt32Ty(context);
     llvm::Type *i64 = llvm::Type::getInt64Ty(context);
-    auto *rangeType = llvm::StructType::get(
-        context, {sizeType, pointerType, sizeType, pointerType, sizeType, pointerType, llvm::ArrayType::get(i32, 3),
-                  llvm::ArrayType::get(i32, 3), llvm::ArrayType::get(i32, 3), sizeType, sizeType, sizeType, i64, i64,
-                  sizeType, i32, pointerType, pointerType, sizeType});
+    auto *rangeType = llvm::StructType::get(context, {sizeType,
+                                                      pointerType,
+                                                      sizeType,
+                                                      pointerType,
+                                                      sizeType,
+                                                      pointerType,
+                                                      llvm::ArrayType::get(i32, 3),
+                                                      llvm::ArrayType::get(i32, 3),
+                                                      llvm::ArrayType::get(i32, 3),
+                                                      sizeType,
+                                                      sizeType,
+                                                      sizeType,
+                                                      i64,
+                                                      i64,
+                                                      sizeType,
+                                                      i32,
+                                                      pointerType,
+                                                      pointerType,
+                                                      sizeType,
+                                                      pointerType});
     const llvm::StructLayout *rangeLayout = module.getDataLayout().getStructLayout(rangeType);
     if (pointerBits == sizeof(void *) * 8 &&
         (rangeLayout->getSizeInBytes() != sizeof(VernonCpuRange) ||
          rangeLayout->getElementOffset(6) != offsetof(VernonCpuRange, grid) ||
          rangeLayout->getElementOffset(9) != offsetof(VernonCpuRange, lane_begin) ||
          rangeLayout->getElementOffset(16) != offsetof(VernonCpuRange, lane_arguments) ||
-         rangeLayout->getElementOffset(18) != offsetof(VernonCpuRange, lane_table_count)))
+         rangeLayout->getElementOffset(18) != offsetof(VernonCpuRange, lane_table_count) ||
+         rangeLayout->getElementOffset(19) != offsetof(VernonCpuRange, lane_coroutines)))
         return invalidAbi("CPU range descriptor layout does not match the host ABI");
     const uint64_t targetRangeSize = rangeLayout->getSizeInBytes();
 
@@ -594,6 +574,14 @@ llvm::Error emitCpuAbiWrapper(llvm::Module &module, const CpuAbiWrapperMetadata 
     validRange = builder.CreateAnd(validRange, builder.CreateNot(globalXYOverflow));
     validRange = builder.CreateAnd(validRange, builder.CreateNot(globalVolumeOverflow));
     validRange = builder.CreateAnd(validRange, builder.CreateICmpULE(laneEnd, workgroupVolume));
+    llvm::Value *laneCoroutines = nullptr;
+    if (metadata.requiresPhases) {
+        llvm::LoadInst *coroutines =
+            builder.CreateLoad(pointerType, builder.CreateStructGEP(rangeType, rangePointer, 19), "lane_coroutines");
+        coroutines->setAlignment(llvm::Align(1));
+        laneCoroutines = coroutines;
+        validRange = builder.CreateAnd(validRange, builder.CreateIsNotNull(laneCoroutines));
+    }
     llvm::Value *hasLaneArguments =
         builder.CreateICmpNE(laneArguments, llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(pointerType)));
     llvm::Value *hasLaneResults =
@@ -674,9 +662,61 @@ llvm::Error emitCpuAbiWrapper(llvm::Module &module, const CpuAbiWrapperMetadata 
         }
     };
 
+    auto countCompletedLane = [&](llvm::BasicBlock *next) {
+        llvm::Value *completedAddress = builder.CreateStructGEP(rangeType, rangePointer, 14);
+        llvm::Value *completed = builder.CreateLoad(sizeType, completedAddress);
+        builder.CreateStore(builder.CreateAdd(completed, llvm::ConstantInt::get(sizeType, 1)), completedAddress);
+        builder.CreateBr(next);
+    };
+    // A lane that finishes must find every other lane of its phase finishing too, which the range's outcome records.
+    auto recordPhaseCompletion = [&](llvm::BasicBlock *next) {
+        llvm::LoadInst *outcome = builder.CreateLoad(i32, builder.CreateStructGEP(rangeType, rangePointer, 15));
+        llvm::BasicBlock *recordCompletion = llvm::BasicBlock::Create(context, "record_completion", wrapper);
+        builder.CreateCondBr(builder.CreateICmpEQ(outcome, builder.getInt32(VERNON_CPU_RANGE_COMPLETE)),
+                             recordCompletion, rangeInvalid);
+        builder.SetInsertPoint(recordCompletion);
+        countCompletedLane(next);
+    };
+
     builder.SetInsertPoint(rangeDispatch);
     if (metadata.requiresPhases) {
-        builder.CreateBr(rangeLoop);
+        // A coroutine keeps the arguments and builtins it started with, so after the first phase a lane only resumes.
+        llvm::BasicBlock *resumeLoop = llvm::BasicBlock::Create(context, "resume_loop", wrapper);
+        llvm::BasicBlock *resumeCall = llvm::BasicBlock::Create(context, "resume_call", wrapper);
+        llvm::BasicBlock *resumeReady = llvm::BasicBlock::Create(context, "resume_ready", wrapper);
+        llvm::BasicBlock *resumeCompleted = llvm::BasicBlock::Create(context, "resume_completed", wrapper);
+        llvm::BasicBlock *resumeNext = llvm::BasicBlock::Create(context, "resume_next", wrapper);
+        llvm::LoadInst *phase = builder.CreateLoad(i64, builder.CreateStructGEP(rangeType, rangePointer, 12), "phase");
+        phase->setAlignment(llvm::Align(1));
+        builder.CreateCondBr(builder.CreateICmpEQ(phase, builder.getInt64(0)), rangeLoop, resumeLoop);
+
+        builder.SetInsertPoint(resumeLoop);
+        llvm::PHINode *resumeLane = builder.CreatePHI(i64, 2, "resume_lane");
+        resumeLane->addIncoming(laneBegin, rangeDispatch);
+        builder.CreateCondBr(builder.CreateICmpULT(resumeLane, laneEnd), resumeCall, rangeDone);
+
+        builder.SetInsertPoint(resumeCall);
+        builder.CreateStore(builder.CreateZExtOrTrunc(resumeLane, sizeType),
+                            builder.CreateStructGEP(rangeType, rangePointer, 11));
+        llvm::Value *slot = builder.CreateGEP(pointerType, laneCoroutines, resumeLane);
+        llvm::LoadInst *handle = builder.CreateLoad(pointerType, slot, "coro.handle");
+        handle->setAlignment(module.getDataLayout().getPointerABIAlignment(0));
+        builder.CreateCondBr(builder.CreateIsNull(handle), rangeInvalid, resumeReady);
+
+        builder.SetInsertPoint(resumeReady);
+        builder.CreateCall(llvm::Intrinsic::getOrInsertDeclaration(&module, llvm::Intrinsic::coro_resume), {handle});
+        llvm::Function *coroDone = llvm::Intrinsic::getOrInsertDeclaration(&module, llvm::Intrinsic::coro_done);
+        builder.CreateCondBr(builder.CreateCall(coroDone, {handle}), resumeCompleted, resumeNext);
+
+        builder.SetInsertPoint(resumeCompleted);
+        builder.CreateCall(llvm::Intrinsic::getOrInsertDeclaration(&module, llvm::Intrinsic::coro_destroy), {handle});
+        builder.CreateStore(llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(pointerType)), slot)
+            ->setAlignment(module.getDataLayout().getPointerABIAlignment(0));
+        recordPhaseCompletion(resumeNext);
+
+        builder.SetInsertPoint(resumeNext);
+        resumeLane->addIncoming(builder.CreateAdd(resumeLane, builder.getInt64(1)), resumeNext);
+        builder.CreateBr(resumeLoop);
     } else {
         // Without barriers no lane observes the range's progress fields while the range runs, so the fast loop keeps
         // them in registers and publishes them once on exit. The lane helpers read `active_lane` during the call, so
@@ -1109,7 +1149,10 @@ llvm::Error emitCpuAbiWrapper(llvm::Module &module, const CpuAbiWrapperMetadata 
     copyArguments(packed, selectedArguments, rangeArgumentsSize);
     builder.CreateStore(selectedResults, builder.CreateStructGEP(invocationType, laneInvocation, 2));
     storeBuiltins(packed, global, local, group);
-    llvm::CallInst *laneStatus = builder.CreateCall(laneWrapper, {laneInvocation});
+    llvm::CallInst *laneStatus =
+        metadata.requiresPhases
+            ? builder.CreateCall(laneWrapper, {laneInvocation, builder.CreateGEP(pointerType, laneCoroutines, lane)})
+            : builder.CreateCall(laneWrapper, {laneInvocation});
     if (metadata.requiresPhases) {
         llvm::BasicBlock *phaseStatus = llvm::BasicBlock::Create(context, "phase_status", wrapper);
         llvm::BasicBlock *phaseCompleted = llvm::BasicBlock::Create(context, "phase_completed", wrapper);
@@ -1121,16 +1164,7 @@ llvm::Error emitCpuAbiWrapper(llvm::Module &module, const CpuAbiWrapperMetadata 
                              phaseFailure);
 
         builder.SetInsertPoint(phaseCompleted);
-        llvm::LoadInst *phaseOutcome = builder.CreateLoad(i32, builder.CreateStructGEP(rangeType, rangePointer, 15));
-        llvm::BasicBlock *recordCompletion = llvm::BasicBlock::Create(context, "record_completion", wrapper);
-        builder.CreateCondBr(builder.CreateICmpEQ(phaseOutcome, builder.getInt32(VERNON_CPU_RANGE_COMPLETE)),
-                             recordCompletion, rangeInvalid);
-
-        builder.SetInsertPoint(recordCompletion);
-        llvm::Value *completedAddress = builder.CreateStructGEP(rangeType, rangePointer, 14);
-        llvm::Value *completed = builder.CreateLoad(sizeType, completedAddress);
-        builder.CreateStore(builder.CreateAdd(completed, llvm::ConstantInt::get(sizeType, 1)), completedAddress);
-        builder.CreateBr(rangeNext);
+        recordPhaseCompletion(rangeNext);
 
         builder.SetInsertPoint(phaseFailure);
         builder.CreateRet(laneStatus);
@@ -1139,10 +1173,7 @@ llvm::Error emitCpuAbiWrapper(llvm::Module &module, const CpuAbiWrapperMetadata 
         llvm::BasicBlock *laneFailure = llvm::BasicBlock::Create(context, "lane_failure", wrapper);
         builder.CreateCondBr(builder.CreateICmpEQ(laneStatus, builder.getInt32(0)), laneCompleted, laneFailure);
         builder.SetInsertPoint(laneCompleted);
-        llvm::Value *completedAddress = builder.CreateStructGEP(rangeType, rangePointer, 14);
-        llvm::Value *completed = builder.CreateLoad(sizeType, completedAddress);
-        builder.CreateStore(builder.CreateAdd(completed, llvm::ConstantInt::get(sizeType, 1)), completedAddress);
-        builder.CreateBr(rangeNext);
+        countCompletedLane(rangeNext);
         builder.SetInsertPoint(laneFailure);
         builder.CreateRet(laneStatus);
     }

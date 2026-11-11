@@ -205,7 +205,12 @@ calls or an explicit export argument. `TensorStorage[T]` fixes the element type
 and infers shape and access. The three-argument form fixes the complete static
 contract. Explicit constraints must agree with every nested kernel, Module,
 and graphics-pipeline use; read and write uses join to `read_write`, while
-`vd.dyn` unifies with a compatible static extent. Cooking rejects any unresolved
+`vd.dyn` unifies with a compatible static extent. A nested call's
+`specializations=` must be known before `forward` runs: a dict literal, a
+global, or an attribute of `self`. A call inside `for target in <a tuple or
+list attribute of self>` counts once per element, with the loop target bound
+to it, so a Module may launch a kernel once per entry of a cooked launch table.
+Cooking rejects any unresolved
 element type, extent, or access instead of consulting runtime values; a `vd.dyn`
 extent is resolved, and cooks as a runtime-bound extent exactly as it does for a
 bare kernel.
@@ -307,7 +312,11 @@ copied at once; scalar and sub-Tensor indexing obey the same rule.
 `TensorView` with read-write access and contiguous row-major layout. Every
 extent must be a positive compile-time integer after specialization. Literal
 and captured host constants are legal; device-runtime values are not. The
-initial portable limit is 16 KiB after canonical ABI layout. Every recursively
+combined allocations of a compute entry, after canonical ABI layout, fit the
+target's limit: 64 KiB on the CPU, 48 KiB on CUDA, 32 KiB on Vulkan, OpenGL,
+Metal, and DirectX, and 16 KiB on OpenGL ES. The frontend rejects a kernel over
+64 KiB for every target; compiling for a target rejects one over that target's
+limit. Every recursively
 ABI-stable Value element is legal. There is no dynamic shared-memory form,
 stride argument, offset argument, or `workgroup_array` compatibility spelling.
 
@@ -702,6 +711,15 @@ branch is static:
 
 A module referenced only from a discarded branch is still loaded and recorded
 as a dependency. Any other use of a scalar specialization is a typed constant.
+
+A dimension of a kernel's `workgroup_size` may be an `i32` or `u32`
+specialization, as in `@vd.kernel(workgroup_size=(LANES, 1, 1))`. Each key
+substitutes its value, so one kernel source compiles at several workgroup
+sizes, and its body may size workgroup storage and stride its loops by the same
+name. A launch whose key lacks the value, or gives one that is not positive,
+fails with `takes its workgroup size from specialization`. Any other kind of
+dimension fails with `workgroup_size must contain three positive integers or
+integer specializations`.
 
 `for k in vd.static(range(...))` is a compile-time loop: its bounds must be
 compile-time expressions, which may also name enclosing static loop

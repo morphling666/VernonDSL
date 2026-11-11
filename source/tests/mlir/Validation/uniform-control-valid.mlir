@@ -1,8 +1,8 @@
 // RUN: %vernon-opt --vernon-validate %s -o %t
 //
 // Barriers and collective subgroup operations under control flow every invocation of the workgroup evaluates
-// alike: parameters, the workgroup id, loop counters that combine only such values, and values asserted with
-// vernon.workgroup_uniform.
+// alike: parameters, the workgroup id, loop counters that combine only such values, values asserted with
+// vernon.workgroup_uniform, and helper results computed only from such values.
 
 module attributes {vernon.compiler_contract_version = 1 : i64, vernon.program_version = 2 : i64} {
   func.func @asserted_bound(
@@ -60,6 +60,28 @@ module attributes {vernon.compiler_contract_version = 1 : i64, vernon.program_ve
       %sum = "vernon.subgroup_reduce"(%lane_x) {kind = "add"} : (i32) -> i32
       %flag = arith.cmpi ugt, %lane_x, %sum : i32
       %before = "vernon.subgroup_count"(%flag) {exclusive} : (i1) -> i32
+    }
+    return
+  }
+
+  func.func @twice(%value: i32, %unused: i32) -> (i32, i32) {
+    %sum = arith.addi %value, %value : i32
+    return %sum, %unused : i32, i32
+  }
+
+  func.func @helper_bound(
+      %n: i32 {vernon.interface = "input", vernon.location = 0 : i64},
+      %lane: tensor<3xi32> {vernon.interface = "input", vernon.builtin = "local_invocation_id"}) attributes {
+        vernon.entry, vernon.stage = "compute", vernon.workgroup_size = array<i32: 64, 1, 1>
+      } {
+    %zero = arith.constant 0 : index
+    %one = arith.constant 1 : index
+    %lane_x = tensor.extract %lane[%zero] : tensor<3xi32>
+    // The second result passes the lane id through, but the bound is the first, which depends only on %n.
+    %bound:2 = func.call @twice(%n, %lane_x) : (i32, i32) -> (i32, i32)
+    %count = arith.index_cast %bound#0 : i32 to index
+    scf.for %i = %zero to %count step %one {
+      "vernon.barrier"() {ordering = "acquire_release", scope = "workgroup"} : () -> ()
     }
     return
   }

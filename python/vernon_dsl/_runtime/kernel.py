@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import ast
 import atexit
-import copy
 import dataclasses
 import hashlib
 import inspect
@@ -23,14 +22,9 @@ from ..compiler import Compiler, FrontendCompileRequest, FrontendCompileResult
 from ..frontend.model import ConcreteType
 from ..frontend.runtime_types import resolved_annotations, resolved_leaf_annotations
 from ..host_values import pack_host_value
+from ..language.ast_utils import clone_tree
 from ..operation_graph import DeviceGrid
-from ..types import (
-    Specialization,
-    SpecializationAssignment,
-    TypeExpr,
-    _Scalar,
-    specialization_key,
-)
+from ..types import Specialization, SpecializationAssignment, TypeExpr, _Scalar, i32, specialization_key, u32
 from .session import (
     _active_invocation,
     _ArtifactCache,
@@ -88,14 +82,23 @@ class _LinkedLaunch:
     schedule: Any
 
 
+WorkgroupSize = tuple[int | Specialization, int | Specialization, int | Specialization]
+
+
+def _workgroup_dimension(value: object) -> bool:
+    if isinstance(value, Specialization):
+        return value.type in (i32, u32)
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
 class Kernel:
     """Device kernel: lower source to MLIR, specialize MLIR to a native artifact, bind tensors at launch."""
 
     _cache: ClassVar[_SessionArtifactCache] = _SessionArtifactCache()
 
-    def __init__(self, function: Any, *, workgroup_size: tuple[int, int, int] = (1, 1, 1)):
-        if len(workgroup_size) != 3 or any(not isinstance(value, int) or value <= 0 for value in workgroup_size):
-            raise ValueError("workgroup_size must contain three positive integers")
+    def __init__(self, function: Any, *, workgroup_size: WorkgroupSize = (1, 1, 1)):
+        if len(workgroup_size) != 3 or any(not _workgroup_dimension(value) for value in workgroup_size):
+            raise ValueError("workgroup_size must contain three positive integers or integer specializations")
         self.__name__ = function.__name__
         self.__module__ = function.__module__
         self.__doc__ = function.__doc__
@@ -111,13 +114,31 @@ class Kernel:
         # (session, epoch) at which linking last failed, so unsupported kernels do not retry on every call.
         self._unlinkable: tuple[int, int] | None = None
 
+    def _workgroup_extent(self, key: tuple[SpecializationAssignment, ...]) -> tuple[int, int, int]:
+        """The workgroup size under `key`, a dimension that names a specialization taking its value."""
+        values = {assignment.name: assignment.value for assignment in key}
+        extent = []
+        for dimension in self._workgroup_size:
+            if isinstance(dimension, Specialization):
+                value = values.get(dimension.name)
+                if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                    raise ValueError(
+                        f"kernel {self._entry!r} takes its workgroup size from specialization {dimension.name!r}, "
+                        "which needs a positive value"
+                    )
+                dimension = value
+            extent.append(dimension)
+        return (extent[0], extent[1], extent[2])
+
     @classmethod
     def clear_cache(cls) -> None:
         source_epoch.bump()
         cls._cache.clear()
+        from .._program_assets import stage_cache
         from .autodiff import clear_vjp_cache
 
         clear_vjp_cache()
+        stage_cache.clear_memory()
 
     def _resolve_dependency(self, spelling: str) -> Path:
         path = Path(spelling)
@@ -470,12 +491,12 @@ class Kernel:
             self._entry,
             specializations=specializations,
             captured_constants=constants,
-            workgroup_size=self._workgroup_size,
+            workgroup_size=self._workgroup_extent(specializations),
             autodiff_planning_policy=autodiff_planning_policy,
         )
         frontend = Compiler().compile_request(request)
         # The frontend cache shares its result, so the kernel works on its own copy.
-        specialized_function = copy.deepcopy(
+        specialized_function = clone_tree(
             next(
                 node
                 for node in frontend.specialized_module.body
@@ -610,10 +631,11 @@ class Kernel:
             if len(shape) > 3:
                 raise ValueError("inferred compute grids require Tensor rank zero through three")
             extent = tuple(reversed(shape)) + (1,) * (3 - len(shape))
+            workgroup = self._workgroup_extent(key_assignments)
             grid = (
-                (extent[0] + self._workgroup_size[0] - 1) // self._workgroup_size[0],
-                (extent[1] + self._workgroup_size[1] - 1) // self._workgroup_size[1],
-                (extent[2] + self._workgroup_size[2] - 1) // self._workgroup_size[2],
+                (extent[0] + workgroup[0] - 1) // workgroup[0],
+                (extent[1] + workgroup[1] - 1) // workgroup[1],
+                (extent[2] + workgroup[2] - 1) // workgroup[2],
             )
         if len(grid) != 3 or any(isinstance(value, bool) or not isinstance(value, int) or value <= 0 for value in grid):
             raise ValueError("grid must contain three positive integers")

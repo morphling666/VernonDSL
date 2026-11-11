@@ -269,6 +269,29 @@ VernonCompileResult *vernonCompilerCompileMlirWithOptions(VernonCompilerContext 
     return result.release();
 }
 
+VernonCompileResult *vernonCompilerLoadCompiled(VernonCompilerContext *context, VernonTarget target,
+                                                VernonStringView reflection, const VernonStringView *artifactNames,
+                                                const VernonStringView *artifactData, size_t artifactCount) {
+    auto result = std::make_unique<VernonCompileResult>();
+    if (!context || (!reflection.data && reflection.size != 0) ||
+        ((!artifactNames || !artifactData) && artifactCount != 0)) {
+        result->status = VERNON_STATUS_INVALID_ARGUMENT;
+        result->diagnostics = "context, reflection and artifacts must be valid";
+        return result.release();
+    }
+    result->reflection = stringOf(reflection);
+    for (size_t index = 0; index < artifactCount; ++index)
+        result->artifacts.push_back({stringOf(artifactNames[index]), stringOf(artifactData[index])});
+    result->status =
+        vernon::compiler::loadCompiledTarget(target, result->artifacts, result->reflection, result->diagnostics,
+                                             &context->cpuRuntimeHelpers, result->cpuExecution);
+    if (result->status != VERNON_STATUS_OK) {
+        result->artifacts.clear();
+        result->reflection.clear();
+    }
+    return result.release();
+}
+
 VernonCompileResult *vernonCompilerPlanProgram(VernonCompilerContext *context, const char *program,
                                                size_t programSize) {
     return validate(context, program, programSize).release();

@@ -155,7 +155,8 @@ class TypeParser:
             access = self._string_or_name(items[2], "TensorView access")
             if access not in {"read", "write", "read_write"}:
                 raise self.context.error(items[2], "TensorView access must be read, write, or read_write")
-            return ConcreteType("tensor_view", "TensorView", (element, shape, access, "device"))
+            address_space = getattr(node, "_vernon_address_space", "device")
+            return ConcreteType("tensor_view", "TensorView", (element, shape, access, address_space))
         if constructor == "Texture":
             if len(items) not in {2, 3}:
                 raise self.context.error(

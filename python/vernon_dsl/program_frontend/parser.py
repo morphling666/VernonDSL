@@ -65,31 +65,53 @@ def _scalar_type(value: Any) -> ProgramType:
     raise TypeError(f"Program scalar value has unsupported type {type(value).__name__}")
 
 
-def _host_constant_value(value: Any) -> int | float | bool:
-    if isinstance(value, (bool, np.bool_)):
-        return bool(value)
-    if isinstance(value, (int, np.integer)):
-        return int(value)
-    if isinstance(value, (float, np.floating)):
-        return float(value)
-    raise TypeError(f"Program constant has unsupported type {type(value).__name__}")
+HostConstantLeaves = tuple[bool | int | float, ...]
 
 
-def _constant_attribute(value: Any) -> str:
-    if isinstance(value, (bool, np.bool_)):
-        return "true" if bool(value) else "false"
-    if isinstance(value, (int, np.integer)):
-        return f"{int(value)} : i64"
-    if isinstance(value, (float, np.floating)):
-        number = float(value)
-        if not math.isfinite(number):
-            return f"0x{struct.unpack('<Q', struct.pack('<d', number))[0]:016X} : f64"
-        # An MLIR float literal needs a '.' before any exponent; repr round-trips the double.
-        mantissa, exponent, power = repr(number).partition("e")
-        if "." not in mantissa:
-            mantissa += ".0"
-        return f"{mantissa}{exponent}{power} : f64"
-    raise TypeError(f"Program constant has unsupported type {type(value).__name__}")
+def _host_constant_leaves(annotation: Any, value: Any, name: str) -> HostConstantLeaves:
+    """A captured kernel argument as the scalars of its canonical host Value, the conversion a Value input takes,
+    in `value_leaves` order. Only a value the Module specialization key holds by value folds: any other could change
+    under a cached Program."""
+    from ..host_values import pack_host_value
+    from ..module import keyed_by_value
+
+    if not keyed_by_value(value):
+        raise TypeError(
+            f"Program constant {name!r} is a {type(value).__name__} a cached Program would not see change; "
+            "use a scalar, a tuple, a read-only array or a Struct, or pass it to forward()"
+        )
+    if annotation is None:
+        raise TypeError(f"Program constant {name!r} feeds a parameter with no annotation")
+    return tuple(_packed_leaves(pack_host_value(annotation, value, name)))
+
+
+def _packed_leaves(packed: Any) -> list[bool | int | float]:
+    if isinstance(packed, tuple):
+        return [leaf for member in packed for leaf in _packed_leaves(member)]
+    if isinstance(packed, (np.ndarray, np.generic)):
+        return np.asarray(packed).ravel().tolist()
+    if isinstance(packed, (bool, int, float)):
+        return [packed]
+    raise TypeError(f"Program constant leaf has unsupported type {type(packed).__name__}")
+
+
+def _constant_attribute(leaves: HostConstantLeaves) -> str:
+    return "[" + ", ".join(_leaf_attribute(leaf) for leaf in leaves) + "]"
+
+
+def _leaf_attribute(value: bool | int | float) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return f"{value} : i64"
+    number = float(value)
+    if not math.isfinite(number):
+        return f"0x{struct.unpack('<Q', struct.pack('<d', number))[0]:016X} : f64"
+    # An MLIR float literal needs a '.' before any exponent; repr round-trips the double.
+    mantissa, exponent, power = repr(number).partition("e")
+    if "." not in mantissa:
+        mantissa += ".0"
+    return f"{mantissa}{exponent}{power} : f64"
 
 
 def _graphics_state_attribute(value: Any) -> str:
@@ -109,24 +131,50 @@ def _value_input_types(invocation: Any) -> dict[int, ProgramType]:
 
 
 def _operation_host_constants(
-    node: Any,
-    invocation: Any,
-    value_input_ids: set[int],
-) -> tuple[tuple[str, int | float | bool], ...]:
-    constants: list[tuple[str, int | float | bool]] = []
+    node: Any, invocation: Any, value_input_ids: set[int], annotations: Mapping[str, Any]
+) -> tuple[tuple[str, HostConstantLeaves], ...]:
+    """The call's captured arguments, each packed against the annotation of the parameter it feeds."""
+    constants: list[tuple[str, HostConstantLeaves]] = []
     for parameter in node.parameters:
         if parameter.name in node.inputs:
             continue
         supplied = invocation.slot_value(node.binding_slots[parameter.name])
         if id(supplied) in value_input_ids:
             continue
-        constants.append((parameter.name, _host_constant_value(supplied)))
+        constants.append(
+            (parameter.name, _host_constant_leaves(annotations.get(parameter.name), supplied, parameter.name))
+        )
     return tuple(constants)
+
+
+def _call_operands(
+    node: Any,
+    invocation: Any,
+    value_inputs: Mapping[int, str],
+    host_constants: tuple[tuple[str, HostConstantLeaves], ...],
+) -> tuple[list[tuple[str, str]], list[str], list[str]]:
+    """The call's operands, graph values or Program Value inputs, and its captured arguments' names and folded
+    constant attributes."""
+    operands: list[tuple[str, str]] = []
+    constant_names: list[str] = []
+    constant_values: list[str] = []
+    constants = dict(host_constants)
+    for parameter in node.parameters:
+        if parameter.name in node.inputs:
+            operands.append((parameter.name, f"%v{node.inputs[parameter.name]}"))
+        elif parameter.name in constants:
+            constant_names.append(parameter.name)
+            constant_values.append(_constant_attribute(constants[parameter.name]))
+        else:
+            supplied = invocation.slot_value(node.binding_slots[parameter.name])
+            operands.append((parameter.name, value_inputs[id(supplied)]))
+    return operands, constant_names, constant_values
 
 
 def _lower_forward_function(
     invocation: Any,
     resource_types: Mapping[int, ProgramType],
+    host_constants: Mapping[int, tuple[tuple[str, HostConstantLeaves], ...]],
 ) -> tuple[
     tuple[MlirValue, ...],
     tuple[MlirValue, ...],
@@ -199,20 +247,9 @@ def _lower_forward_function(
         if isinstance(node, GraphicsCallOp):
             attachment_names = set(node.attachment_names)
             graphics_operands = [(name, f"%v{node.inputs[name]}") for name in node.attachment_names]
-            shader_operands: list[tuple[str, str]] = []
-            graphics_constant_names: list[str] = []
-            graphics_constant_values: list[str] = []
-            for parameter in node.parameters:
-                if parameter.name in node.inputs:
-                    shader_operands.append((parameter.name, f"%v{node.inputs[parameter.name]}"))
-                    continue
-                supplied = invocation.slot_value(node.binding_slots[parameter.name])
-                ssa = value_inputs.get(id(supplied))
-                if ssa is None:
-                    graphics_constant_names.append(parameter.name)
-                    graphics_constant_values.append(_constant_attribute(supplied))
-                else:
-                    shader_operands.append((parameter.name, ssa))
+            shader_operands, graphics_constant_names, graphics_constant_values = _call_operands(
+                node, invocation, value_inputs, host_constants[node.id]
+            )
             graphics_operands.extend(shader_operands)
             ordered_results = [(name, f"%v{node.outputs[name]}") for name in node.attachment_names]
             ordered_results.extend(
@@ -270,22 +307,10 @@ def _lower_forward_function(
             continue
         if not isinstance(node, KernelCallOp):
             continue
-        operands: list[tuple[str, str]] = []
-        constant_names: list[str] = []
-        constant_values: list[str] = []
+        operands, constant_names, constant_values = _call_operands(
+            node, invocation, value_inputs, host_constants[node.id]
+        )
         access_by_name = {parameter.name: parameter.access for parameter in node.parameters}
-        for parameter in node.parameters:
-            if parameter.name in node.inputs:
-                operands.append((parameter.name, f"%v{node.inputs[parameter.name]}"))
-                continue
-            slot = node.binding_slots[parameter.name]
-            supplied = invocation.slot_value(slot)
-            ssa = value_inputs.get(id(supplied))
-            if ssa is None:
-                constant_names.append(parameter.name)
-                constant_values.append(_constant_attribute(supplied))
-            else:
-                operands.append((parameter.name, ssa))
         results = tuple((name, f"%v{value}") for name, value in node.outputs.items())
         operand_names = tuple(name for name, _ in operands)
         result_names = tuple(name for name, _ in results)
@@ -380,52 +405,45 @@ def parse_program(
     graphics_templates = {
         template.name: template for template in invocation.template.calls if hasattr(template, "implementations")
     }
+    from ..frontend.runtime_types import resolved_leaf_annotations
+
+    constants_by_node: dict[int, tuple[tuple[str, HostConstantLeaves], ...]] = {}
     for operation in invocation.graph.operations:
         if isinstance(operation, GraphicsCallOp):
+            pipeline = operation.pipeline
+            annotations = pipeline._reflected_parameters(pipeline._frontends(operation.specializations))[1]
+            host_constants = _operation_host_constants(operation, invocation, value_input_ids, annotations)
             template = graphics_templates[operation.name]
             stages = template.implementations
-            for name, fields in template.structs:
-                previous_fields = structs.get(name)
-                if previous_fields is not None and previous_fields != fields:
-                    raise ValueError(f"Program struct {name!r} has conflicting canonical declarations")
-                structs[name] = fields
             implementation = ProgramImplementation(
-                operation.name,
-                stages[0][1],
-                "graphics",
-                stages[0][2],
-                (),
-                stages,
+                operation.name, stages[0][1], "graphics", stages[0][2], host_constants, stages
             )
-            implementations[operation.name] = implementation
-            continue
-        lowered = operation.kernel._lower(
-            operation.specializations,
-            autodiff_planning_policy=autodiff_planning_policy,
-        )
-        frontend = lowered.frontend
-        host_constants = _operation_host_constants(operation, invocation, value_input_ids)
-        implementation = ProgramImplementation(
-            operation.name,
-            operation.kernel._entry,
-            "compute",
-            frontend.mlir,
-            host_constants,
-        )
+            call_structs = template.structs
+        else:
+            frontend = operation.kernel._lower(
+                operation.specializations, autodiff_planning_policy=autodiff_planning_policy
+            ).frontend
+            annotations = resolved_leaf_annotations(operation.kernel._function, frontend.request.specializations)
+            host_constants = _operation_host_constants(operation, invocation, value_input_ids, annotations)
+            implementation = ProgramImplementation(
+                operation.name, operation.kernel._entry, "compute", frontend.mlir, host_constants
+            )
+            call_structs = frontend.structs
+        constants_by_node[operation.id] = host_constants
         previous = implementations.get(operation.name)
-        if previous is not None and (
-            previous.mlir != implementation.mlir or previous.host_constants != implementation.host_constants
-        ):
+        if previous is not None and previous != implementation:
             raise ValueError(
                 f"Program callee {operation.name!r} resolves to multiple specialized implementations; "
                 "callee names must identify one implementation per Program specialization"
             )
         implementations[operation.name] = implementation
-        for name, fields in frontend.structs:
+        for name, fields in call_structs:
             previous_fields = structs.get(name)
             if previous_fields is not None and previous_fields != fields:
                 raise ValueError(f"Program struct {name!r} has conflicting canonical declarations")
             structs[name] = fields
+        if isinstance(operation, GraphicsCallOp):
+            continue
         entry = next(
             (function for function in frontend.typed_functions if function.symbol == operation.kernel._entry),
             None,
@@ -450,7 +468,7 @@ def parse_program(
         if value.type.logical is not None
     }
 
-    values, arguments, results, operations = _lower_forward_function(invocation, resource_types)
+    values, arguments, results, operations = _lower_forward_function(invocation, resource_types, constants_by_node)
     sources = {
         inspect.getsourcefile(function)
         for operation in invocation.graph.operations

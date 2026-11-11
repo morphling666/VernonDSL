@@ -251,8 +251,9 @@ LogicalResult WorkgroupAllocOp::verify() {
     FailureOr<WorkgroupPhysicalStoragePlan> plan = getWorkgroupPhysicalStoragePlan(type, module);
     if (failed(plan))
         return emitOpError("cannot derive a finite canonical physical storage plan");
-    if (plan->totalPhysicalBytes > kPortableWorkgroupStorageLimit)
-        return emitOpError("exceeds the portable 16 KiB workgroup storage limit");
+    if (plan->totalPhysicalBytes > kMaxWorkgroupStorageLimit)
+        return emitOpError() << "exceeds " << kMaxWorkgroupStorageLimit / 1024
+                             << " KiB, the most workgroup storage any target allows";
     return success();
 }
 

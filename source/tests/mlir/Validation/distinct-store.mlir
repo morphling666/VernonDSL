@@ -78,7 +78,7 @@ module attributes {vernon.compiler_contract_version = 1 : i64, vernon.program_ve
         : (f32, !vernon.tensor_view<f32, [-1], "read_write", "device">, index) -> ()
     "vernon.barrier"() {ordering = "acquire_release", scope = "workgroup"} : () -> ()
     %neighbor = arith.addi %i, %one : index
-    // expected-error @+1 {{device TensorView write followed by a workgroup barrier and cross-lane or unproven read}}
+    // expected-error @+1 {{device TensorView write followed by a workgroup barrier and a cross-lane or unproven read}}
     %loaded = "vernon.load"(%scratch, %neighbor) : (!vernon.tensor_view<f32, [-1], "read_write", "device">, index) -> f32
     return
   }

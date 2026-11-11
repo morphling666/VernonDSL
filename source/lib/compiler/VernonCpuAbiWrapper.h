@@ -51,8 +51,11 @@ struct CpuAbiWrapperMetadata {
 llvm::Error defineCpuTextureSampleHelper(llvm::Module &module);
 // Emits the entry's range wrapper and, when the kernel qualifies (VernonCpuChunk), its chunk entry.
 llvm::Error emitCpuAbiWrapper(llvm::Module &module, const CpuAbiWrapperMetadata &metadata);
+inline std::string cpuChunkEntrySymbol(const std::string &exportedWrapperSymbol) {
+    return exportedWrapperSymbol + "_chunk";
+}
 inline std::string cpuChunkEntrySymbol(const CpuAbiWrapperMetadata &metadata) {
-    return metadata.exportedWrapperSymbol + "_chunk";
+    return cpuChunkEntrySymbol(metadata.exportedWrapperSymbol);
 }
 inline constexpr const char *cpuStaticRegistrationSymbol = "vernonRuntimeRegisterStaticCpuEntries";
 inline constexpr const char *cpuStaticUnregistrationSymbol = "vernonRuntimeUnregisterStaticCpuEntries";

@@ -364,6 +364,29 @@ in-process reference execution only: an entry pointer remains valid for the
 lifetime of its owning compile result, and a loaded runtime kernel retains
 that result. Relocatable objects remain the persistent CPU format.
 
+Native stage compilation is a pure function of the entry, the target spec, the
+graphics binding layout and the stage MLIR, so `_program_assets/stage_cache.py`
+caches it under the sha256 of those inputs. A CPU spec that leaves the triple or
+the processor to the machine (`processor="native"`, what a process compiles for
+itself) also keys the host's triple or its CPU name and features, so a
+directory shared with or moved to another machine never runs objects built
+for an instruction set it lacks. A process keeps up to 1024 results
+in memory and Programs share them, because compile results are read-only. The
+disk cache lives in the platform cache directory (`%LOCALAPPDATA%`,
+`~/Library/Caches` or `$XDG_CACHE_HOME`) under `vernon_dsl/stages`, or under
+`VERNON_DSL_STAGE_CACHE`, which also turns the cache off with `0`, `off`,
+`false` or `no`; `Kernel.clear_cache` empties the memory. A subdirectory per native
+build is named by the size and mtime of the package's native libraries plus the
+compiler-contract and Program versions. A new build of the same package prunes
+its older directories, so a rebuilt compiler never loads artifacts it did not
+produce. An entry holds canonical reflection and the artifacts. It is written
+to a temporary file and renamed, so concurrent processes see either a whole
+entry or none, and an unreadable entry is recompiled. A hit rebuilds the
+compile result through `vernonCompilerLoadCompiled`. For a CPU stage whose
+triple is the host's, this JITs the stored object, so loaded stages execute in
+process like fresh ones. The JIT is skipped when the object needs a runtime
+helper this build does not register.
+
 Stage cache identity is derived from the semantic module ID, entry, stage,
 target options, reflected dependencies and interface, and exact artifact
 digest. ProgramAsset serialization is deliberately excluded: changing
@@ -530,10 +553,16 @@ an LLVM coroutine before the standard `-O2` pipeline. Barrier calls become
 suspension points, and values live across a barrier are spilled by coroutine
 lowering into lane-owned frame storage obtained from
 `vernonCpuLaneAddress`. A final suspend distinguishes lane completion from a
-barrier yield. Coroutine handles and frames use reserved lane-allocation sites;
-allocation overflow or failure returns an internal error rather than
-dereferencing a null frame. The runtime advances a workgroup only when every
-range reports the same barrier site or every lane completes.
+barrier yield. Frames use a reserved lane-allocation site; allocation overflow
+or failure returns an internal error rather than dereferencing a null frame.
+The scheduler owns one coroutine-handle slot per lane, zeroed for every
+workgroup and passed in the range descriptor (`lane_coroutines`). Phase 0 sets
+up each lane's packed arguments and builtins and creates its coroutine; a later
+phase only loads the lane's handle and resumes it, since the frame already
+holds what the lane started with. A barrier therefore costs a resume per lane
+whatever the entry's argument count, with no runtime call or lock; a null
+handle past phase 0 is an internal error. The runtime advances a workgroup only
+when every range reports the same barrier site or every lane completes.
 
 An entry with workgroup storage begins with a preflight that allocates it and,
 when the entry has barriers, ends in its own barrier, the coroutine's first

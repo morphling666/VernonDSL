@@ -16,7 +16,9 @@
 #include "llvm/TargetParser/Host.h"
 #include "llvm/TargetParser/Triple.h"
 
+#include <algorithm>
 #include <mutex>
+#include <vector>
 
 namespace vernon::compiler {
 
@@ -47,6 +49,17 @@ bool supportedTriple(const llvm::Triple &triple) {
 } // namespace
 
 std::string defaultHostTriple() { return llvm::Triple::normalize(llvm::sys::getDefaultTargetTriple()); }
+
+std::string hostCpuFeatures() {
+    std::vector<std::string> entries;
+    for (const auto &feature : llvm::sys::getHostCPUFeatures())
+        entries.push_back(std::string(feature.getValue() ? "+" : "-") + feature.getKey().str());
+    std::sort(entries.begin(), entries.end());
+    std::string features;
+    for (const std::string &entry : entries)
+        features += (features.empty() ? "" : ",") + entry;
+    return features;
+}
 
 bool compileHostObject(llvm::StringRef ir, llvm::StringRef triple, llvm::StringRef cpu, llvm::StringRef features,
                        HostObject &result, std::string &diagnostics) {

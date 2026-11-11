@@ -1,17 +1,16 @@
 from __future__ import annotations
 
 import ast
-import copy
 
 from ..diagnostics import CompileError, SourceLocation, copy_location, fix_missing_locations, node_location
-from ..language.ast_utils import dotted_name
+from ..language.ast_utils import clone_tree, dotted_name
 from .request import FrontendCompileRequest
 
 
 def specialize_frontend_module(module: ast.Module, request: FrontendCompileRequest) -> ast.Module:
     """A copy of `module` with the request's tensor shapes and captured constants substituted."""
 
-    tree = copy.deepcopy(module)
+    tree = clone_tree(module)
     function = next(
         (node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == request.entry),
         None,

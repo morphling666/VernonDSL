@@ -4,6 +4,7 @@
 #include "VernonCpuHalfConversion.h"
 #include "VernonCpuWorkgroupABI.h"
 #include "compiler_frontend.h"
+#include "compiler_host.h"
 #include "compiler_reflection.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -17,6 +18,7 @@
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Target/LLVMIR/Export.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/ExecutionEngine/Orc/ExecutionUtils.h"
 #include "llvm/ExecutionEngine/Orc/LLJIT.h"
 #include "llvm/IR/DataLayout.h"
@@ -24,6 +26,7 @@
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/MC/TargetRegistry.h"
+#include "llvm/Object/ObjectFile.h"
 #include "llvm/Passes/OptimizationLevel.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/CodeGen.h"
@@ -299,6 +302,84 @@ bool emitCpuObject(llvm::Module &module, const std::vector<vernon::CpuAbiWrapper
     return true;
 }
 
+constexpr const char *kCpuRuntimeHelpers[] = {VERNON_CPU_WORKGROUP_ADDRESS_SYMBOL, VERNON_CPU_LANE_ADDRESS_SYMBOL,
+                                              VERNON_CPU_WORKGROUP_BARRIER_SYMBOL, VERNON_CPU_WORKGROUP_LANE_SYMBOL};
+
+struct CpuJitEntry {
+    std::string internalSymbol;
+    std::string exportedSymbol;
+    bool chunked{};
+};
+
+// The JIT that runs `object` in this process, with `usedHelpers` the runtime helpers the object calls; each must be
+// registered.
+bool jitCpuObject(const std::string &object, const llvm::Triple &triple, llvm::orc::JITTargetMachineBuilder host,
+                  const llvm::DataLayout &dataLayout, const std::vector<CpuJitEntry> &entries,
+                  const std::vector<const char *> &usedHelpers, const VernonCpuRuntimeHelpers *runtimeHelpers,
+                  CpuExecutionStatePtr &execution, std::string &diagnostics) {
+    auto createdJit =
+        llvm::orc::LLJITBuilder().setJITTargetMachineBuilder(std::move(host)).setDataLayout(dataLayout).create();
+    if (!createdJit) {
+        diagnostics = llvm::toString(createdJit.takeError());
+        return false;
+    }
+    CpuExecutionStatePtr nextExecution(new CpuExecutionState());
+    nextExecution->jit = std::move(*createdJit);
+    llvm::orc::SymbolMap helperSymbols;
+    for (const char *registry : {vernon::cpuStaticRegistrationSymbol, vernon::cpuStaticUnregistrationSymbol})
+        helperSymbols[nextExecution->jit->mangleAndIntern(registry)] = {
+            llvm::orc::ExecutorAddr::fromPtr(&ignoreJitStaticCpuEntries), llvm::JITSymbolFlags::Exported};
+    if (triple.isOSWindows()) {
+        static int windowsFltused;
+        helperSymbols[nextExecution->jit->mangleAndIntern("_fltused")] = {
+            llvm::orc::ExecutorAddr::fromPtr(&windowsFltused), llvm::JITSymbolFlags::Exported};
+    }
+    for (const char *helper : usedHelpers) {
+        void *address = registeredCpuHelperAddress(runtimeHelpers, helper);
+        if (!address) {
+            diagnostics = std::string("CPU JIT requires runtime helper '") + helper +
+                          "' but no explicit helper address is available";
+            return false;
+        }
+        helperSymbols[nextExecution->jit->mangleAndIntern(helper)] = {llvm::orc::ExecutorAddr::fromPtr(address),
+                                                                      llvm::JITSymbolFlags::Exported};
+    }
+    if (llvm::Error error =
+            nextExecution->jit->getMainJITDylib().define(llvm::orc::absoluteSymbols(std::move(helperSymbols)))) {
+        diagnostics = llvm::toString(std::move(error));
+        return false;
+    }
+    auto processSymbols = llvm::orc::DynamicLibrarySearchGenerator::GetForCurrentProcess(dataLayout.getGlobalPrefix());
+    if (!processSymbols) {
+        diagnostics = llvm::toString(processSymbols.takeError());
+        return false;
+    }
+    nextExecution->jit->getMainJITDylib().addGenerator(std::move(*processSymbols));
+    if (llvm::Error error = nextExecution->jit->addObjectFile(
+            llvm::MemoryBuffer::getMemBufferCopy(object, cpuObjectFilename(triple)))) {
+        diagnostics = llvm::toString(std::move(error));
+        return false;
+    }
+    for (const CpuJitEntry &entry : entries) {
+        auto symbol = nextExecution->jit->lookup(entry.exportedSymbol);
+        if (!symbol) {
+            diagnostics = llvm::toString(symbol.takeError());
+            return false;
+        }
+        nextExecution->entries.emplace(entry.internalSymbol, symbol->toPtr<VernonCpuEntryPoint>());
+        if (!entry.chunked)
+            continue;
+        auto chunk = nextExecution->jit->lookup(vernon::cpuChunkEntrySymbol(entry.exportedSymbol));
+        if (!chunk) {
+            diagnostics = llvm::toString(chunk.takeError());
+            return false;
+        }
+        nextExecution->chunkEntries.emplace(entry.internalSymbol, chunk->toPtr<VernonCpuChunkEntryPoint>());
+    }
+    execution = std::move(nextExecution);
+    return true;
+}
+
 } // namespace
 
 CpuCompileResult compileCpu(PreparedModule &prepared, const CpuCodegenOptions &options,
@@ -342,10 +423,7 @@ CpuCompileResult compileCpu(PreparedModule &prepared, const CpuCodegenOptions &o
             return CpuCompileResult::CodegenFailure;
         }
         processor = llvm::sys::getHostCPUName().str();
-        std::string hostFeatures;
-        for (const auto &feature : llvm::sys::getHostCPUFeatures())
-            hostFeatures += (hostFeatures.empty() ? "" : ",") + std::string(feature.getValue() ? "+" : "-") +
-                            feature.getKey().str();
+        const std::string hostFeatures = hostCpuFeatures();
         features = features.empty() ? hostFeatures : hostFeatures + "," + features;
     }
     llvm::TargetOptions targetOptions;
@@ -433,91 +511,28 @@ CpuCompileResult compileCpu(PreparedModule &prepared, const CpuCodegenOptions &o
         return CpuCompileResult::CodegenFailure;
 
     CpuExecutionStatePtr nextExecution;
+    std::vector<const char *> usedHelpers;
     bool runtimeHelpersAvailable = true;
-    if (hostTarget)
-        for (const char *helper : {VERNON_CPU_WORKGROUP_ADDRESS_SYMBOL, VERNON_CPU_LANE_ADDRESS_SYMBOL,
-                                   VERNON_CPU_WORKGROUP_BARRIER_SYMBOL, VERNON_CPU_WORKGROUP_LANE_SYMBOL}) {
-            llvm::Function *declaration = llvmModule->getFunction(helper);
-            if (declaration && !declaration->use_empty() && !registeredCpuHelperAddress(runtimeHelpers, helper)) {
-                runtimeHelpersAvailable = false;
-                break;
-            }
-        }
+    for (const char *helper : kCpuRuntimeHelpers) {
+        llvm::Function *declaration = llvmModule->getFunction(helper);
+        if (!declaration || declaration->use_empty())
+            continue;
+        usedHelpers.push_back(helper);
+        runtimeHelpersAvailable &= registeredCpuHelperAddress(runtimeHelpers, helper) != nullptr;
+    }
     if (hostTarget && runtimeHelpersAvailable) {
-        auto jitTargetMachine = llvm::orc::JITTargetMachineBuilder::detectHost();
-        if (!jitTargetMachine) {
-            diagnostics = llvm::toString(jitTargetMachine.takeError());
+        std::vector<CpuJitEntry> jitEntries;
+        for (const vernon::CpuAbiWrapperMetadata &entry : entries)
+            jitEntries.push_back({entry.internalFunctionSymbol, entry.exportedWrapperSymbol,
+                                  llvmModule->getFunction(vernon::cpuChunkEntrySymbol(entry)) != nullptr});
+        auto host = llvm::orc::JITTargetMachineBuilder::detectHost();
+        if (!host) {
+            diagnostics = llvm::toString(host.takeError());
             return CpuCompileResult::CodegenFailure;
         }
-        auto createdJit = llvm::orc::LLJITBuilder()
-                              .setJITTargetMachineBuilder(std::move(*jitTargetMachine))
-                              .setDataLayout(dataLayout)
-                              .create();
-        if (!createdJit) {
-            diagnostics = llvm::toString(createdJit.takeError());
+        if (!jitCpuObject(object, parsedTriple, std::move(*host), dataLayout, jitEntries, usedHelpers, runtimeHelpers,
+                          nextExecution, diagnostics))
             return CpuCompileResult::CodegenFailure;
-        }
-        nextExecution.reset(new CpuExecutionState());
-        nextExecution->jit = std::move(*createdJit);
-        llvm::orc::SymbolMap helperSymbols;
-        for (const char *registry : {vernon::cpuStaticRegistrationSymbol, vernon::cpuStaticUnregistrationSymbol})
-            helperSymbols[nextExecution->jit->mangleAndIntern(registry)] = {
-                llvm::orc::ExecutorAddr::fromPtr(&ignoreJitStaticCpuEntries), llvm::JITSymbolFlags::Exported};
-        if (parsedTriple.isOSWindows()) {
-            static int windowsFltused;
-            helperSymbols[nextExecution->jit->mangleAndIntern("_fltused")] = {
-                llvm::orc::ExecutorAddr::fromPtr(&windowsFltused), llvm::JITSymbolFlags::Exported};
-        }
-        for (const char *helper : {VERNON_CPU_WORKGROUP_ADDRESS_SYMBOL, VERNON_CPU_LANE_ADDRESS_SYMBOL,
-                                   VERNON_CPU_WORKGROUP_BARRIER_SYMBOL, VERNON_CPU_WORKGROUP_LANE_SYMBOL}) {
-            llvm::Function *declaration = llvmModule->getFunction(helper);
-            if (!declaration || declaration->use_empty())
-                continue;
-            void *address = registeredCpuHelperAddress(runtimeHelpers, helper);
-            if (!address) {
-                diagnostics = std::string("CPU JIT requires runtime helper '") + helper +
-                              "' but no explicit helper address is available";
-                return CpuCompileResult::CodegenFailure;
-            }
-            helperSymbols[nextExecution->jit->mangleAndIntern(helper)] = {llvm::orc::ExecutorAddr::fromPtr(address),
-                                                                          llvm::JITSymbolFlags::Exported};
-        }
-        if (!helperSymbols.empty())
-            if (llvm::Error error = nextExecution->jit->getMainJITDylib().define(
-                    llvm::orc::absoluteSymbols(std::move(helperSymbols)))) {
-                diagnostics = llvm::toString(std::move(error));
-                return CpuCompileResult::CodegenFailure;
-            }
-        auto processSymbols =
-            llvm::orc::DynamicLibrarySearchGenerator::GetForCurrentProcess(dataLayout.getGlobalPrefix());
-        if (!processSymbols) {
-            diagnostics = llvm::toString(processSymbols.takeError());
-            return CpuCompileResult::CodegenFailure;
-        }
-        nextExecution->jit->getMainJITDylib().addGenerator(std::move(*processSymbols));
-        if (llvm::Error error = nextExecution->jit->addObjectFile(
-                llvm::MemoryBuffer::getMemBufferCopy(object, cpuObjectFilename(parsedTriple)))) {
-            diagnostics = llvm::toString(std::move(error));
-            return CpuCompileResult::CodegenFailure;
-        }
-        for (const vernon::CpuAbiWrapperMetadata &entry : entries) {
-            auto symbol = nextExecution->jit->lookup(entry.exportedWrapperSymbol);
-            if (!symbol) {
-                diagnostics = llvm::toString(symbol.takeError());
-                return CpuCompileResult::CodegenFailure;
-            }
-            VernonCpuEntryPoint entryPoint = symbol->toPtr<VernonCpuEntryPoint>();
-            nextExecution->entries.emplace(entry.internalFunctionSymbol, entryPoint);
-            const std::string chunkSymbol = vernon::cpuChunkEntrySymbol(entry);
-            if (!llvmModule->getFunction(chunkSymbol))
-                continue;
-            auto chunk = nextExecution->jit->lookup(chunkSymbol);
-            if (!chunk) {
-                diagnostics = llvm::toString(chunk.takeError());
-                return CpuCompileResult::CodegenFailure;
-            }
-            nextExecution->chunkEntries.emplace(entry.internalFunctionSymbol, chunk->toPtr<VernonCpuChunkEntryPoint>());
-        }
     }
     artifacts.clear();
     artifacts.push_back(Artifact{cpuObjectFilename(parsedTriple), std::move(object)});
@@ -526,6 +541,94 @@ CpuCompileResult compileCpu(PreparedModule &prepared, const CpuCodegenOptions &o
         return CpuCompileResult::CodegenFailure;
     }
     execution = std::move(nextExecution);
+    return CpuCompileResult::Success;
+}
+
+CpuCompileResult loadCpuObject(const std::string &object, const std::string &reflection,
+                               const VernonCpuRuntimeHelpers *runtimeHelpers, CpuExecutionStatePtr &execution,
+                               std::string &diagnostics) {
+    llvm::Expected<llvm::json::Value> parsed = llvm::json::parse(reflection);
+    if (!parsed) {
+        diagnostics = "cached CPU reflection is not JSON: " + llvm::toString(parsed.takeError());
+        return CpuCompileResult::VerificationFailure;
+    }
+    const llvm::json::Object *root = parsed->getAsObject();
+    const llvm::json::Object *target = root ? root->getObject("target") : nullptr;
+    const llvm::json::Object *targetOptions = target ? target->getObject("options") : nullptr;
+    const std::optional<llvm::StringRef> triple = targetOptions ? targetOptions->getString("triple") : std::nullopt;
+    const llvm::json::Array *reflectedEntries = root ? root->getArray("entries") : nullptr;
+    if (!triple || !reflectedEntries) {
+        diagnostics = "cached CPU reflection has no target triple or entries";
+        return CpuCompileResult::VerificationFailure;
+    }
+    // compileCpu JITs an object compiled with no triple given, whose reflection names the normalized default triple.
+    // The reflection does not say whether the triple was given, so an object compiled for the host's triple by name
+    // is JIT-ed here too; it runs here all the same.
+    if (*triple != llvm::Triple::normalize(llvm::sys::getDefaultTargetTriple()))
+        return CpuCompileResult::Success;
+    std::vector<CpuJitEntry> entries;
+    for (const llvm::json::Value &value : *reflectedEntries) {
+        const llvm::json::Object *entry = value.getAsObject();
+        const std::optional<llvm::StringRef> name = entry ? entry->getString("name") : std::nullopt;
+        const std::optional<llvm::StringRef> symbol = entry ? entry->getString("symbol") : std::nullopt;
+        if (!name || !symbol) {
+            diagnostics = "cached CPU reflection has an entry without its symbol";
+            return CpuCompileResult::VerificationFailure;
+        }
+        entries.push_back({name->str(), symbol->str()});
+    }
+    auto host = llvm::orc::JITTargetMachineBuilder::detectHost();
+    if (!host) {
+        diagnostics = llvm::toString(host.takeError());
+        return CpuCompileResult::CodegenFailure;
+    }
+    llvm::Expected<llvm::DataLayout> dataLayout = host->getDefaultDataLayoutForTarget();
+    if (!dataLayout) {
+        diagnostics = llvm::toString(dataLayout.takeError());
+        return CpuCompileResult::CodegenFailure;
+    }
+    llvm::Expected<std::unique_ptr<llvm::object::ObjectFile>> file =
+        llvm::object::ObjectFile::createObjectFile(llvm::MemoryBufferRef(object, "cached CPU object"));
+    if (!file) {
+        diagnostics = "cached CPU object is unreadable: " + llvm::toString(file.takeError());
+        return CpuCompileResult::VerificationFailure;
+    }
+    // The helpers the object calls are its undefined symbols, as the uses of their declarations were in its module;
+    // an entry has a chunk entry when the object defines one.
+    std::vector<const char *> usedHelpers;
+    llvm::StringSet<> defined;
+    bool runtimeHelpersAvailable = true;
+    const char prefix = dataLayout->getGlobalPrefix();
+    for (const llvm::object::SymbolRef &symbol : (*file)->symbols()) {
+        llvm::Expected<uint32_t> flags = symbol.getFlags();
+        llvm::Expected<llvm::StringRef> symbolName = symbol.getName();
+        if (!flags || !symbolName) {
+            if (!flags)
+                llvm::consumeError(flags.takeError());
+            if (!symbolName)
+                llvm::consumeError(symbolName.takeError());
+            continue;
+        }
+        llvm::StringRef bare = *symbolName;
+        if (prefix && bare.starts_with(llvm::StringRef(&prefix, 1)))
+            bare = bare.drop_front();
+        if (!(*flags & llvm::object::SymbolRef::SF_Undefined)) {
+            defined.insert(bare);
+            continue;
+        }
+        for (const char *helper : kCpuRuntimeHelpers)
+            if (bare == helper && llvm::find(usedHelpers, helper) == usedHelpers.end()) {
+                usedHelpers.push_back(helper);
+                runtimeHelpersAvailable &= registeredCpuHelperAddress(runtimeHelpers, helper) != nullptr;
+            }
+    }
+    if (!runtimeHelpersAvailable)
+        return CpuCompileResult::Success;
+    for (CpuJitEntry &entry : entries)
+        entry.chunked = defined.contains(vernon::cpuChunkEntrySymbol(entry.exportedSymbol));
+    if (!jitCpuObject(object, llvm::Triple(*triple), std::move(*host), *dataLayout, entries, usedHelpers,
+                      runtimeHelpers, execution, diagnostics))
+        return CpuCompileResult::CodegenFailure;
     return CpuCompileResult::Success;
 }
 

@@ -94,7 +94,7 @@ def _compile_kernel_vjp(expression: ProgramExpression) -> _CompiledKernelVjp:
             invocation,
             parameter_names,
             output_recipe,
-            kernel._workgroup_size,
+            kernel._workgroup_extent(()),
             kernel._dependency_hashes(frontend),
         )
 

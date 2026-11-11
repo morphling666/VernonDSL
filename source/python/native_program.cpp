@@ -121,37 +121,38 @@ std::string specializeKernelHostConstants(const std::string &moduleText, const s
     nameViews.reserve(names.size());
     for (const std::string &name : names)
         nameViews.push_back({name.data(), name.size()});
+    std::vector<size_t> leafCounts;
     std::vector<int32_t> kinds;
     std::vector<int64_t> integers;
     std::vector<double> floats;
-    kinds.reserve(values.size());
-    integers.reserve(values.size());
-    floats.reserve(values.size());
-    for (nb::handle value : values) {
-        if (nb::isinstance<nb::bool_>(value)) {
-            kinds.push_back(2);
-            integers.push_back(nb::cast<bool>(value) ? 1 : 0);
-            floats.push_back(0.0);
-            continue;
+    leafCounts.reserve(values.size());
+    for (nb::handle constant : values) {
+        size_t count = 0;
+        for (nb::handle leaf : constant) {
+            ++count;
+            if (nb::isinstance<nb::bool_>(leaf)) {
+                kinds.push_back(2);
+                integers.push_back(nb::cast<bool>(leaf) ? 1 : 0);
+                floats.push_back(0.0);
+            } else if (nb::isinstance<nb::int_>(leaf)) {
+                kinds.push_back(0);
+                integers.push_back(nb::cast<int64_t>(leaf));
+                floats.push_back(0.0);
+            } else if (nb::isinstance<nb::float_>(leaf)) {
+                kinds.push_back(1);
+                integers.push_back(0);
+                floats.push_back(nb::cast<double>(leaf));
+            } else {
+                throw std::invalid_argument("kernel host constant leaves must be bool, int, or float");
+            }
         }
-        if (nb::isinstance<nb::int_>(value)) {
-            kinds.push_back(0);
-            integers.push_back(nb::cast<int64_t>(value));
-            floats.push_back(0.0);
-            continue;
-        }
-        if (nb::isinstance<nb::float_>(value)) {
-            kinds.push_back(1);
-            integers.push_back(0);
-            floats.push_back(nb::cast<double>(value));
-            continue;
-        }
-        throw std::invalid_argument("kernel host constant must be bool, int, or float");
+        leafCounts.push_back(count);
     }
     auto view = [](const std::string &value) { return VernonStringView{value.data(), value.size()}; };
     std::unique_ptr<VernonPythonSpecializedKernel, decltype(&vernonCompilerDestroySpecializedKernel)> result(
-        vernonCompilerSpecializeKernelHostConstants(view(moduleText), view(entry), nameViews.data(), kinds.data(),
-                                                    integers.data(), floats.data(), names.size()),
+        vernonCompilerSpecializeKernelHostConstants(view(moduleText), view(entry), nameViews.data(), leafCounts.data(),
+                                                    names.size(), kinds.data(), integers.data(), floats.data(),
+                                                    kinds.size()),
         &vernonCompilerDestroySpecializedKernel);
     if (!result)
         throw std::bad_alloc();
@@ -240,6 +241,23 @@ std::unique_ptr<CompiledProgram> compileProgramResult(Compiler &compiler, const 
     options.refresh();
     return std::make_unique<CompiledProgram>(
         vernonCompilerCompileMlirWithOptions(compiler.context, mlir.data(), mlir.size(), &options.value), target);
+}
+
+std::unique_ptr<CompiledProgram> loadCompiledResult(Compiler &compiler, VernonTarget target,
+                                                    const std::string &reflection,
+                                                    const std::vector<std::pair<std::string, nb::bytes>> &artifacts) {
+    std::vector<VernonStringView> names;
+    std::vector<VernonStringView> data;
+    names.reserve(artifacts.size());
+    data.reserve(artifacts.size());
+    for (const auto &[name, bytes] : artifacts) {
+        names.push_back(VernonStringView{name.data(), name.size()});
+        data.push_back(VernonStringView{bytes.c_str(), bytes.size()});
+    }
+    return std::make_unique<CompiledProgram>(
+        vernonCompilerLoadCompiled(compiler.context, target, VernonStringView{reflection.data(), reflection.size()},
+                                   names.data(), data.data(), artifacts.size()),
+        target);
 }
 
 std::unique_ptr<CompiledProgram> linkGraphicsBindingsResult(Compiler &compiler,

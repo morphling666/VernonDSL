@@ -98,10 +98,11 @@ typedef struct VernonPythonSpecializedKernelView {
     VernonStringView module;
 } VernonPythonSpecializedKernelView;
 
-VERNON_DSL_CAPI VernonPythonSpecializedKernel *
-vernonCompilerSpecializeKernelHostConstants(VernonStringView module, VernonStringView entry,
-                                            const VernonStringView *names, const int32_t *kinds,
-                                            const int64_t *integers, const double *floats, size_t count);
+// Constant `i` is named `names[i]` and owns the next `leaf_counts[i]` leaves of `kinds`, `integers` and `floats`, in
+// constant order; a leaf kind is 0 for an integer, 1 for a float and 2 for a boolean, whose value is `integers`.
+VERNON_DSL_CAPI VernonPythonSpecializedKernel *vernonCompilerSpecializeKernelHostConstants(
+    VernonStringView module, VernonStringView entry, const VernonStringView *names, const size_t *leaf_counts,
+    size_t count, const int32_t *kinds, const int64_t *integers, const double *floats, size_t leaf_count);
 VERNON_DSL_CAPI void vernonCompilerDestroySpecializedKernel(VernonPythonSpecializedKernel *result);
 VERNON_DSL_CAPI VernonPythonSpecializedKernelView
 vernonCompilerGetSpecializedKernelView(const VernonPythonSpecializedKernel *result);
@@ -117,6 +118,8 @@ typedef struct VernonPythonHostObjectView {
 } VernonPythonHostObjectView;
 
 VERNON_DSL_CAPI VernonStringView vernonCompilerDefaultHostTriple(void);
+/* The CPU the "native" CPU processor compiles for: its name, a space, and its sorted features. */
+VERNON_DSL_CAPI VernonStringView vernonCompilerNativeCpu(void);
 VERNON_DSL_CAPI VernonPythonHostObject *vernonCompilerCompilePythonHost(VernonStringView ir, VernonStringView triple,
                                                                         VernonStringView cpu,
                                                                         VernonStringView features);

@@ -7,6 +7,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Vernon/IR/Vernon.h"
 #include "mlir/Dialect/Vernon/IR/VernonAttrs.h"
+#include "mlir/Dialect/Vernon/IR/VernonValueAbi.h"
 #include "mlir/IR/DialectRegistry.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/SymbolTable.h"
@@ -198,7 +199,7 @@ LogicalResult expandCpuSubgroups(func::FuncOp function, IRRewriter &rewriter, fu
 
 FailureOr<DenseMap<Value, CpuAllocation>> planCpuAllocations(SmallVectorImpl<WorkgroupAllocOp> &allocations) {
     constexpr uint64_t allocationAlignment = 16;
-    constexpr uint64_t storageLimit = 16 * 1024;
+    constexpr uint64_t storageLimit = kMaxWorkgroupStorageLimit;
     DenseMap<Value, CpuAllocation> result;
     uint64_t nextOffset = 0;
     for (auto [site, op] : llvm::enumerate(allocations)) {
@@ -232,7 +233,8 @@ FailureOr<DenseMap<Value, CpuAllocation>> planCpuAllocations(SmallVectorImpl<Wor
         }
         nextOffset = (nextOffset + allocationAlignment - 1) & ~(allocationAlignment - 1);
         if (nextOffset > storageLimit || totalBytes > storageLimit - nextOffset) {
-            op.emitError("combined CPU workgroup storage exceeds the portable 16 KiB limit");
+            op.emitError() << "combined CPU workgroup storage exceeds the CPU's " << storageLimit / 1024
+                           << " KiB limit";
             return failure();
         }
         nextOffset += totalBytes;

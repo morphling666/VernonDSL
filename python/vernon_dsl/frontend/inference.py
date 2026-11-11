@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import ast
-import copy
 import hashlib
 from collections.abc import Callable
 from dataclasses import replace
@@ -10,6 +9,7 @@ from ..diagnostics import copy_location, fix_missing_locations
 from ..language.ast_utils import (
     assigned_names,
     call_name,
+    clone_tree,
     decorator_name,
     dotted_name,
     rectangular_literal,
@@ -39,7 +39,7 @@ from ..shader_contracts import (
     texture_sampling_contract,
 )
 from ..struct_methods import method_tables
-from .abi import workgroup_physical_bytes
+from .abi import MAX_WORKGROUP_STORAGE, workgroup_physical_bytes
 from .activity import analyze_storage_activity
 from .model import (
     HOST_STORAGE_ELEMENTS,
@@ -183,10 +183,10 @@ def _annotation(value_type: ConcreteType) -> ast.expr:
             ctx=ast.Load(),
         )
     if value_type.kind == "tensor_view":
-        element, shape, access, _ = value_type.arguments
+        element, shape, access, address_space = value_type.arguments
         assert isinstance(element, ConcreteType)
         assert isinstance(shape, tuple)
-        return ast.Subscript(
+        annotation = ast.Subscript(
             value=ast.Name(id="TensorView", ctx=ast.Load()),
             slice=ast.Tuple(
                 elts=[
@@ -204,6 +204,9 @@ def _annotation(value_type: ConcreteType) -> ast.expr:
             ),
             ctx=ast.Load(),
         )
+        # Source spells no address space, so a helper specialized for workgroup storage keeps it on the node.
+        annotation._vernon_address_space = address_space
+        return annotation
     if value_type.kind == "texture":
         dimension, element, format_name, access = value_type.arguments
         assert isinstance(element, ConcreteType)
@@ -536,8 +539,22 @@ class _Inference:
                     if formal_index is None or formal_index >= len(call.args):
                         raise self.error(call, f"cannot bind effect owner '{effect.owner.name}'")
                     actual = call.args[formal_index]
+                    if (
+                        isinstance(actual, ast.Name)
+                        and actual.id not in caller_parameters
+                        and self._is_workgroup_storage(actual)
+                    ):
+                        mapped.append(
+                            (
+                                effect.owner.name,
+                                replace(effect, owner=StorageOwner(StorageOwnerKind.WORKGROUP_LOCAL, actual.id)),
+                            )
+                        )
+                        continue
                     if not isinstance(actual, ast.Name) or actual.id not in caller_parameters:
-                        raise self.error(actual, "effectful helper arguments must be TensorView parameters")
+                        raise self.error(
+                            actual, "effectful helper arguments must be TensorView parameters or workgroup storage"
+                        )
                     parameter = caller_parameters[actual.id]
                     if parameter.type.kind != "tensor_view":
                         raise self.error(actual, "effectful helper owner must bind to a TensorView parameter")
@@ -649,11 +666,16 @@ class _Inference:
         if effect.kind is StorageEffectKind.WRITE and parameter.access is AccessMode.READ:
             raise self.error(source, f"effect writes read-only TensorView '{parameter.name}'")
 
-    def _validate_call_aliases(
-        self,
-        call: ast.Call,
-        effects: list[tuple[str, StorageEffect]],
-    ) -> None:
+    def _is_workgroup_storage(self, expression: ast.expr) -> bool:
+        record = self.expression_records.get(id(expression))
+        value_type = record[1] if record is not None else None
+        return (
+            isinstance(value_type, ConcreteType)
+            and value_type.kind == "tensor_view"
+            and value_type.arguments[3] == "workgroup"
+        )
+
+    def _validate_call_aliases(self, call: ast.Call, effects: list[tuple[str, StorageEffect]]) -> None:
         for index, (left_formal, left) in enumerate(effects):
             for right_formal, right in effects[index + 1 :]:
                 if left_formal == right_formal or left.owner != right.owner:
@@ -2232,10 +2254,10 @@ class _Inference:
 
             shape_tuple = tuple(shape)
             footprint = workgroup_physical_bytes(element, shape_tuple, self.structs.__getitem__)
-            if footprint > 16 * 1024:
-                raise self.error(node, "combined workgroup storage exceeds the portable 16 KiB workgroup storage limit")
-            if self.workgroup_storage_bytes > 16 * 1024 - footprint:
-                raise self.error(node, "combined workgroup storage exceeds the portable 16 KiB workgroup storage limit")
+            if footprint > MAX_WORKGROUP_STORAGE or self.workgroup_storage_bytes > MAX_WORKGROUP_STORAGE - footprint:
+                raise self.error(
+                    node, "combined workgroup storage exceeds 64 KiB, the most workgroup storage any target allows"
+                )
             self.workgroup_storage_bytes += footprint
             return ConcreteType("tensor_view", "TensorView", (element, shape_tuple, "read_write", "workgroup"))
         if name in ATOMIC_OPERATION_NAMES:
@@ -2353,6 +2375,17 @@ class _Inference:
                     )
                 expected = self.parse_type(parameter.annotation)
                 if not can_convert(argument, expected):
+                    if (
+                        isinstance(argument, ConcreteType)
+                        and argument.kind == "tensor_view"
+                        and argument.arguments[3] == "workgroup"
+                        and expected.kind == "tensor_view"
+                    ):
+                        raise self.error(
+                            node,
+                            f"cannot pass workgroup storage to '{name}' parameter {parameter.arg!r}: an annotated "
+                            "TensorView parameter is device memory; leave the parameter unannotated",
+                        )
                     raise self.error(node, f"cannot pass {describe(argument)} as {expected.spelling}")
                 self._constrain_literal(source, expected)
             result = function.returns
@@ -2685,7 +2718,7 @@ class _Inference:
         digest = hashlib.sha256(
             repr((name, tuple(value.mlir for value in argument_types), self.enabled_features)).encode("utf-8")
         ).hexdigest()[:12]
-        clone = copy.deepcopy(function)
+        clone = clone_tree(function)
         clone.name = f"{name}__{digest}"
         clone._vernon_qualified_name = name
         clone.decorator_list = [ast.Name(id="func", ctx=ast.Load())]

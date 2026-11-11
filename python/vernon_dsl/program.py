@@ -460,7 +460,8 @@ class GraphicsCallTemplate:
     parameter_names: tuple[str, ...]
     parameters: tuple[KernelParameter, ...]
     specializations: tuple[SpecializationAssignment, ...]
-    implementations: tuple[tuple[str, str, str], ...]
+    # Per stage: its role, entry, MLIR and the pipeline parameters it declares.
+    implementations: tuple[tuple[str, str, str, tuple[str, ...]], ...]
     structs: tuple[tuple[str, tuple[Any, ...]], ...]
 
 
@@ -476,35 +477,24 @@ class ProgramTemplate:
         for captured in (op for op in capture.ops if not isinstance(op, CapturedAlloc)):
             if isinstance(captured, CapturedGraphicsCall):
                 parameters: dict[str, KernelParameter] = {}
-                implementations: list[tuple[str, str, str]] = []
+                implementations: list[tuple[str, str, str, tuple[str, ...]]] = []
                 structs: dict[str, tuple[Any, ...]] = {}
                 frontends = captured.pipeline._frontends(captured.specializations)
-                for stage_index, stage in enumerate(captured.pipeline._stages):
-                    function = stage.function
-                    frontend = frontends[stage_index]
-                    implementations.append((stage.kind, function.__name__, frontend.mlir))
+                for stage, frontend in zip(captured.pipeline._stages, frontends, strict=True):
+                    declared: list[str] = []
                     for struct_name, struct_fields in frontend.structs:
                         previous_fields = structs.get(struct_name)
                         if previous_fields is not None and previous_fields != struct_fields:
                             raise TypeError(f"graphics stages disagree on struct {struct_name!r}")
                         structs[struct_name] = struct_fields
-                    entry = next(
-                        (typed for typed in frontend.typed_functions if typed.source.name == function.__name__),
-                        None,
-                    )
-                    if entry is None:
-                        raise RuntimeError(f"compiled graphics stage {function.__name__!r} has no typed entry")
-                    for typed in entry.parameters:
-                        interface_kinds = {item.kind for item in typed.interface}
-                        if typed.builtin is not None or "implicit" in interface_kinds:
-                            continue
-                        if stage.kind == "fragment" and "varying" in interface_kinds:
-                            continue
+                    for typed in captured.pipeline._stage_parameters(stage, frontend):
                         previous = parameters.get(typed.name)
                         parameter = KernelParameter(typed.name, typed.access.value, False, False)
                         if previous is not None and previous.access != parameter.access:
                             raise TypeError(f"graphics stages disagree on access for parameter {typed.name!r}")
                         parameters[typed.name] = parameter
+                        declared.append(typed.name)
+                    implementations.append((stage.kind, stage.function.__name__, frontend.mlir, tuple(declared)))
                 parameter_names = tuple(captured.arguments)
                 if set(parameter_names) != set(parameters):
                     missing = set(parameters) - set(parameter_names)
@@ -921,17 +911,58 @@ def _reflect_module_parameter_types(module: Any) -> dict[str, Any]:
         else:
             constraints[name] = TypeExpr("TensorView", (dtype, merged_shape, access))
 
-    def resolve(expression: ast.expr, owner: Any, globals_: Mapping[str, Any]) -> Any:
+    def resolve(expression: ast.expr, owner: Any, scope: Mapping[str, Any]) -> Any:
+        """`self`, a loop target bound in `scope`, a global, or an attribute of one; None otherwise."""
         if isinstance(expression, ast.Name):
             if expression.id == "self":
                 return owner
-            return globals_.get(expression.id)
+            return scope.get(expression.id)
         if isinstance(expression, ast.Attribute):
-            base = resolve(expression.value, owner, globals_)
+            base = resolve(expression.value, owner, scope)
             return getattr(base, expression.attr, None) if base is not None else None
         return None
 
-    def call_specializations(call: ast.Call, owner: Any, globals_: Mapping[str, Any]) -> tuple[Any, ...] | None:
+    def bind(target: ast.expr, value: Any) -> dict[str, Any]:
+        if isinstance(target, ast.Name):
+            return {target.id: value}
+        if isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (tuple, list)):
+            if len(target.elts) == len(value):
+                pairs = zip(target.elts, value, strict=True)
+                return {name: bound for elt, item in pairs for name, bound in bind(elt, item).items()}
+        return {}
+
+    def call_scopes(
+        function_ast: ast.AST, owner: Any, function_scope: Mapping[str, Any]
+    ) -> list[tuple[ast.Call, Mapping]]:
+        """Each call with each scope it runs in: a call in `for target in <resolvable tuple or list>` runs once per
+        element, the target bound to it, so a loop over a Module attribute's launches reflects every launch."""
+        scoped: list[tuple[ast.Call, Mapping]] = []
+
+        def visit(node: ast.AST, scopes: list[Mapping]) -> None:
+            if isinstance(node, ast.For):
+                for scope in scopes:
+                    visit(node.iter, [scope])
+                inner = []
+                for scope in scopes:
+                    values = resolve(node.iter, owner, scope)
+                    if isinstance(values, (tuple, list)):
+                        inner.extend(ChainMap(bind(node.target, value), scope) for value in values)
+                    else:
+                        inner.append(scope)
+                for child in node.body:
+                    visit(child, inner)
+                for child in node.orelse:
+                    visit(child, scopes)
+                return
+            if isinstance(node, ast.Call):
+                scoped.extend((node, scope) for scope in scopes)
+            for child in ast.iter_child_nodes(node):
+                visit(child, scopes)
+
+        visit(function_ast, [function_scope])
+        return scoped
+
+    def call_specializations(call: ast.Call, owner: Any, scope: Mapping[str, Any]) -> tuple[Any, ...] | None:
         """The specializations a call passes, or None when they are not known before `forward` runs. The types are
         reflected to capture `forward`, so they cannot come from the captured calls."""
         from .types import Specialization, specialization_key
@@ -943,14 +974,14 @@ def _reflect_module_parameter_types(module: Any) -> dict[str, Any]:
             if any(key is None for key in keyword.value.keys):
                 return None
             values = {
-                resolve(key, owner, globals_): value.value
+                resolve(key, owner, scope): value.value
                 if isinstance(value, ast.Constant)
-                else resolve(value, owner, globals_)
+                else resolve(value, owner, scope)
                 for key, value in zip(keyword.value.keys, keyword.value.values, strict=True)
                 if key is not None
             }
         else:
-            values = resolve(keyword.value, owner, globals_)
+            values = resolve(keyword.value, owner, scope)
         if not isinstance(values, Mapping) or any(
             not isinstance(parameter, Specialization) or value is None for parameter, value in values.items()
         ):
@@ -1037,10 +1068,9 @@ def _reflect_module_parameter_types(module: Any) -> dict[str, Any]:
             cache[identity] = constraints
             return constraints
         parameters = set(definition.signature.parameters)
-        globals_ = function.__globals__
-        for call in (node for node in ast.walk(function_ast) if isinstance(node, ast.Call)):
-            target = resolve(call.func, owner, globals_)
-            specializations = call_specializations(call, owner, globals_)
+        for call, scope in call_scopes(function_ast, owner, function.__globals__):
+            target = resolve(call.func, owner, scope)
+            specializations = call_specializations(call, owner, scope)
             reflected = target_types(target, specializations) if specializations is not None else None
             if reflected is None:
                 continue
@@ -1658,6 +1688,7 @@ def _capture_recipes(
 
     inputs = tuple(capture.inputs.items())
     captured_allocations = tuple(enumerate(capture.allocs))
+    published: set[int] = set()
 
     def input_name(value: Any) -> str | None:
         return next((name for name, candidate in inputs if candidate is value), None)
@@ -1684,6 +1715,7 @@ def _capture_recipes(
                 source, key = "input", boundary_name
             elif allocation is not None:
                 source, key = "allocation", allocation
+                published.add(allocation)
             else:
                 raise TypeError(
                     "Module.forward() captured an unregistered Program buffer; "
@@ -1721,6 +1753,14 @@ def _capture_recipes(
             return _TreeRecipe("list", tuple(tree(member) for member in value))
         raise TypeError("Module output contains a value that cannot be reconstructed from Program IR")
 
+    output_recipe = tree(outputs)
+    # A Program's transients start as zeros or undefined; only a call creates the Storages it returns, so only those
+    # carry their values.
+    if any(alloc.kind == "from_values" and index not in published for index, alloc in captured_allocations):
+        raise TypeError(
+            "vd.storage.from_values() in Module.forward() is an initial value: a kernel updates it and forward() "
+            "returns it; pass a constant table as a forward argument or from Module state"
+        )
     allocation_specs = []
     for alloc in capture.allocs:
         like_source = None
@@ -1745,7 +1785,7 @@ def _capture_recipes(
             )
         )
     allocations = tuple(allocation_specs)
-    return allocations, tree(outputs)
+    return allocations, output_recipe
 
 
 def _primal_specialization(

@@ -391,11 +391,13 @@ struct LowerGpuSynchronizationPass final : PassWrapper<LowerGpuSynchronizationPa
         for (BarrierOp op : barriers) {
             rewriter.setInsertionPoint(op);
             if (spirvTarget && op.getScope() == "device") {
-                auto scope = spirv::ScopeAttr::get(root->getContext(), spirv::Scope::Device);
-                auto semantics = spirv::MemorySemanticsAttr::get(
-                    root->getContext(), spirv::MemorySemantics::UniformMemory | spirv::MemorySemantics::AcquireRelease);
-                spirv::MemoryBarrierOp::create(rewriter, op.getLoc(), scope, semantics);
-                rewriter.eraseOp(op);
+                // The workgroup's invocations synchronize, and the device memory they wrote before it, as well as
+                // their workgroup memory, is visible to them after it. CUDA's and the CPU's workgroup barrier
+                // already orders device memory within the workgroup.
+                auto workgroup = spirv::Scope::Workgroup;
+                auto semantics = spirv::MemorySemantics::AcquireRelease | spirv::MemorySemantics::WorkgroupMemory |
+                                 spirv::MemorySemantics::UniformMemory;
+                rewriter.replaceOpWithNewOp<spirv::ControlBarrierOp>(op, workgroup, workgroup, semantics);
             } else {
                 rewriter.replaceOpWithNewOp<gpu::BarrierOp>(op);
             }

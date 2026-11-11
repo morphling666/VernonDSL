@@ -287,7 +287,9 @@ A store carrying `distinct` (`vd.scatter`) skips the lemmas: the author's
 assertion that no two invocations store the same element replaces $\Phi$'s
 injectivity, so the store adds no unit grid axis and no unit workgroup. The
 barrier communication check treats it as unproven, so a cross-lane read of it
-after a workgroup barrier stays rejected.
+across workgroup barriers alone stays rejected. Across a `storage_barrier()`
+every read is accepted ([`../language/tensor_view.md`](../language/tensor_view.md)
+section 7).
 
 ## 7. What is not proved
 

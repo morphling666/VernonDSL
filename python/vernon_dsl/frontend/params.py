@@ -11,13 +11,12 @@ names never collide with user names, and lowering, reflection, and host binding 
 from __future__ import annotations
 
 import ast
-import copy
 import hashlib
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 from ..diagnostics import copy_location, fix_missing_locations
-from ..language.ast_utils import decorator_name, dotted_name
+from ..language.ast_utils import clone_tree, decorator_name, dotted_name
 from ..language.stage_registry import ENTRY_DECORATOR_STAGES, GRAPHICS_STAGES
 from ..struct_methods import method_tables
 
@@ -89,7 +88,7 @@ class _Flattener:
         self.functions = {node.name: node for node in module.body if isinstance(node, ast.FunctionDef)}
         self.signatures = {name: self._signature(function) for name, function in self.functions.items()}
         self.originals = {
-            name: copy.deepcopy(function)
+            name: clone_tree(function)
             for name, function in self.functions.items()
             if any(argument.annotation is None for argument in function.args.args)
         }
@@ -231,7 +230,7 @@ class _Flattener:
 
     @staticmethod
     def _leaf_annotation(annotation: ast.expr, stage: str | None) -> ast.expr:
-        annotation = copy.deepcopy(annotation)
+        annotation = clone_tree(annotation)
         if stage not in GRAPHICS_STAGES or _head(annotation) in _RESOURCE_CONSTRUCTORS | {"Annotated"}:
             return annotation
         uniform = ast.Call(func=ast.Name(id="uniform", ctx=ast.Load()), args=[], keywords=[])
@@ -247,7 +246,7 @@ class _Flattener:
         if existing is not None:
             return existing, None
         digest = hashlib.sha256(repr(key).encode("utf-8")).hexdigest()[:12]
-        clone = copy.deepcopy(self.originals[name])
+        clone = clone_tree(self.originals[name])
         clone.name = f"{name}__{digest}"
         clone._vernon_qualified_name = name
         clone.decorator_list = [ast.Name(id="func", ctx=ast.Load())]
@@ -257,7 +256,7 @@ class _Flattener:
         self.functions[clone.name] = clone
         self.signatures[clone.name] = self._signature(clone)
         if not all(self.signatures[clone.name].annotated):
-            self.originals[clone.name] = copy.deepcopy(clone)
+            self.originals[clone.name] = clone_tree(clone)
         self.module.body.append(clone)
         return clone.name, clone
 

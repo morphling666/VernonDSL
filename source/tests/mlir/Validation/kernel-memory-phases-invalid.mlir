@@ -1,6 +1,6 @@
 // RUN: %not %vernon-opt --vernon-validate %s 2>&1 | %FileCheck %s
 //
-// CHECK-COUNT-2: device TensorView write followed by a workgroup barrier and cross-lane or unproven read
+// CHECK-COUNT-2: device TensorView write followed by a workgroup barrier and a cross-lane or unproven read
 
 module attributes {vernon.compiler_contract_version = 1 : i64, vernon.program_version = 2 : i64} {
   func.func @cross_lane_device_epoch(

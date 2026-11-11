@@ -1091,7 +1091,7 @@ WORKGROUP_INVALID_CASES: Final = (
     _invalid_source(
         "LANG-WORKGROUP-001",
         "physical-limit",
-        "aggregate workgroup_storage over 16 KiB",
+        "aggregate workgroup_storage over 64 KiB",
         "from vernon_dsl import *\n"
         "@struct\n"
         "class Tiny:\n"
@@ -1100,8 +1100,8 @@ WORKGROUP_INVALID_CASES: Final = (
         "    third: bool\n"
         "@kernel\n"
         "def main() -> None:\n"
-        "    values = workgroup_storage(Tiny, shape=(5458,))\n",
-        "portable 16 KiB workgroup storage limit",
+        "    values = workgroup_storage(Tiny, shape=(21846,))\n",
+        "64 KiB, the most workgroup storage any target allows",
         valid_regions=frozenset({"compute"}),
         invalid_regions=frozenset({"vertex", "fragment", "func"}),
         capabilities=frozenset({"compute", "workgroup_memory"}),
@@ -1109,14 +1109,14 @@ WORKGROUP_INVALID_CASES: Final = (
     _invalid_source(
         "LANG-WORKGROUP-001",
         "combined-physical-limit",
-        "combined workgroup_storage over 16 KiB",
+        "combined workgroup_storage over 64 KiB",
         "from vernon_dsl import *\n"
         "@kernel\n"
         "def main(flag: bool) -> None:\n"
-        "    first = workgroup_storage(i32, shape=(2049,))\n"
+        "    first = workgroup_storage(i32, shape=(8193,))\n"
         "    if flag:\n"
-        "        second = workgroup_storage(i32, shape=(2049,))\n",
-        "portable 16 KiB workgroup storage limit",
+        "        second = workgroup_storage(i32, shape=(8193,))\n",
+        "64 KiB, the most workgroup storage any target allows",
         valid_regions=frozenset({"compute"}),
         invalid_regions=frozenset({"vertex", "fragment", "func"}),
         capabilities=frozenset({"compute", "workgroup_memory"}),
@@ -1579,6 +1579,35 @@ class Copy(vd.Module):
         return output
 
 asset = vd.program_asset(id="module/copy", program=Copy())
+""",
+        valid_regions=frozenset({"compute"}),
+        capabilities=frozenset({"compute"}),
+    ),
+    _valid_source(
+        "LANG-PROGRAM-002",
+        "captured-table",
+        "a Tensor kernel argument from Module state",
+        """
+import vernon_dsl as vd
+
+@vd.kernel
+def offset(source: vd.TensorView[vd.f32, (3,), vd.read],
+           output: vd.TensorView[vd.f32, (3,), vd.write],
+           table: vd.Tensor[vd.f32, (3,)]) -> None:
+    for i in vd.static(range(3)):
+        output[i] = source[i] + table[i]
+
+class Offset(vd.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.table = (1.0, 2.0, 3.0)
+
+    def forward(self, source: vd.TensorStorage) -> vd.TensorStorage:
+        output = vd.storage.zeros_like(source)
+        offset(source, output, self.table, grid=(1, 1, 1))
+        return output
+
+asset = vd.program_asset(id="module/offset", program=Offset())
 """,
         valid_regions=frozenset({"compute"}),
         capabilities=frozenset({"compute"}),
@@ -3075,7 +3104,7 @@ ADDITIONAL_FRONTEND_IR_SOURCE_CASES: Final = (
     _valid_source(
         "LANG-BARRIER-001",
         "compute-barriers",
-        "workgroup_barrier() and device_barrier()",
+        "workgroup_barrier() and storage_barrier()",
         "from vernon_dsl import *\n@kernel\ndef main() -> None:\n    workgroup_barrier()\n    storage_barrier()\n",
         valid_regions=frozenset({"compute"}),
         capabilities=frozenset({"compute", "workgroup_memory"}),

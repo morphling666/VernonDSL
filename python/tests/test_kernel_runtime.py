@@ -736,6 +736,43 @@ def workgroup_atomic_lanes(
     output[group * 4 + lane] = previous
 
 
+SPECIALIZED_LANES = vd.specialization("SPECIALIZED_LANES", vd.i32)
+
+
+@vd.kernel(workgroup_size=(SPECIALIZED_LANES, 1, 1))
+def reversed_within_workgroup(
+    output: vd.TensorView[vd.i32, (vd.dyn,), vd.write],
+    lane_id: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("local_invocation_id")],
+    group_id: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("workgroup_id")],
+) -> None:
+    """Each lane writes the lane opposite it in its workgroup, through storage of one entry per lane."""
+    shared = vd.workgroup_storage(vd.i32, shape=(SPECIALIZED_LANES,))
+    lane = vd.i32(lane_id[0])
+    shared[lane] = lane
+    vd.workgroup_barrier()
+    output[vd.i32(group_id[0]) * SPECIALIZED_LANES + lane] = shared[SPECIALIZED_LANES - 1 - lane]
+
+
+DECORATOR_LANES = vd.specialization("DECORATOR_LANES", vd.u32)
+
+
+@vd.kernel(workgroup_size=(DECORATOR_LANES, 1, 1))
+def group_of_each_invocation(
+    output: vd.TensorView[vd.i32, (vd.dyn,), vd.write],
+    gid: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("global_invocation_id")],
+    group_id: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("workgroup_id")],
+) -> None:
+    output[gid[0]] = vd.i32(group_id[0])
+
+
+class ReversedAtTwoWidths(vd.Module):
+    def forward(
+        self, narrow: vd.TensorView[vd.i32, (vd.dyn,), vd.write], wide: vd.TensorView[vd.i32, (vd.dyn,), vd.write]
+    ) -> None:
+        reversed_within_workgroup(narrow, grid=(4, 1, 1), specializations={SPECIALIZED_LANES: 4})
+        reversed_within_workgroup(wide, grid=(2, 1, 1), specializations={SPECIALIZED_LANES: 8})
+
+
 @vd.kernel(workgroup_size=(4, 1, 1))
 def workgroup_uniform_chunks(
     totals: vd.TensorView[vd.i32, (vd.dyn,), vd.read],
@@ -759,6 +796,84 @@ def workgroup_uniform_chunks(
         done = vd.workgroup_uniform(done + shared[1])
         vd.workgroup_barrier()
     output[group * 4 + lane] = shared[0]
+
+
+@vd.func
+def stage_lane(values, lane, value):
+    values[lane] = value
+
+
+@vd.func
+def total_of(values):
+    total = 0
+    for index in range(4):
+        total += values[index]
+    return total
+
+
+@vd.func
+def forwarded_total(values):
+    return total_of(values)
+
+
+@vd.func
+def annotated_stage(values: vd.TensorView[vd.i32, (4,), vd.read_write], lane: vd.i32) -> None:
+    values[lane] = lane
+
+
+@vd.func
+def rounds_for(total: vd.i32) -> vd.i32:
+    return total // 2 + 1
+
+
+@vd.kernel(workgroup_size=(4, 1, 1))
+def workgroup_storage_through_helpers(
+    totals: vd.TensorView[vd.i32, (vd.dyn,), vd.read],
+    output: vd.TensorView[vd.i32, (vd.dyn,), vd.write],
+    lane_id: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("local_invocation_id")],
+    group_id: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("workgroup_id")],
+) -> None:
+    shared = vd.workgroup_storage(vd.i32, shape=(4,))
+    lane = vd.i32(lane_id[0])
+    group = vd.i32(group_id[0])
+    stage_lane(shared, lane, lane + 10 * group)
+    vd.workgroup_barrier()
+    total = forwarded_total(shared)
+    rounds = 0
+    for _ in range(rounds_for(vd.workgroup_uniform(totals[group]))):
+        vd.workgroup_barrier()
+        rounds += 1
+    output[group * 4 + lane] = total + 100 * rounds
+
+
+@vd.kernel(workgroup_size=(64, 1, 1))
+def device_rounds_across_lanes(
+    scratch: vd.TensorView[vd.i32, (vd.dyn,), vd.read_write],
+    output: vd.TensorView[vd.i32, (vd.dyn,), vd.write],
+    gid: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("global_invocation_id")],
+    lane_id: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("local_invocation_id")],
+    group_id: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("workgroup_id")],
+) -> None:
+    index = gid[0]
+    neighbor = group_id[0] * 64 + (lane_id[0] + 1) % 64
+    value = vd.i32(index)
+    for _ in range(8):
+        scratch[index] = value
+        vd.storage_barrier()
+        value = value + scratch[neighbor]
+        vd.storage_barrier()
+    output[index] = value
+
+
+@vd.kernel(workgroup_size=(4, 1, 1))
+def workgroup_storage_to_annotated_helper(
+    output: vd.TensorView[vd.i32, (vd.dyn,), vd.write],
+    lane_id: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("local_invocation_id")],
+) -> None:
+    shared = vd.workgroup_storage(vd.i32, shape=(4,))
+    lane = vd.i32(lane_id[0])
+    annotated_stage(shared, lane)
+    output[lane] = lane
 
 
 @vd.kernel(workgroup_size=(4, 1, 1))
@@ -1021,6 +1136,56 @@ class KernelTensorRuntimeTests(unittest.TestCase):
             previous = np.sort(result[group * 4 : group * 4 + 4])
             np.testing.assert_array_equal(previous, np.arange(base, base + 4, dtype=np.int32))
             self.assertEqual(result[8 + group], base + 4)
+
+    @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
+    def test_a_specialization_sets_the_workgroup_size(self, backend: BackendRow) -> None:
+        narrow = vd.storage.zeros(dtype=vd.i32, shape=(16,))
+        wide = vd.storage.zeros(dtype=vd.i32, shape=(16,))
+        reversed_within_workgroup(narrow, grid=(4, 1, 1), specializations={SPECIALIZED_LANES: 4})
+        np.testing.assert_array_equal(narrow.to_numpy(), np.tile(np.arange(3, -1, -1, dtype=np.int32), 4))
+        narrow = vd.storage.zeros(dtype=vd.i32, shape=(16,))
+        ReversedAtTwoWidths()(narrow, wide)
+        np.testing.assert_array_equal(narrow.to_numpy(), np.tile(np.arange(3, -1, -1, dtype=np.int32), 4))
+        np.testing.assert_array_equal(wide.to_numpy(), np.tile(np.arange(7, -1, -1, dtype=np.int32), 2))
+
+    @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
+    def test_a_specialization_only_the_decorator_names_sets_the_workgroup_size(self, backend: BackendRow) -> None:
+        for lanes, groups in ((4, 2), (2, 4)):
+            output = vd.storage.zeros(dtype=vd.i32, shape=(8,))
+            group_of_each_invocation(output, grid=(groups, 1, 1), specializations={DECORATOR_LANES: lanes})
+            np.testing.assert_array_equal(output.to_numpy(), np.repeat(np.arange(groups, dtype=np.int32), lanes))
+
+    def test_a_workgroup_size_specialization_needs_its_value(self) -> None:
+        vd.init(arch=vd.cpu)
+        with self.assertRaisesRegex(ValueError, "workgroup size from specialization 'SPECIALIZED_LANES'"):
+            reversed_within_workgroup(vd.storage.zeros(dtype=vd.i32, shape=(4,)), grid=(1, 1, 1))
+        with self.assertRaisesRegex(ValueError, "positive integers or integer specializations"):
+            vd.kernel(workgroup_size=(vd.specialization("FLOAT_LANES", vd.f32), 1, 1))(
+                reversed_within_workgroup._function
+            )
+
+    @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
+    def test_helpers_take_workgroup_storage_and_bound_barrier_loops(self, backend: BackendRow) -> None:
+        totals = vd.storage.from_numpy(np.array((7, 0, 9), dtype=np.int32))
+        output = vd.storage.zeros(dtype=vd.i32, shape=(12,))
+        workgroup_storage_through_helpers(totals, output, grid=(3, 1, 1))
+        expected = [6 + 40 * group + 100 * (total // 2 + 1) for group, total in enumerate((7, 0, 9))]
+        np.testing.assert_array_equal(output.to_numpy(), np.repeat(np.array(expected, dtype=np.int32), 4))
+
+    @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
+    def test_a_storage_barrier_shows_lanes_the_workgroups_device_writes(self, backend: BackendRow) -> None:
+        scratch = vd.storage.zeros(dtype=vd.i32, shape=(192,))
+        output = vd.storage.zeros(dtype=vd.i32, shape=(192,))
+        device_rounds_across_lanes(scratch, output, grid=(3, 1, 1))
+        expected = np.arange(192, dtype=np.int32).reshape(3, 64)
+        for _ in range(8):
+            expected = expected + np.roll(expected, -1, axis=1)
+        np.testing.assert_array_equal(output.to_numpy(), expected.reshape(-1))
+
+    def test_an_annotated_tensor_view_parameter_refuses_workgroup_storage(self) -> None:
+        vd.init(arch=vd.cpu)
+        with self.assertRaisesRegex(Exception, "an annotated TensorView parameter is device memory"):
+            workgroup_storage_to_annotated_helper(vd.storage.zeros(dtype=vd.i32, shape=(4,)), grid=(1, 1, 1))
 
     @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
     def test_aggregate_workgroup_backend_parity(self, backend: BackendRow) -> None:

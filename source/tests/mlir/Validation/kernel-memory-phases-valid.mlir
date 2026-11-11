@@ -89,4 +89,69 @@ module attributes {vernon.compiler_contract_version = 1 : i64, vernon.program_ve
         : (!vernon.tensor_view<f32, [-1, -1, -1], "read_write", "device">, index, index, index) -> f32
     return
   }
+
+  // A device-scope barrier makes the workgroup's device writes visible to all its lanes, so the read may cross lanes.
+  func.func @cross_lane_device_epoch_storage_barrier(
+      %scratch: !vernon.tensor_view<f32, [-1, -1, -1], "read_write", "device"> {
+        vernon.interface = "resource", vernon.set = 0 : i64, vernon.binding = 0 : i64
+      },
+      %gid: tensor<3xi32> {
+        vernon.interface = "input", vernon.builtin = "global_invocation_id"
+      }) attributes {
+        vernon.entry, vernon.stage = "compute",
+        vernon.workgroup_size = array<i32: 8, 1, 1>
+      } {
+    %zero = arith.constant 0 : index
+    %one = arith.constant 1 : index
+    %two = arith.constant 2 : index
+    %eight = arith.constant 8 : index
+    %gx_i32 = tensor.extract %gid[%zero] : tensor<3xi32>
+    %gy_i32 = tensor.extract %gid[%one] : tensor<3xi32>
+    %gz_i32 = tensor.extract %gid[%two] : tensor<3xi32>
+    %gx = arith.index_cast %gx_i32 : i32 to index
+    %gy = arith.index_cast %gy_i32 : i32 to index
+    %gz = arith.index_cast %gz_i32 : i32 to index
+    %value = arith.constant 1.0 : f32
+    "vernon.store"(%value, %scratch, %gx, %gy, %gz)
+        : (f32, !vernon.tensor_view<f32, [-1, -1, -1], "read_write", "device">, index, index, index) -> ()
+    "vernon.barrier"() {ordering = "acquire_release", scope = "device"} : () -> ()
+    %next = arith.addi %gx, %one : index
+    %neighbor = arith.remui %next, %eight : index
+    %loaded = "vernon.load"(%scratch, %neighbor, %gy, %gz)
+        : (!vernon.tensor_view<f32, [-1, -1, -1], "read_write", "device">, index, index, index) -> f32
+    return
+  }
+
+  func.func @store_shared(%shared: !vernon.tensor_view<i32, [8], "read_write", "workgroup">, %lane: index) {
+    %value = arith.index_cast %lane : index to i32
+    "vernon.store"(%value, %shared, %lane) : (i32, !vernon.tensor_view<i32, [8], "read_write", "workgroup">, index) -> ()
+    return
+  }
+
+  func.func @load_shared(%shared: !vernon.tensor_view<i32, [8], "read_write", "workgroup">, %lane: index) -> i32 {
+    %value = "vernon.load"(%shared, %lane) : (!vernon.tensor_view<i32, [8], "read_write", "workgroup">, index) -> i32
+    return %value : i32
+  }
+
+  func.func @workgroup_storage_through_helpers(
+      %lid: tensor<3xi32> {
+        vernon.interface = "input", vernon.builtin = "local_invocation_id"
+      }) attributes {
+        vernon.entry, vernon.stage = "compute",
+        vernon.workgroup_size = array<i32: 8, 1, 1>
+      } {
+    %zero = arith.constant 0 : index
+    %one = arith.constant 1 : index
+    %eight = arith.constant 8 : index
+    %shared = "vernon.workgroup_alloc"() : () -> !vernon.tensor_view<i32, [8], "read_write", "workgroup">
+    %lane_i32 = tensor.extract %lid[%zero] : tensor<3xi32>
+    %lane = arith.index_cast %lane_i32 : i32 to index
+    func.call @store_shared(%shared, %lane) : (!vernon.tensor_view<i32, [8], "read_write", "workgroup">, index) -> ()
+    "vernon.barrier"() {ordering = "acquire_release", scope = "workgroup"} : () -> ()
+    %next = arith.addi %lane, %one : index
+    %neighbor = arith.remui %next, %eight : index
+    %loaded = func.call @load_shared(%shared, %neighbor)
+        : (!vernon.tensor_view<i32, [8], "read_write", "workgroup">, index) -> i32
+    return
+  }
 }

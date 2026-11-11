@@ -66,6 +66,68 @@ class DeviceLibraryTest(unittest.TestCase):
         np.testing.assert_array_equal(sorted_values.to_numpy()[count:], np.arange(count, capacity))
 
     @backend_matrix_test(COMPUTE)
+    def test_a_sort_that_fits_one_workgroup_is_stable_and_pads_past_the_count(self, backend: BackendRow) -> None:
+        rng = np.random.default_rng(15)
+        for capacity, count in ((lib.BLOCK, lib.BLOCK - 70), (300, 300), (77, 0)):
+            with self.subTest(capacity=capacity, count=count):
+                keys = rng.integers(0, 1 << 32, capacity, dtype=np.uint32)
+                keys[: count // 2] = rng.integers(0, 9, count // 2, dtype=np.uint32)
+                sorted_keys = vd.storage.zeros(dtype=vd.u32, shape=(capacity,))
+                sorted_values = vd.storage.zeros(dtype=vd.u32, shape=(capacity,))
+                lib.RadixSort(capacity)(
+                    _storage(keys),
+                    _storage(np.arange(capacity, dtype=np.uint32) + 5),
+                    sorted_keys,
+                    sorted_values,
+                    np.uint32(count),
+                )
+                order = np.argsort(keys[:count], kind="stable")
+                np.testing.assert_array_equal(sorted_keys.to_numpy()[:count], keys[:count][order])
+                np.testing.assert_array_equal(sorted_values.to_numpy()[:count], order + 5)
+                np.testing.assert_array_equal(sorted_keys.to_numpy()[count:], np.full(capacity - count, 0xFFFFFFFF))
+                np.testing.assert_array_equal(sorted_values.to_numpy()[count:], np.arange(count, capacity))
+
+    @backend_matrix_test(COMPUTE)
+    def test_a_serial_sort_matches_the_parallel_one(self, backend: BackendRow) -> None:
+        rng = np.random.default_rng(16)
+        capacity = 2 * lib.BLOCK + 37
+        # One, two, three and four passes of eight bits, so the last lands in the output from either side.
+        for key_bits in (8, 12, 20, 32):
+            for count in (capacity - 60, 0):
+                with self.subTest(key_bits=key_bits, count=count):
+                    keys = rng.integers(0, 1 << key_bits, capacity, dtype=np.uint64).astype(np.uint32)
+                    keys[: count // 3] = rng.integers(0, 5, count // 3, dtype=np.uint32)
+                    values = np.arange(capacity, dtype=np.uint32) + 3
+                    found = []
+                    for serial in (False, True):
+                        sorted_keys = vd.storage.zeros(dtype=vd.u32, shape=(capacity,))
+                        sorted_values = vd.storage.zeros(dtype=vd.u32, shape=(capacity,))
+                        sort = lib.RadixSort(capacity, key_bits, serial=serial)
+                        sort(_storage(keys), _storage(values), sorted_keys, sorted_values, np.uint32(count))
+                        found.append((sorted_keys.to_numpy(), sorted_values.to_numpy()))
+                    self.assertEqual(lib.RadixSort(capacity, key_bits, serial=True).passes, -(-key_bits // 8))
+                    for parallel, serial in zip(found[0], found[1], strict=True):
+                        np.testing.assert_array_equal(serial, parallel)
+        sort = lib.CountedRadixSort(capacity, key_bits=12, serial=True)
+        for count in (capacity - 5, lib.BLOCK + 9, 0):
+            with self.subTest(counted=count):
+                keys = rng.integers(0, 1 << 12, capacity, dtype=np.uint32)
+                sorted_keys = vd.storage.from_numpy(np.full(capacity, 7, dtype=np.uint32))
+                sorted_values = vd.storage.from_numpy(np.full(capacity, 9, dtype=np.uint32))
+                sort(
+                    _storage(keys),
+                    _storage(np.arange(capacity, dtype=np.uint32)),
+                    sorted_keys,
+                    sorted_values,
+                    _storage(np.array([count], dtype=np.uint32)),
+                )
+                order = np.argsort(keys[:count], kind="stable")
+                np.testing.assert_array_equal(sorted_keys.to_numpy()[:count], keys[:count][order])
+                np.testing.assert_array_equal(sorted_values.to_numpy()[:count], order)
+                np.testing.assert_array_equal(sorted_keys.to_numpy()[count:], np.full(capacity - count, 7))
+                np.testing.assert_array_equal(sorted_values.to_numpy()[count:], np.full(capacity - count, 9))
+
+    @backend_matrix_test(COMPUTE)
     def test_a_sort_leaves_storage_past_its_capacity_untouched(self, backend: BackendRow) -> None:
         capacity = lib.BLOCK + 40
         extra = 300
@@ -85,6 +147,30 @@ class DeviceLibraryTest(unittest.TestCase):
         np.testing.assert_array_equal(sorted_values.to_numpy()[capacity:], np.full(extra, 9))
 
     @backend_matrix_test(COMPUTE)
+    def test_a_counted_sort_sorts_its_device_count_and_nothing_past_it(self, backend: BackendRow) -> None:
+        capacity = 6 * lib.BLOCK + 21
+        sort = lib.CountedRadixSort(capacity, key_bits=12)
+        rng = np.random.default_rng(14)
+        # The longer count first, so the shorter one's sort runs over the digit counts the longer one left.
+        for count in (capacity - 5, 2 * lib.BLOCK + 9, 0):
+            with self.subTest(count=count):
+                keys = rng.integers(0, 1 << 12, capacity, dtype=np.uint32)
+                sorted_keys = vd.storage.from_numpy(np.full(capacity, 7, dtype=np.uint32))
+                sorted_values = vd.storage.from_numpy(np.full(capacity, 9, dtype=np.uint32))
+                sort(
+                    _storage(keys),
+                    _storage(np.arange(capacity, dtype=np.uint32)),
+                    sorted_keys,
+                    sorted_values,
+                    _storage(np.array([count], dtype=np.uint32)),
+                )
+                order = np.argsort(keys[:count], kind="stable")
+                np.testing.assert_array_equal(sorted_keys.to_numpy()[:count], keys[:count][order])
+                np.testing.assert_array_equal(sorted_values.to_numpy()[:count], order)
+                np.testing.assert_array_equal(sorted_keys.to_numpy()[count:], np.full(capacity - count, 7))
+                np.testing.assert_array_equal(sorted_values.to_numpy()[count:], np.full(capacity - count, 9))
+
+    @backend_matrix_test(COMPUTE)
     def test_a_short_key_sort_takes_fewer_passes(self, backend: BackendRow) -> None:
         capacity = 2 * lib.BLOCK
         keys = np.random.default_rng(5).integers(0, 1 << 10, capacity, dtype=np.uint32)
@@ -100,6 +186,52 @@ class DeviceLibraryTest(unittest.TestCase):
             np.uint32(capacity),
         )
         np.testing.assert_array_equal(sorted_values.to_numpy(), np.argsort(keys, kind="stable"))
+
+    @backend_matrix_test(COMPUTE)
+    def test_every_sort_orders_by_the_low_key_bits_alone(self, backend: BackendRow) -> None:
+        rng = np.random.default_rng(17)
+        # Neither 13 nor 6 bits fill a whole pass of the parallel or the serial sort; 300 positions fit one block.
+        for key_bits in (13, 6):
+            for capacity in (300, 2 * lib.BLOCK + 37):
+                for serial in (False, True):
+                    with self.subTest(key_bits=key_bits, capacity=capacity, serial=serial):
+                        count = capacity - 11
+                        keys = rng.integers(0, 1 << 32, capacity, dtype=np.uint64).astype(np.uint32)
+                        sorted_keys = vd.storage.zeros(dtype=vd.u32, shape=(capacity,))
+                        sorted_values = vd.storage.zeros(dtype=vd.u32, shape=(capacity,))
+                        lib.RadixSort(capacity, key_bits, serial=serial)(
+                            _storage(keys),
+                            _storage(np.arange(capacity, dtype=np.uint32)),
+                            sorted_keys,
+                            sorted_values,
+                            np.uint32(count),
+                        )
+                        order = np.argsort(keys[:count] & ((1 << key_bits) - 1), kind="stable")
+                        np.testing.assert_array_equal(sorted_values.to_numpy()[:count], order)
+                        np.testing.assert_array_equal(sorted_keys.to_numpy()[:count], keys[:count][order])
+                        np.testing.assert_array_equal(sorted_values.to_numpy()[count:], np.arange(count, capacity))
+
+    @backend_matrix_test(COMPUTE)
+    def test_a_counted_sort_takes_a_device_count_past_its_capacity_as_the_capacity(self, backend: BackendRow) -> None:
+        capacity = 2 * lib.BLOCK + 21
+        extra = lib.BLOCK
+        keys = np.random.default_rng(18).integers(0, 1 << 12, capacity + extra, dtype=np.uint32)
+        order = np.argsort(keys[:capacity], kind="stable")
+        for serial in (False, True):
+            with self.subTest(serial=serial):
+                sorted_keys = vd.storage.from_numpy(np.full(capacity + extra, 7, dtype=np.uint32))
+                sorted_values = vd.storage.from_numpy(np.full(capacity + extra, 9, dtype=np.uint32))
+                lib.CountedRadixSort(capacity, key_bits=12, serial=serial)(
+                    _storage(keys),
+                    _storage(np.arange(capacity + extra, dtype=np.uint32)),
+                    sorted_keys,
+                    sorted_values,
+                    _storage(np.array([capacity + extra], dtype=np.uint32)),
+                )
+                np.testing.assert_array_equal(sorted_values.to_numpy()[:capacity], order)
+                np.testing.assert_array_equal(sorted_keys.to_numpy()[:capacity], keys[:capacity][order])
+                np.testing.assert_array_equal(sorted_keys.to_numpy()[capacity:], np.full(extra, 7))
+                np.testing.assert_array_equal(sorted_values.to_numpy()[capacity:], np.full(extra, 9))
 
     @backend_matrix_test(COMPUTE)
     def test_a_one_pass_sort_leaves_its_spare_buffers_unused(self, backend: BackendRow) -> None:

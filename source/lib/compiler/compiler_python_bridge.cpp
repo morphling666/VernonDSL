@@ -15,6 +15,7 @@
 #include "mlir/Parser/Parser.h"
 #include "mlir/Pass/PassManager.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/TargetParser/Host.h"
 
 #include <algorithm>
 #include <memory>
@@ -430,13 +431,12 @@ VernonPythonStructuredVjpView vernonCompilerGetPythonStructuredVjpView(const Ver
             result->wholeDispatchRetentionPermitted ? 1u : 0u};
 }
 
-VernonPythonSpecializedKernel *
-vernonCompilerSpecializeKernelHostConstants(VernonStringView module, VernonStringView entry,
-                                            const VernonStringView *names, const int32_t *kinds,
-                                            const int64_t *integers, const double *floats, size_t count) {
+VernonPythonSpecializedKernel *vernonCompilerSpecializeKernelHostConstants(
+    VernonStringView module, VernonStringView entry, const VernonStringView *names, const size_t *leafCounts,
+    size_t count, const int32_t *kinds, const int64_t *integers, const double *floats, size_t leafCount) {
     auto result = std::make_unique<VernonPythonSpecializedKernel>();
     if ((!module.data && module.size != 0) || (!entry.data && entry.size != 0) ||
-        (count != 0 && (!names || !kinds || !integers || !floats))) {
+        (count != 0 && (!names || !leafCounts)) || (leafCount != 0 && (!kinds || !integers || !floats))) {
         result->status = VERNON_STATUS_INVALID_ARGUMENT;
         result->diagnostics = "kernel host-constant specialization requires a module, entry, and constant arrays";
         return result.release();
@@ -468,35 +468,47 @@ vernonCompilerSpecializeKernelHostConstants(VernonStringView module, VernonStrin
         result->diagnostics = "kernel host-constant specialization entry was not found";
         return result.release();
     }
+    using Leaf = mlir::vernon::KernelHostConstantLeaf;
     std::vector<mlir::vernon::KernelHostConstant> constants;
     constants.reserve(count);
+    size_t next = 0;
     for (size_t index = 0; index < count; ++index) {
-        if (!names[index].data && names[index].size != 0) {
+        if ((!names[index].data && names[index].size != 0) || leafCounts[index] > leafCount - next) {
             result->status = VERNON_STATUS_INVALID_ARGUMENT;
-            result->diagnostics = "kernel host constant name is invalid";
+            result->diagnostics = "kernel host constant name or leaf count is invalid";
             return result.release();
         }
         mlir::vernon::KernelHostConstant constant;
         constant.name.assign(names[index].data, names[index].size);
-        switch (kinds[index]) {
-        case 0:
-            constant.kind = mlir::vernon::KernelHostConstant::Kind::Integer;
-            constant.integer = integers[index];
-            break;
-        case 1:
-            constant.kind = mlir::vernon::KernelHostConstant::Kind::Float;
-            constant.floating = floats[index];
-            break;
-        case 2:
-            constant.kind = mlir::vernon::KernelHostConstant::Kind::Boolean;
-            constant.boolean = integers[index] != 0;
-            break;
-        default:
-            result->status = VERNON_STATUS_INVALID_ARGUMENT;
-            result->diagnostics = "kernel host constant kind is invalid";
-            return result.release();
+        constant.leaves.reserve(leafCounts[index]);
+        for (size_t end = next + leafCounts[index]; next < end; ++next) {
+            Leaf leaf;
+            switch (kinds[next]) {
+            case 0:
+                leaf.kind = Leaf::Kind::Integer;
+                leaf.integer = integers[next];
+                break;
+            case 1:
+                leaf.kind = Leaf::Kind::Float;
+                leaf.floating = floats[next];
+                break;
+            case 2:
+                leaf.kind = Leaf::Kind::Boolean;
+                leaf.boolean = integers[next] != 0;
+                break;
+            default:
+                result->status = VERNON_STATUS_INVALID_ARGUMENT;
+                result->diagnostics = "kernel host constant leaf kind is invalid";
+                return result.release();
+            }
+            constant.leaves.push_back(leaf);
         }
         constants.push_back(std::move(constant));
+    }
+    if (next != leafCount) {
+        result->status = VERNON_STATUS_INVALID_ARGUMENT;
+        result->diagnostics = "kernel host constant leaf counts do not cover the leaves";
+        return result.release();
     }
     if (mlir::failed(mlir::vernon::specializeKernelHostConstants(function, constants))) {
         result->status = VERNON_STATUS_VERIFICATION_ERROR;
@@ -528,6 +540,11 @@ VernonPythonSpecializedKernelView vernonCompilerGetSpecializedKernelView(const V
 VernonStringView vernonCompilerDefaultHostTriple(void) {
     static const std::string triple = vernon::compiler::defaultHostTriple();
     return viewOf(triple);
+}
+
+VernonStringView vernonCompilerNativeCpu(void) {
+    static const std::string cpu = llvm::sys::getHostCPUName().str() + " " + vernon::compiler::hostCpuFeatures();
+    return viewOf(cpu);
 }
 
 VernonPythonHostObject *vernonCompilerCompilePythonHost(VernonStringView ir, VernonStringView triple,

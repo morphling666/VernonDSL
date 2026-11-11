@@ -7,7 +7,7 @@ CUDA and faster than numpy's batched Cholesky on the CPU backend.
 
 ## Provenance
 
-- Source: VernonDSL `44c80d5` plus the uncommitted local-value change set
+- Source: the VernonDSL working tree that became `516b480`
   (`VernonPromoteLocalTensors`, `tensor.insert` lowering of `.at`, `vd.static`,
   sub-tensor values, device `vd.tensor.zeros`/`full`/`eye`).
 - Command: `python benchmarks/batched_cholesky.py cpu cuda vulkan directx`

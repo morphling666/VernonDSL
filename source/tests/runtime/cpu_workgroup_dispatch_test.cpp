@@ -12,6 +12,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -317,7 +318,7 @@ TEST_F(CpuWorkgroupDispatchTest, ReportsArenaOverflowAndSealsAtFirstYield) {
 
     EXPECT_EQ(scheduler_->dispatch(grid, workgroup,
                                    [&](VernonCpuRange &) {
-                                       EXPECT_EQ(vernonCpuWorkgroupAddress(0, 16 * 1024 + 1, 4, 0), 0u);
+                                       EXPECT_EQ(vernonCpuWorkgroupAddress(0, 128 * 1024 + 1, 4, 0), 0u);
                                        return VERNON_STATUS_OK;
                                    }),
               VERNON_STATUS_INTERNAL_ERROR);
@@ -423,6 +424,108 @@ TEST_F(CpuWorkgroupDispatchTest, AllocatesLaneStateAsOneContiguousGroupSlab) {
 
     for (size_t lane = 1; lane < addresses.size(); ++lane)
         EXPECT_EQ(addresses[lane], addresses[0] + lane * sizeof(uint64_t));
+}
+
+TEST_F(CpuWorkgroupDispatchTest, ReusedGroupStateReadsZeroButKeepsCoroutineFrames) {
+    constexpr uint32_t grid[3]{3, 1, 1};
+    constexpr uint32_t workgroup[3]{4, 1, 1};
+    std::array<bool, 3> sharedReadZero{};
+    std::array<bool, 3> lanesReadZero{};
+    std::array<bool, 3> coroutinesNull{};
+    std::array<uint64_t, 3> frameAddress{};
+    std::array<uint64_t, 3> frameValue{};
+    int sentinel = 0;
+
+    ASSERT_EQ(scheduler_->dispatchInline(
+                  grid, workgroup,
+                  [&](VernonCpuRange &range) {
+                      const size_t group = range.group[0];
+                      if (range.phase == 1)
+                          return forEachLane(range, [&](const vernon::runtime::CpuLaneCoordinates &lane) {
+                              return range.lane_coroutines[lane.local[0]] == &sentinel ? VERNON_STATUS_OK
+                                                                                       : VERNON_STATUS_INTERNAL_ERROR;
+                          });
+                      auto *shared = reinterpret_cast<uint32_t *>(vernonCpuWorkgroupAddress(0, 4, 4, 0));
+                      if (!shared)
+                          return VERNON_STATUS_INTERNAL_ERROR;
+                      sharedReadZero[group] = *shared == 0;
+                      *shared = static_cast<uint32_t>(group + 1);
+                      lanesReadZero[group] = true;
+                      coroutinesNull[group] = true;
+                      const VernonStatus status =
+                          forEachLane(range, [&](const vernon::runtime::CpuLaneCoordinates &lane) {
+                              auto *value = reinterpret_cast<uint32_t *>(vernonCpuLaneAddress(1, 4, 4, 0));
+                              auto *frame = reinterpret_cast<uint64_t *>(
+                                  vernonCpuLaneAddress(VERNON_CPU_LANE_COROUTINE_FRAME_SITE, 8, 8, 0));
+                              if (!value || !frame)
+                                  return VERNON_STATUS_INTERNAL_ERROR;
+                              lanesReadZero[group] = lanesReadZero[group] && *value == 0;
+                              *value = 7;
+                              coroutinesNull[group] =
+                                  coroutinesNull[group] && range.lane_coroutines[lane.local[0]] == nullptr;
+                              range.lane_coroutines[lane.local[0]] = &sentinel;
+                              if (lane.local[0] == 0) {
+                                  frameAddress[group] = reinterpret_cast<uint64_t>(frame);
+                                  frameValue[group] = *frame;
+                              }
+                              *frame = group + 1;
+                              return VERNON_STATUS_OK;
+                          });
+                      yield(range, 0);
+                      return status;
+                  }),
+              VERNON_STATUS_OK)
+        << scheduler_->lastDiagnostic();
+
+    for (size_t group = 0; group < 3; ++group) {
+        EXPECT_TRUE(sharedReadZero[group]) << group;
+        EXPECT_TRUE(lanesReadZero[group]) << group;
+        EXPECT_TRUE(coroutinesNull[group]) << group;
+        EXPECT_EQ(frameAddress[group], frameAddress[0]) << group;
+        if (group > 0)
+            EXPECT_EQ(frameValue[group], group) << group;
+    }
+}
+
+TEST_F(CpuWorkgroupDispatchTest, ConsecutiveDispatchesOfOneVolumeReadZeroUnderNewSiteLayouts) {
+    constexpr uint32_t grid[3]{1, 1, 1};
+    constexpr uint32_t workgroup[3]{4, 1, 1};
+    const auto readsZero = [](uint64_t address, size_t size) {
+        const auto *bytes = reinterpret_cast<const unsigned char *>(address);
+        return address && std::all_of(bytes, bytes + size, [](unsigned char byte) { return byte == 0; });
+    };
+    const auto fill = [](uint64_t address, size_t size) { std::fill_n(reinterpret_cast<char *>(address), size, 1); };
+    const auto dispatchSites = [&](std::vector<std::pair<uint64_t, size_t>> laneSites, uint64_t sharedSite,
+                                   size_t sharedSize) {
+        bool zero = true;
+        bool disjoint = true;
+        const VernonStatus status = scheduler_->dispatchInline(grid, workgroup, [&](VernonCpuRange &range) {
+            const uint64_t shared = vernonCpuWorkgroupAddress(sharedSite, sharedSize, 8, 0);
+            zero = zero && readsZero(shared, sharedSize);
+            if (shared)
+                fill(shared, sharedSize);
+            return forEachLane(range, [&](const vernon::runtime::CpuLaneCoordinates &) {
+                std::vector<std::pair<uint64_t, size_t>> extents;
+                for (const auto &[site, size] : laneSites) {
+                    const uint64_t address = vernonCpuLaneAddress(site, size, 8, 0);
+                    zero = zero && readsZero(address, size);
+                    if (address)
+                        fill(address, size);
+                    for (const auto &[other, otherSize] : extents)
+                        disjoint = disjoint && (address + size <= other || other + otherSize <= address);
+                    extents.emplace_back(address, size);
+                }
+                return VERNON_STATUS_OK;
+            });
+        });
+        EXPECT_EQ(status, VERNON_STATUS_OK) << scheduler_->lastDiagnostic();
+        EXPECT_TRUE(zero);
+        EXPECT_TRUE(disjoint);
+    };
+
+    dispatchSites({{1, 16}}, 0, 64);
+    dispatchSites({{2, 8}, {3, 64}}, 5, 32);
+    dispatchSites({{1, 16}, {4, 256}}, 0, 128);
 }
 
 TEST_F(CpuWorkgroupDispatchTest, StreamsLargeGridThroughBoundedActiveGroups) {

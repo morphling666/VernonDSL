@@ -148,6 +148,18 @@ VERNON_DSL_CAPI VernonCompileResult *vernonCompilerCompileMlirWithOptions(Vernon
                                                                           const char *source, size_t source_size,
                                                                           const VernonCompileOptions *options);
 /*
+ * The result vernonCompilerCompileMlirWithOptions gave for `target` with this
+ * reflection and these artifacts, rebuilt without compiling: a host CPU
+ * object gets its entries again. The inputs must come from such a result of
+ * this same compiler build, for this machine when the target options left the
+ * triple or processor to it.
+ */
+VERNON_DSL_CAPI VernonCompileResult *vernonCompilerLoadCompiled(VernonCompilerContext *context, VernonTarget target,
+                                                                VernonStringView reflection,
+                                                                const VernonStringView *artifact_names,
+                                                                const VernonStringView *artifact_data,
+                                                                size_t artifact_count);
+/*
  * Assigns generated set-0 bindings across the graphics modules of one pipeline.
  * Reflection is a JSON object whose `layouts` array holds one layout per
  * module, in input order.

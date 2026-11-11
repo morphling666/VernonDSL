@@ -52,6 +52,9 @@ Each compiler fact has one owner:
 - [`value_updates_and_static_structure.md`](value_updates_and_static_structure.md)
   — local Value updates, block access, `vd.static` expansion, constant
   specializations, and their autodiff rules.
+- [`shared_declarations.md`](shared_declarations.md) — shared `@vd.struct`
+  and `@vd.func` across device, Host and C++: one meaning, one checked
+  layout, performance, metadata, and the C++ surface of Host modules.
 - [`sparse_tensors.md`](sparse_tensors.md) — formats, static-pattern
   `SparseTensor` Values, runtime-pattern `SparseStorage`/`SparseView`, pattern
   construction, sparse tangents, and lowering for physics and deep learning.

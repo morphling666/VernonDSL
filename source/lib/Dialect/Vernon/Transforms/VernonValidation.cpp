@@ -18,6 +18,8 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <tuple>
+#include <vector>
 
 namespace mlir::vernon {
 namespace {
@@ -165,9 +167,10 @@ private:
         Operation *definition = value.getDefiningOp();
         if (isa_and_nonnull<WorkgroupUniformOp>(definition))
             return true;
+        if (auto call = dyn_cast_or_null<func::CallOp>(definition))
+            return isUniformCallResult(call, cast<OpResult>(value).getResultNumber(), assumptions, known);
         // A subgroup result is alike within one subgroup only, and a workgroup may hold several.
-        if (!definition || isa<LoadOp, PhysicalLoadOp, func::CallOp, SubgroupLaneOp>(definition) ||
-            isSubgroupCollective(definition))
+        if (!definition || isa<LoadOp, PhysicalLoadOp, SubgroupLaneOp>(definition) || isSubgroupCollective(definition))
             return false;
         if (auto result = dyn_cast<OpResult>(value)) {
             if (auto ifOp = dyn_cast<scf::IfOp>(definition)) {
@@ -186,6 +189,39 @@ private:
         return llvm::all_of(definition->getOperands(),
                             [&](Value operand) { return isUniform(operand, assumptions, known); });
     }
+
+    // Validation runs before helpers are inlined, so a helper's result is judged inside the helper, with its
+    // parameters as uniform as the call's operands. Recursion is only rejected by inlining, after validation, so a
+    // helper reached again while it is judged is lane-varying.
+    bool isUniformCallResult(func::CallOp call, unsigned index, const DenseMap<Value, bool> &assumptions,
+                             DenseMap<Value, bool> &known) {
+        auto callee = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(call, call.getCalleeAttr());
+        if (!callee || callee.isExternal() || !callee.getBody().hasOneBlock())
+            return false;
+        auto returned = dyn_cast<func::ReturnOp>(callee.front().getTerminator());
+        if (!returned || index >= returned.getNumOperands())
+            return false;
+        std::vector<bool> operandsUniform;
+        operandsUniform.reserve(call.getNumOperands());
+        for (Value operand : call.getOperands())
+            operandsUniform.push_back(isUniform(operand, assumptions, known));
+        auto key = std::make_tuple(callee.getOperation(), index, std::move(operandsUniform));
+        if (const auto cached = helperResults.find(key); cached != helperResults.end())
+            return cached->second;
+        if (!helpersInProgress.insert(callee).second)
+            return false;
+        DenseMap<Value, bool> parameters;
+        for (auto [parameter, uniform] : llvm::zip_equal(callee.getArguments(), std::get<2>(key)))
+            parameters[parameter] = uniform;
+        DenseMap<Value, bool> calleeKnown;
+        const bool uniform = isUniform(returned.getOperand(index), parameters, calleeKnown);
+        helpersInProgress.erase(callee);
+        helperResults.emplace(std::move(key), uniform);
+        return uniform;
+    }
+    DenseSet<Operation *> helpersInProgress;
+    // A helper result's uniformity depends only on its parameters' uniformity, so call sites share it.
+    std::map<std::tuple<Operation *, unsigned, std::vector<bool>>, bool> helperResults;
 };
 
 LogicalResult verifyUniformControl(Operation *anchor, WorkgroupUniformityAnalysis &analysis) {
@@ -273,8 +309,7 @@ public:
                                    llvm::all_of(workgroup.asArrayRef(), [](int32_t value) { return value == 1; });
         function.walk([&](Operation *operation) {
             if (auto barrier = dyn_cast<BarrierOp>(operation)) {
-                if (barrier.getScope() == "workgroup")
-                    barriers.push_back(barrier);
+                barriers.push_back(barrier);
                 return;
             }
             DeviceMemoryEffect effect;
@@ -369,6 +404,11 @@ public:
             for (const DeviceMemoryEffect &reader : effects) {
                 if (!reader.reads || reader.owner != writer.owner)
                     continue;
+                // A storage barrier between them makes the writes of the reader's own workgroup visible, so any
+                // read across one is accepted; the author asserts it reads only its workgroup's writes. Across
+                // workgroup barriers alone, the read must be the writer's own element.
+                bool separated = false;
+                bool storageOrdered = false;
                 for (BarrierOp barrier : barriers) {
                     Operation *barrierOperation = barrier.getOperation();
                     std::optional<bool> writeBeforeBarrier = structuredBefore(writer.operation, barrierOperation);
@@ -377,29 +417,33 @@ public:
                         continue;
                     if (!writeBeforeBarrier || !barrierBeforeRead)
                         return reader.operation->emitError(
-                            "device TensorView communication around a workgroup barrier has unsupported "
-                            "structured placement; split this communication into a multi-kernel graph");
-                    std::optional<GlobalIdAffineIndexTuple> readTuple;
-                    GlobalIdAffineIndexTuple normalizedRead;
-                    bool readable = true;
-                    for (auto [dimension, index] : llvm::enumerate(reader.indices)) {
-                        std::optional<GlobalIdAffineIndex> normalized = normalizeGlobalIdAffineIndex(index);
-                        if (!normalized) {
-                            readable = false;
-                            break;
-                        }
-                        normalized->dimension = dimension;
-                        normalizedRead.push_back(*normalized);
-                    }
-                    if (readable)
-                        readTuple = std::move(normalizedRead);
-                    if (writer.singleInvocationConstrained ||
-                        (writer.ownershipProof && readTuple && writer.ownershipProof->normalizedIndices == *readTuple))
-                        continue;
-                    return reader.operation->emitError(
-                        "device TensorView write followed by a workgroup barrier and cross-lane or unproven read "
-                        "is not a global completion boundary; split this communication into a multi-kernel graph");
+                            "device TensorView communication around a barrier has unsupported structured placement; "
+                            "split this communication into a multi-kernel graph");
+                    separated = true;
+                    storageOrdered |= barrier.getScope() == "device";
                 }
+                if (!separated || storageOrdered || writer.singleInvocationConstrained)
+                    continue;
+                std::optional<GlobalIdAffineIndexTuple> readTuple;
+                GlobalIdAffineIndexTuple normalizedRead;
+                bool readable = true;
+                for (auto [dimension, index] : llvm::enumerate(reader.indices)) {
+                    std::optional<GlobalIdAffineIndex> normalized = normalizeGlobalIdAffineIndex(index);
+                    if (!normalized) {
+                        readable = false;
+                        break;
+                    }
+                    normalized->dimension = dimension;
+                    normalizedRead.push_back(*normalized);
+                }
+                if (readable)
+                    readTuple = std::move(normalizedRead);
+                if (writer.ownershipProof && readTuple && writer.ownershipProof->normalizedIndices == *readTuple)
+                    continue;
+                return reader.operation->emitError(
+                    "device TensorView write followed by a workgroup barrier and a cross-lane or unproven read; "
+                    "a storage_barrier() makes the workgroup's device writes visible to its lanes, and other "
+                    "workgroups' writes need a multi-kernel graph");
             }
         }
         return success();
@@ -778,24 +822,13 @@ struct VernonValidatePass : public PassWrapper<VernonValidatePass, OperationPass
             auto stage = function->getAttrOfType<StringAttr>(kStageAttrName);
             if (!stage || stage.getValue() != "compute")
                 continue;
-            uint64_t totalPhysical = 0;
-            function.walk([&](WorkgroupAllocOp allocation) {
-                TensorViewType view = allocation.getResult().getType();
-                FailureOr<WorkgroupPhysicalStoragePlan> plan = getWorkgroupPhysicalStoragePlan(view, module);
-                if (failed(plan)) {
-                    allocation.emitError("workgroup allocation has an invalid physical storage plan");
-                    invalid = true;
-                    return;
-                }
-                if (totalPhysical > kPortableWorkgroupStorageLimit ||
-                    plan->totalPhysicalBytes > kPortableWorkgroupStorageLimit - totalPhysical) {
-                    allocation.emitError(
-                        "combined workgroup storage exceeds the portable 16 KiB workgroup storage limit");
-                    invalid = true;
-                    return;
-                }
-                totalPhysical += plan->totalPhysicalBytes;
-            });
+            const WorkgroupStorageUse storage = measureWorkgroupStorage(function, module, kMaxWorkgroupStorageLimit);
+            for (Operation *allocation : storage.unplanned)
+                allocation->emitError("workgroup allocation has an invalid physical storage plan");
+            for (Operation *allocation : storage.overLimit)
+                allocation->emitError() << "combined workgroup storage exceeds " << kMaxWorkgroupStorageLimit / 1024
+                                        << " KiB, the most workgroup storage any target allows";
+            invalid |= !storage.unplanned.empty() || !storage.overLimit.empty();
             KernelMemoryPhaseAnalysis memoryPhases;
             if (failed(memoryPhases.verify(function)))
                 invalid = true;
@@ -821,6 +854,10 @@ struct VernonValidatePass : public PassWrapper<VernonValidatePass, OperationPass
             if (!workgroupStorage && !subgroup && !isa<AtomicOp, BarrierOp, ReduceSumOp, ScatterAddOp>(operation))
                 return;
             func::FuncOp function = operation->getParentOfType<func::FuncOp>();
+            // A helper reaches workgroup storage only through a parameter, which a compute entry's allocation binds,
+            // so its loads and stores need no entry of their own.
+            if (isa<LoadOp, StoreOp>(operation) && function && !function->hasAttr(kEntryAttrName))
+                return;
             auto stage = function ? function->getAttrOfType<StringAttr>(kStageAttrName) : nullptr;
             if (!stage || stage.getValue() != "compute") {
                 operation->emitError(subgroup ? "subgroup operations require a compute entry"
@@ -883,5 +920,23 @@ struct VernonValidatePass : public PassWrapper<VernonValidatePass, OperationPass
 std::unique_ptr<Pass> createVernonValidatePass() { return std::make_unique<VernonValidatePass>(); }
 
 void registerVernonValidatePass() { PassRegistration<VernonValidatePass>(); }
+
+WorkgroupStorageUse measureWorkgroupStorage(func::FuncOp entry, ModuleOp module, uint64_t limit) {
+    WorkgroupStorageUse use;
+    entry.walk([&](WorkgroupAllocOp allocation) {
+        FailureOr<WorkgroupPhysicalStoragePlan> plan =
+            getWorkgroupPhysicalStoragePlan(allocation.getResult().getType(), module);
+        if (failed(plan)) {
+            use.unplanned.push_back(allocation);
+            return;
+        }
+        if (plan->totalPhysicalBytes > limit - use.bytes) {
+            use.overLimit.push_back(allocation);
+            return;
+        }
+        use.bytes += plan->totalPhysicalBytes;
+    });
+    return use;
+}
 
 } // namespace mlir::vernon

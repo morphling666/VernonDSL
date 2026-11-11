@@ -188,7 +188,9 @@ FailureOr<BackendInterfaceAbiPlan> getBackendInterfaceAbiPlan(Type type, ModuleO
 /// `i32` and must not be compared to host or Program language ABI hashes.
 FailureOr<ByteTransportPlan> getByteTransportPlan(Type type, ModuleOp module, PhysicalAbiProfile profile);
 
-constexpr uint64_t kPortableWorkgroupStorageLimit = 16 * 1024;
+/// The most workgroup storage any target gives a compute entry, the CPU's; each target's compile checks its own
+/// limit (`compiler_dispatch.cpp`), and the CPU runtime's workgroup arena is this size.
+constexpr uint64_t kMaxWorkgroupStorageLimit = 64 * 1024;
 
 struct WorkgroupPhysicalLeaf {
     Type scalarType;

@@ -62,6 +62,7 @@ void bindNativeHost(nb::module_ &module) {
         return symbols;
     });
     module.def("_default_host_triple", []() { return stringOf(vernonCompilerDefaultHostTriple()); });
+    module.def("_native_cpu", []() { return stringOf(vernonCompilerNativeCpu()); });
     module.def("_compile_host", &compileHost, nb::arg("ir"), nb::arg("triple") = "", nb::arg("cpu") = "",
                nb::arg("features") = "");
 }

@@ -91,6 +91,57 @@ module attributes {vernon.compiler_contract_version = 1 : i64, vernon.program_ve
 
 // -----
 
+// A helper's result is as lane-varying as the operands it is computed from.
+module attributes {vernon.compiler_contract_version = 1 : i64, vernon.program_version = 2 : i64} {
+  func.func @twice(%value: i32) -> i32 {
+    %sum = arith.addi %value, %value : i32
+    return %sum : i32
+  }
+
+  func.func @helper_of_lane(
+      %lane: tensor<3xi32> {vernon.interface = "input", vernon.builtin = "local_invocation_id"}) attributes {
+        vernon.entry, vernon.stage = "compute", vernon.workgroup_size = array<i32: 64, 1, 1>
+      } {
+    %zero = arith.constant 0 : index
+    %one = arith.constant 1 : index
+    %lane_x = tensor.extract %lane[%zero] : tensor<3xi32>
+    %bound = func.call @twice(%lane_x) : (i32) -> i32
+    %count = arith.index_cast %bound : i32 to index
+    scf.for %i = %zero to %count step %one {
+      // expected-error @+1 {{workgroup barrier is nested in a lane-varying loop}}
+      "vernon.barrier"() {ordering = "acquire_release", scope = "workgroup"} : () -> ()
+    }
+    return
+  }
+}
+
+// -----
+
+// A recursive helper's result is lane-varying even from uniform operands.
+module attributes {vernon.compiler_contract_version = 1 : i64, vernon.program_version = 2 : i64} {
+  func.func @recurse(%value: i32) -> i32 {
+    %again = func.call @recurse(%value) : (i32) -> i32
+    return %again : i32
+  }
+
+  func.func @recursive_bound(
+      %n: i32 {vernon.interface = "input", vernon.location = 0 : i64}) attributes {
+        vernon.entry, vernon.stage = "compute", vernon.workgroup_size = array<i32: 64, 1, 1>
+      } {
+    %zero = arith.constant 0 : index
+    %one = arith.constant 1 : index
+    %bound = func.call @recurse(%n) : (i32) -> i32
+    %count = arith.index_cast %bound : i32 to index
+    scf.for %i = %zero to %count step %one {
+      // expected-error @+1 {{workgroup barrier is nested in a lane-varying loop}}
+      "vernon.barrier"() {ordering = "acquire_release", scope = "workgroup"} : () -> ()
+    }
+    return
+  }
+}
+
+// -----
+
 module attributes {vernon.compiler_contract_version = 1 : i64, vernon.program_version = 2 : i64} {
   func.func @lane_counter_while(
       %n: i32 {vernon.interface = "input", vernon.location = 0 : i64},

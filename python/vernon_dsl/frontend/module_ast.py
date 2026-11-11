@@ -425,8 +425,7 @@ class _ForwardInterpreter:
         if id(callee) in _HOST_STORAGE:
             raise TypeError(
                 "vd.storage.from_numpy() and vd.storage.tangent_zeros() are host session operations and cannot "
-                "appear in Module.forward(); pass Storage as a forward argument or use vd.storage.from_values for "
-                "constants"
+                "appear in Module.forward(); pass Storage as a forward argument"
             )
         allocator = _PROGRAM_ALLOCS.get(id(callee))
         if allocator is not None:

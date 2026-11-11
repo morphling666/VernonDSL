@@ -722,13 +722,14 @@ class LinkedModuleTests(unittest.TestCase):
         vd.init(arch=vd.cpu)
 
     def test_float_constants_print_as_mlir_float_literals(self) -> None:
-        from vernon_dsl.program_frontend.parser import _constant_attribute
+        from vernon_dsl.program_frontend.parser import _constant_attribute, _leaf_attribute
 
-        self.assertEqual(_constant_attribute(2.0), "2.0 : f64")
-        self.assertEqual(_constant_attribute(1e20), "1.0e+20 : f64")
-        self.assertEqual(_constant_attribute(-2.5e-7), "-2.5e-07 : f64")
-        self.assertEqual(_constant_attribute(0.1), "0.1 : f64")
-        self.assertEqual(_constant_attribute(float("inf")), "0x7FF0000000000000 : f64")
+        self.assertEqual(_leaf_attribute(2.0), "2.0 : f64")
+        self.assertEqual(_leaf_attribute(1e20), "1.0e+20 : f64")
+        self.assertEqual(_leaf_attribute(-2.5e-7), "-2.5e-07 : f64")
+        self.assertEqual(_leaf_attribute(0.1), "0.1 : f64")
+        self.assertEqual(_leaf_attribute(float("inf")), "0x7FF0000000000000 : f64")
+        self.assertEqual(_constant_attribute((1, 0.5, True)), "[1 : i64, 0.5 : f64, true]")
 
     def test_a_module_links_before_its_first_call_and_keeps_its_transients_in_the_arena(self) -> None:
         module = Doubled()

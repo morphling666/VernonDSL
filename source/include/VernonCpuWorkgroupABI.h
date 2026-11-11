@@ -12,7 +12,6 @@
 #define VERNON_CPU_RANGE_ARGUMENTS_SIZE SIZE_MAX
 #define VERNON_CPU_RANGE_COMPLETE 0
 #define VERNON_CPU_RANGE_YIELDED 1
-#define VERNON_CPU_LANE_COROUTINE_HANDLE_SITE UINT64_C(0xfffffffffffffffe)
 #define VERNON_CPU_LANE_COROUTINE_FRAME_SITE UINT64_C(0xfffffffffffffffd)
 
 #if defined(_WIN32) && defined(VERNON_CPU_WORKGROUP_ABI_BUILD)
@@ -52,6 +51,12 @@ typedef struct VernonCpuRange {
     const void *const *lane_arguments;
     void *const *lane_results;
     size_t lane_table_count;
+    /*
+     * One slot per workgroup-linear lane for a barrier entry's suspended
+     * coroutine, null before the lane's first phase. The scheduler owns it and
+     * zeroes it for every workgroup; entries without barriers ignore it.
+     */
+    void **lane_coroutines;
 } VernonCpuRange;
 
 #ifdef __cplusplus

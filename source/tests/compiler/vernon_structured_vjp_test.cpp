@@ -37,6 +37,19 @@ program::ProgramVjpOptions programVjpOptions(std::initializer_list<unsigned> wrt
     return options;
 }
 
+KernelHostConstantLeaf integerLeaf(int64_t value) {
+    KernelHostConstantLeaf leaf;
+    leaf.integer = value;
+    return leaf;
+}
+
+KernelHostConstantLeaf floatLeaf(double value) {
+    KernelHostConstantLeaf leaf;
+    leaf.kind = KernelHostConstantLeaf::Kind::Float;
+    leaf.floating = value;
+    return leaf;
+}
+
 class VernonStructuredVjpTest : public testing::Test {
 protected:
     VernonStructuredVjpTest() {
@@ -1782,8 +1795,8 @@ module {
     ASSERT_TRUE(module);
     auto kernel = module->lookupSymbol<func::FuncOp>("kernel");
     ASSERT_TRUE(kernel);
-    KernelHostConstant width{"width", KernelHostConstant::Kind::Integer, 4};
-    KernelHostConstant height{"height", KernelHostConstant::Kind::Integer, 3};
+    KernelHostConstant width{"width", {integerLeaf(4)}};
+    KernelHostConstant height{"height", {integerLeaf(3)}};
     ASSERT_TRUE(succeeded(specializeKernelHostConstants(kernel, {width, height})));
     ASSERT_EQ(kernel.getNumArguments(), 1u);
     EXPECT_EQ(kernel.getArgAttrOfType<StringAttr>(0, "vernon.source_name").getValue(), "x");
@@ -1814,8 +1827,123 @@ module {
     ASSERT_TRUE(module);
     auto kernel = module->lookupSymbol<func::FuncOp>("kernel");
     ASSERT_TRUE(kernel);
-    KernelHostConstant field{"field", KernelHostConstant::Kind::Integer, 1};
+    KernelHostConstant field{"field", {integerLeaf(1)}};
     EXPECT_TRUE(failed(specializeKernelHostConstants(kernel, ArrayRef<KernelHostConstant>(field))));
+}
+
+TEST_F(VernonStructuredVjpTest, SpecializeKernelHostConstantsAssemblesAggregatesFromLeaves) {
+    OwningOpRef<ModuleOp> module = parseSourceString<ModuleOp>(
+        R"mlir(
+module {
+  "vernon.struct"() {fields = ["low:i32", "extents:tensor<3xi32>"], sym_name = "Bounds"} : () -> ()
+  func.func @kernel(
+      %bounds: !vernon.struct<"Bounds"> {vernon.source_name = "bounds"},
+      %table: tensor<2xf32> {vernon.source_name = "table"}) -> i32 {
+    %low = "vernon.struct_get"(%bounds) {field = "low", index = 0 : i64} : (!vernon.struct<"Bounds">) -> i32
+    func.return %low : i32
+  }
+}
+)mlir",
+        ParserConfig(&context));
+    ASSERT_TRUE(module);
+    auto kernel = module->lookupSymbol<func::FuncOp>("kernel");
+    ASSERT_TRUE(kernel);
+    KernelHostConstant bounds{"bounds", {integerLeaf(7), integerLeaf(1), integerLeaf(2), integerLeaf(3)}};
+    KernelHostConstant table{"table", {floatLeaf(0.5), floatLeaf(1.5)}};
+    ASSERT_TRUE(succeeded(specializeKernelHostConstants(kernel, {bounds, table})));
+    EXPECT_EQ(kernel.getNumArguments(), 0u);
+    unsigned created = 0;
+    kernel.walk([&](StructCreateOp op) {
+        ++created;
+        ASSERT_EQ(op.getFields().size(), 2u);
+        auto extents = op.getFields()[1].getDefiningOp<arith::ConstantOp>();
+        ASSERT_TRUE(extents);
+        auto values = cast<DenseElementsAttr>(extents.getValue());
+        EXPECT_EQ(llvm::to_vector(values.getValues<int32_t>()), (SmallVector<int32_t>{1, 2, 3}));
+    });
+    EXPECT_EQ(created, 1u);
+    EXPECT_TRUE(succeeded(verify(*module)));
+}
+
+TEST_F(VernonStructuredVjpTest, SpecializeKernelHostConstantsRejectsLeafCountMismatch) {
+    OwningOpRef<ModuleOp> module = parseSourceString<ModuleOp>(
+        R"mlir(
+module {
+  func.func @kernel(%table: tensor<3xi32> {vernon.source_name = "table"}) {
+    func.return
+  }
+}
+)mlir",
+        ParserConfig(&context));
+    ASSERT_TRUE(module);
+    auto kernel = module->lookupSymbol<func::FuncOp>("kernel");
+    ASSERT_TRUE(kernel);
+    KernelHostConstant table{"table", {integerLeaf(1), integerLeaf(2)}};
+    EXPECT_TRUE(failed(specializeKernelHostConstants(kernel, ArrayRef<KernelHostConstant>(table))));
+}
+
+TEST_F(VernonStructuredVjpTest, SpecializeKernelHostConstantsTakesSignlessIntegerBitsOnly) {
+    OwningOpRef<ModuleOp> module = parseSourceString<ModuleOp>(
+        R"mlir(
+module {
+  func.func @kernel(%mask: i32 {vernon.source_name = "mask"}) -> i32 {
+    func.return %mask : i32
+  }
+  func.func @narrow(%mask: i8 {vernon.source_name = "mask"}) -> i8 {
+    func.return %mask : i8
+  }
+}
+)mlir",
+        ParserConfig(&context));
+    ASSERT_TRUE(module);
+    auto kernel = module->lookupSymbol<func::FuncOp>("kernel");
+    ASSERT_TRUE(kernel);
+    KernelHostConstant mask{"mask", {integerLeaf(0xFFFFFFFF)}};
+    ASSERT_TRUE(succeeded(specializeKernelHostConstants(kernel, ArrayRef<KernelHostConstant>(mask))));
+    unsigned constants = 0;
+    kernel.walk([&](arith::ConstantOp op) {
+        ++constants;
+        EXPECT_EQ(cast<IntegerAttr>(op.getValue()).getInt(), -1);
+    });
+    EXPECT_EQ(constants, 1u);
+    EXPECT_TRUE(succeeded(verify(*module)));
+
+    auto narrow = module->lookupSymbol<func::FuncOp>("narrow");
+    ASSERT_TRUE(narrow);
+    KernelHostConstant wide{"mask", {integerLeaf(0x100)}};
+    EXPECT_TRUE(failed(specializeKernelHostConstants(narrow, ArrayRef<KernelHostConstant>(wide))));
+}
+
+TEST_F(VernonStructuredVjpTest, SpecializeKernelHostConstantsAssemblesTuplesInElementOrder) {
+    OwningOpRef<ModuleOp> module = parseSourceString<ModuleOp>(
+        R"mlir(
+module {
+  func.func @kernel(%pair: tuple<f32, tensor<2xi32>> {vernon.source_name = "pair"}) -> f32 {
+    %scale = "vernon.tuple_get"(%pair) {index = 0 : i64} : (tuple<f32, tensor<2xi32>>) -> f32
+    func.return %scale : f32
+  }
+}
+)mlir",
+        ParserConfig(&context));
+    ASSERT_TRUE(module);
+    auto kernel = module->lookupSymbol<func::FuncOp>("kernel");
+    ASSERT_TRUE(kernel);
+    KernelHostConstant pair{"pair", {floatLeaf(0.5), integerLeaf(3), integerLeaf(4)}};
+    ASSERT_TRUE(succeeded(specializeKernelHostConstants(kernel, ArrayRef<KernelHostConstant>(pair))));
+    EXPECT_EQ(kernel.getNumArguments(), 0u);
+    unsigned created = 0;
+    kernel.walk([&](TupleCreateOp op) {
+        ++created;
+        ASSERT_EQ(op->getNumOperands(), 2u);
+        auto scale = op->getOperand(0).getDefiningOp<arith::ConstantOp>();
+        auto extents = op->getOperand(1).getDefiningOp<arith::ConstantOp>();
+        ASSERT_TRUE(scale && extents);
+        EXPECT_EQ(cast<FloatAttr>(scale.getValue()).getValueAsDouble(), 0.5);
+        EXPECT_EQ(llvm::to_vector(cast<DenseElementsAttr>(extents.getValue()).getValues<int32_t>()),
+                  (SmallVector<int32_t>{3, 4}));
+    });
+    EXPECT_EQ(created, 1u);
+    EXPECT_TRUE(succeeded(verify(*module)));
 }
 
 } // namespace

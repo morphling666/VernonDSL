@@ -308,14 +308,17 @@ compile failure with the stated stable reason, never a runtime skip.
 ### `LANG-WORKGROUP-001` — static workgroup TensorView allocation
 
 - Valid: `workgroup_storage(T, shape=...)` in compute, including rank zero;
-  ABI-stable elements, compile-time extents, row-major layout, and at most
-  16 KiB total canonical footprint per kernel.
+  ABI-stable elements, compile-time extents, row-major layout, and a total
+  canonical footprint per kernel within the target's limit (64 KiB on the CPU);
+  passing it to unannotated helper parameters that load, store, or forward it.
 - Invalid: use outside compute, runtime-dependent/non-positive dimensions,
-  explicit stride/offset, dynamic shared memory, or footprint over 16 KiB.
+  explicit stride/offset, dynamic shared memory, footprint over 64 KiB, a
+  footprint over a GPU target's limit when compiling for it, or passing it to
+  an annotated TensorView parameter.
 - Capabilities: compile `compute`, `workgroup_memory`; runtime `compute`,
   `workgroup_memory`.
 - Layers: `F`, `I`, `C`, `A`, `R`.
-- Diagnostic/oracle: compute-stage/dimension/portable-limit reason; independent
+- Diagnostic/oracle: compute-stage/dimension/storage-limit reason; independent
   allocation per workgroup and correct aggregate/non-zero-index values.
 
 ### `LANG-EFFECT-001` — typed Storage and Resource effects
@@ -357,22 +360,28 @@ compile failure with the stated stable reason, never a runtime skip.
 
 ### `LANG-BARRIER-001` — workgroup and storage barriers
 
-- Valid: no-argument typed barriers in compute; acquire-release ordering and
-  explicit workgroup/device scope.
-- Invalid: arguments, non-compute use, or a target without a legal requested
-  scope.
-- Capabilities: compile/runtime `workgroup_memory` for workgroup scope and a
-  target-specific device-barrier capability for storage scope.
+- Valid: no-argument typed barriers in compute with acquire-release ordering;
+  a read of another lane's device element across a `storage_barrier()`.
+- Invalid: arguments, non-compute use, or a read of another lane's device
+  element across workgroup barriers only.
+- Capabilities: compile/runtime `workgroup_memory` for workgroup storage;
+  `storage_barrier` on every target.
 - Layers: `F`, `I`, `C`, `A`, `R`.
-- Diagnostic/oracle: argument/stage/scope capability reason; writes become
-  visible in the ordering region.
+- Diagnostic/oracle: argument/stage reason and the cross-lane read reason;
+  writes become visible in the ordering region, and lanes read their
+  workgroup's device writes after a storage barrier on every backend
+  (`python/tests/test_kernel_runtime.py`).
 
 ### `LANG-BARRIER-002` — workgroup-uniform values
 
 - Valid: `workgroup_uniform(x)` of a scalar in a compute entry, which lets a
-  value read from storage bound a loop or branch that contains barriers.
-- Invalid: a non-scalar value, a non-compute entry, and a barrier under
-  lane-varying control flow without the assertion.
+  value read from storage bound a loop or branch that contains barriers; a
+  helper result computed from uniform arguments bounding such a loop
+  (`source/tests/mlir/Validation/uniform-control-valid.mlir`).
+- Invalid: a non-scalar value, a non-compute entry, a barrier under
+  lane-varying control flow without the assertion, and a helper result
+  computed from a lane id bounding a barrier loop
+  (`uniform-control-invalid.mlir`).
 - Capabilities: compile `compute`, `workgroup_memory`; runtime `compute`.
 - Layers: `F`, `I`.
 - Diagnostic/oracle: scalar/stage reason, and the lane-varying-loop reason
@@ -809,6 +818,21 @@ For every generated-interface ID:
 - Layers: `F`, `I`, `C`, `A`, `R`.
 - Diagnostic/oracle: unsupported-program reason; load, resolve, instantiate,
   begin, bind, and invoke lifecycle produces the direct semantic result.
+
+### `LANG-PROGRAM-002` — kernel and pipeline arguments from Module state
+
+- Valid: scalar, NumPy scalar, tuple for a `Tensor`, read-only array, and
+  shared Struct with a `Tensor` field passed from `self`; each packs to the
+  scalars a Value input of that type has, folds, and recompiles when the value
+  changes. A pipeline argument folds into each stage that declares it, a scalar
+  shared by the vertex and fragment stages into both.
+- Invalid: a writable array, a list, a dict, or a tuple holding a writable
+  array from `self`; a scalar count that does not cover the
+  kernel argument type.
+- Capabilities: compile `none`; runtime `compute`, `graphics`.
+- Layers: `F`, `I`.
+- Diagnostic/oracle: keyed-by-type or leaf-count reason; host-computed table
+  values and rendered colors on every backend.
 
 ### `LANG-AD-001` — public VJP surface and cotangent seeding
 

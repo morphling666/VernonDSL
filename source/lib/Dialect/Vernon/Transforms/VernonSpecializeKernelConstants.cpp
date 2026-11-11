@@ -4,7 +4,9 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Vernon/IR/Vernon.h"
 #include "mlir/Dialect/Vernon/IR/VernonAttrs.h"
+#include "mlir/Dialect/Vernon/IR/VernonValueAbi.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/Support/LLVM.h"
@@ -16,8 +18,12 @@
 namespace mlir::vernon {
 namespace {
 
+using Leaf = KernelHostConstantLeaf;
+
 bool isResourceType(Type type) { return isa<TensorViewType, TextureType, SamplerType>(type); }
 
+// Signless integers carry no signedness; the host already range-checked the leaf against its logical dtype, so the
+// bits only have to fit.
 LogicalResult fitsInteger(IntegerType type, int64_t value) {
     const unsigned width = type.getWidth();
     if (width == 1)
@@ -27,34 +33,107 @@ LogicalResult fitsInteger(IntegerType type, int64_t value) {
             return failure();
         return success(APInt(64, static_cast<uint64_t>(value)).isIntN(width));
     }
-    return success(APInt(64, value, /*isSigned=*/true).isSignedIntN(width));
+    const bool fitsSigned = APInt(64, value, /*isSigned=*/true).isSignedIntN(width);
+    if (type.isSigned() || value < 0)
+        return success(fitsSigned);
+    return success(fitsSigned || APInt(64, static_cast<uint64_t>(value)).isIntN(width));
 }
 
-FailureOr<Value> materializeConstant(OpBuilder &builder, Location location, Type type,
-                                     const KernelHostConstant &constant, StringRef name) {
-    if (auto integerType = dyn_cast<IntegerType>(type)) {
-        int64_t value = constant.integer;
-        if (constant.kind == KernelHostConstant::Kind::Boolean) {
-            if (integerType.getWidth() != 1)
-                return emitError(location)
-                       << "host constant '" << name << "' is a boolean but kernel argument type is " << type;
-            value = constant.boolean ? 1 : 0;
-        } else if (constant.kind != KernelHostConstant::Kind::Integer) {
-            return emitError(location) << "host constant '" << name << "' is not an integer for kernel argument type "
-                                       << type;
+class ConstantBuilder {
+public:
+    ConstantBuilder(OpBuilder &builder, Location location, ModuleOp module, const KernelHostConstant &constant)
+        : builder_(builder), location_(location), module_(module), constant_(constant) {}
+
+    FailureOr<Value> build(Type type) {
+        FailureOr<Value> value = assemble(type);
+        if (failed(value))
+            return failure();
+        if (next_ != constant_.leaves.size())
+            return error() << "has " << constant_.leaves.size() << " scalars but kernel argument type " << type
+                           << " takes " << next_;
+        return value;
+    }
+
+private:
+    InFlightDiagnostic error() { return emitError(location_) << "host constant '" << constant_.name << "' "; }
+
+    FailureOr<Attribute> scalar(Type type) {
+        if (next_ >= constant_.leaves.size())
+            return error() << "has too few scalars for kernel argument type " << type;
+        const Leaf &leaf = constant_.leaves[next_++];
+        if (auto integerType = dyn_cast<IntegerType>(type)) {
+            int64_t value = leaf.integer;
+            if (leaf.kind == Leaf::Kind::Boolean) {
+                if (integerType.getWidth() != 1)
+                    return error() << "is a boolean where kernel argument type is " << type;
+                value = leaf.boolean ? 1 : 0;
+            } else if (leaf.kind != Leaf::Kind::Integer) {
+                return error() << "is not an integer for kernel argument type " << type;
+            }
+            if (failed(fitsInteger(integerType, value)))
+                return error() << "does not fit kernel argument type " << type;
+            return Attribute(IntegerAttr::get(integerType, value));
         }
-        if (failed(fitsInteger(integerType, value)))
-            return emitError(location) << "host constant '" << name << "' does not fit kernel argument type " << type;
-        return arith::ConstantOp::create(builder, location, IntegerAttr::get(integerType, value)).getResult();
+        if (auto floatType = dyn_cast<FloatType>(type)) {
+            if (leaf.kind != Leaf::Kind::Float)
+                return error() << "is not a float for kernel argument type " << type;
+            return Attribute(FloatAttr::get(floatType, leaf.floating));
+        }
+        return error() << "cannot specialize kernel argument type " << type;
     }
-    if (auto floatType = dyn_cast<FloatType>(type)) {
-        if (constant.kind != KernelHostConstant::Kind::Float)
-            return emitError(location) << "host constant '" << name << "' is not a float for kernel argument type "
-                                       << type;
-        return arith::ConstantOp::create(builder, location, FloatAttr::get(floatType, constant.floating)).getResult();
+
+    FailureOr<Value> assemble(Type type) {
+        if (isa<IntegerType, FloatType>(type)) {
+            FailureOr<Attribute> attribute = scalar(type);
+            if (failed(attribute))
+                return failure();
+            return arith::ConstantOp::create(builder_, location_, cast<TypedAttr>(*attribute)).getResult();
+        }
+        if (auto shaped = dyn_cast<ShapedType>(type); shaped && isa<RankedTensorType, VectorType>(type)) {
+            if (!shaped.hasStaticShape() || !isa<IntegerType, FloatType>(shaped.getElementType()))
+                return error() << "cannot specialize kernel argument type " << type;
+            SmallVector<Attribute> elements;
+            elements.reserve(shaped.getNumElements());
+            for (int64_t index = 0; index < shaped.getNumElements(); ++index) {
+                FailureOr<Attribute> element = scalar(shaped.getElementType());
+                if (failed(element))
+                    return failure();
+                elements.push_back(*element);
+            }
+            return arith::ConstantOp::create(builder_, location_, DenseElementsAttr::get(shaped, elements)).getResult();
+        }
+        if (auto structure = dyn_cast<StructType>(type)) {
+            auto fields = resolveStructFields(structure, module_);
+            if (failed(fields))
+                return error() << "has no declaration for kernel argument struct " << type;
+            SmallVector<Value> members;
+            for (Type field : fields->second) {
+                FailureOr<Value> member = assemble(field);
+                if (failed(member))
+                    return failure();
+                members.push_back(*member);
+            }
+            return StructCreateOp::create(builder_, location_, type, members, structure.getName()).getResult();
+        }
+        if (auto tuple = dyn_cast<TupleType>(type)) {
+            SmallVector<Value> members;
+            for (Type element : tuple.getTypes()) {
+                FailureOr<Value> member = assemble(element);
+                if (failed(member))
+                    return failure();
+                members.push_back(*member);
+            }
+            return TupleCreateOp::create(builder_, location_, tuple, members).getResult();
+        }
+        return error() << "cannot specialize kernel argument type " << type;
     }
-    return emitError(location) << "host constant '" << name << "' cannot specialize kernel argument type " << type;
-}
+
+    OpBuilder &builder_;
+    Location location_;
+    ModuleOp module_;
+    const KernelHostConstant &constant_;
+    size_t next_ = 0;
+};
 
 } // namespace
 
@@ -78,6 +157,7 @@ LogicalResult specializeKernelHostConstants(func::FuncOp entry, ArrayRef<KernelH
     llvm::BitVector erase(entry.getNumArguments(), false);
     mlir::Block &block = entry.getBody().front();
     OpBuilder builder(&block, block.begin());
+    auto module = entry->getParentOfType<ModuleOp>();
     for (const KernelHostConstant &constant : constants) {
         if (constant.name.empty())
             return entry.emitError("kernel host constant has an empty name");
@@ -91,7 +171,7 @@ LogicalResult specializeKernelHostConstants(func::FuncOp entry, ArrayRef<KernelH
         Type type = entry.getArgument(index).getType();
         if (isResourceType(type))
             return entry.emitError() << "host constant '" << constant.name << "' cannot specialize a resource argument";
-        FailureOr<Value> materialized = materializeConstant(builder, entry.getLoc(), type, constant, constant.name);
+        FailureOr<Value> materialized = ConstantBuilder(builder, entry.getLoc(), module, constant).build(type);
         if (failed(materialized))
             return failure();
         entry.getArgument(index).replaceAllUsesWith(*materialized);

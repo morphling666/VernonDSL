@@ -1,4 +1,5 @@
 #include "VernonCompiler.h"
+#include "VernonCpuWorkgroupABI.h"
 #include "VernonVersions.h"
 #include "schedule_test_support.h"
 
@@ -103,6 +104,63 @@ TEST(CompilerRuntimeSynchronization, CpuArtifactCompilationDoesNotUseProcessGlob
         << stringValue(vernonCompileResultGetDiagnostics(compiled));
     EXPECT_EQ(vernonCompileResultGetArtifactCount(compiled), 1u);
     EXPECT_EQ(vernonCompileResultGetCpuEntry(compiled, "synchronize", std::strlen("synchronize")), nullptr);
+    vernonCompileResultDestroy(compiled);
+    vernonCompilerDestroy(compiler);
+}
+
+TEST(CompilerRuntimeSynchronization, ReloadedCpuArtifactResolvesBarrierEntryThatRequiresLaneCoroutines) {
+    VernonCompilerContext *compiler = vernonCompilerCreate();
+    ASSERT_NE(compiler, nullptr);
+    const VernonCpuRuntimeHelpers helpers{sizeof(VernonCpuRuntimeHelpers), vernonCpuWorkgroupAddress,
+                                          vernonCpuLaneAddress, vernonCpuWorkgroupBarrier, vernonCpuWorkgroupLane};
+    ASSERT_EQ(vernonCompilerRegisterCpuRuntimeHelpers(compiler, &helpers), VERNON_STATUS_OK);
+    VernonCompileResult *compiled = vernonCompilerCompileMlir(compiler, synchronizationModule,
+                                                              sizeof(synchronizationModule) - 1, VERNON_TARGET_CPU);
+    ASSERT_NE(compiled, nullptr);
+    ASSERT_EQ(vernonCompileResultGetStatus(compiled), VERNON_STATUS_OK)
+        << stringValue(vernonCompileResultGetDiagnostics(compiled));
+    ASSERT_EQ(vernonCompileResultGetArtifactCount(compiled), 1u);
+    EXPECT_NE(vernonCompileResultGetCpuEntry(compiled, "synchronize", std::strlen("synchronize")), nullptr);
+
+    const VernonStringView names[2]{vernonCompileResultGetArtifactName(compiled, 0),
+                                    vernonCompileResultGetArtifactName(compiled, 0)};
+    const VernonStringView data[2]{vernonCompileResultGetArtifactData(compiled, 0),
+                                   vernonCompileResultGetArtifactData(compiled, 0)};
+    const VernonStringView reflection = vernonCompileResultGetReflection(compiled);
+    VernonCompileResult *loaded = vernonCompilerLoadCompiled(compiler, VERNON_TARGET_CPU, reflection, names, data, 1);
+    ASSERT_NE(loaded, nullptr);
+    ASSERT_EQ(vernonCompileResultGetStatus(loaded), VERNON_STATUS_OK)
+        << stringValue(vernonCompileResultGetDiagnostics(loaded));
+    EXPECT_EQ(stringValue(vernonCompileResultGetReflection(loaded)), stringValue(reflection));
+    const VernonCpuEntryPoint entry = vernonCompileResultGetCpuEntry(loaded, "synchronize", std::strlen("synchronize"));
+    ASSERT_NE(entry, nullptr);
+
+    std::array<int32_t, 10> output{};
+    std::array<unsigned char, 256> arguments{};
+    int32_t *outputPointer = output.data();
+    std::memcpy(arguments.data(), &outputPointer, sizeof(outputPointer));
+    VernonCpuRange range{};
+    range.struct_size = sizeof(range);
+    range.arguments = arguments.data();
+    range.arguments_size = arguments.size();
+    range.grid[0] = range.grid[1] = range.grid[2] = 1;
+    range.workgroup[0] = 4;
+    range.workgroup[1] = range.workgroup[2] = 1;
+    range.lane_end = 4;
+    const VernonCpuInvocation invocation{&range, VERNON_CPU_RANGE_ARGUMENTS_SIZE, nullptr, 0, nullptr};
+    EXPECT_EQ(entry(&invocation), VERNON_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(output, (std::array<int32_t, 10>{}));
+
+    VernonCompileResult *twoObjects =
+        vernonCompilerLoadCompiled(compiler, VERNON_TARGET_CPU, reflection, names, data, 2);
+    ASSERT_NE(twoObjects, nullptr);
+    EXPECT_EQ(vernonCompileResultGetStatus(twoObjects), VERNON_STATUS_INVALID_ARGUMENT);
+    EXPECT_NE(stringValue(vernonCompileResultGetDiagnostics(twoObjects)).find("exactly one relocatable object"),
+              std::string::npos);
+    EXPECT_EQ(vernonCompileResultGetCpuEntry(twoObjects, "synchronize", std::strlen("synchronize")), nullptr);
+
+    vernonCompileResultDestroy(twoObjects);
+    vernonCompileResultDestroy(loaded);
     vernonCompileResultDestroy(compiled);
     vernonCompilerDestroy(compiler);
 }

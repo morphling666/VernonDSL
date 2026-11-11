@@ -1,12 +1,11 @@
 from __future__ import annotations
 
 import ast
-import copy
 from pathlib import Path
 
 from ..ad import ProgramTransformSpec
 from ..diagnostics import CompileError, SourceLocation
-from ..language.ast_utils import detach_shared_nodes, dotted_name, strip_docstrings
+from ..language.ast_utils import clone_tree, detach_shared_nodes, dotted_name, strip_docstrings
 from ..language.stage_registry import ENTRY_DECORATORS, GRAPHICS_STAGES, STAGE_BY_DECORATOR
 from ..module_graph import clear_project_cache, load_project
 from ..struct_methods import normalize_struct_methods
@@ -193,7 +192,7 @@ class Compiler:
         project = load_project(request.source_path, request.specializations, request.entry)
         specialized_module = specialize_frontend_module(project.module, request)
         mlir = self.compile_module(
-            copy.deepcopy(specialized_module),
+            clone_tree(specialized_module),
             filename=str(request.source_path),
             dependencies=project.dependencies,
             declared_features=project.features,

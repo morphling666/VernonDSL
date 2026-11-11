@@ -2,9 +2,67 @@ from __future__ import annotations
 
 import ast
 import copy
+from typing import Any, TypeVar
 
 # Nodes without fields or a location, which the parser shares across every tree.
 STATELESS_NODES = (ast.expr_context, ast.boolop, ast.operator, ast.unaryop, ast.cmpop)
+
+_T = TypeVar("_T")
+_ATOMIC = (str, int, float, complex, bytes, type(None), type(Ellipsis), type)
+
+
+def clone_tree(value: _T) -> _T:
+    """`copy.deepcopy` for compiler data: AST nodes, builtin containers and dataclass instances are copied directly
+    instead of through the generic reduce protocol, which dominates frontend time on large kernels. Objects reached
+    more than once stay shared in the copy, stateless nodes stay shared with the original, and every other object is
+    copied by `copy.deepcopy`."""
+
+    return _clone(value, {})
+
+
+def _clone(value: Any, memo: dict[int, Any]) -> Any:
+    if isinstance(value, _ATOMIC) or isinstance(value, STATELESS_NODES):
+        return value
+    key = id(value)
+    if key in memo:
+        return memo[key]
+    kind = type(value)
+    if kind is list:
+        result: Any = []
+        memo[key] = result
+        result.extend(_clone(item, memo) for item in value)
+        return result
+    if kind is dict:
+        result = {}
+        memo[key] = result
+        for name, item in value.items():
+            result[_clone(name, memo)] = _clone(item, memo)
+        return result
+    if kind is tuple or kind is set or kind is frozenset:
+        result = kind(_clone(item, memo) for item in value)
+        memo[key] = result
+        return result
+    if isinstance(value, ast.AST) or (_plain_dataclass(kind) and hasattr(value, "__dict__")):
+        result = kind.__new__(kind)
+        memo[key] = result
+        state = result.__dict__
+        for name, item in value.__dict__.items():
+            state[name] = _clone(item, memo)
+        return result
+    return copy.deepcopy(value, memo)
+
+
+def _plain_dataclass(kind: type) -> bool:
+    """A dataclass that copies as its `__dict__`: one with its own copy or pickle hooks, inherited or not, copies
+    through `copy.deepcopy`."""
+    return (
+        hasattr(kind, "__dataclass_fields__")
+        and getattr(kind, "__deepcopy__", None) is None
+        and kind.__reduce_ex__ is object.__reduce_ex__
+        and kind.__reduce__ is object.__reduce__
+        and getattr(kind, "__getstate__", object.__getstate__) is object.__getstate__
+        and getattr(kind, "__setstate__", None) is None
+    )
 
 
 def strip_docstrings(tree: ast.Module) -> None:
@@ -35,7 +93,7 @@ def detach_shared_nodes(tree: ast.AST) -> None:
                 if not isinstance(child, ast.AST) or isinstance(child, STATELESS_NODES):
                     continue
                 if id(child) in seen:
-                    child = copy.deepcopy(child)
+                    child = clone_tree(child)
                     if isinstance(value, list):
                         value[index] = child
                     else:

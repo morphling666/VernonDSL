@@ -134,6 +134,8 @@ void bindNativeCompiler(nb::module_ &module) {
              nb::arg("shape_facts") = std::vector<std::tuple<std::string, std::string, std::vector<uint64_t>>>{})
         .def("compile_program_result", &compileProgramResult, nb::arg("mlir"), nb::arg("target"),
              nb::arg("options") = nb::dict(), nb::arg("graphics_binding_layout") = std::string())
+        .def("load_compiled_result", &loadCompiledResult, nb::arg("target"), nb::arg("reflection"),
+             nb::arg("artifacts"))
         .def("link_graphics_bindings_result", &linkGraphicsBindingsResult, nb::arg("modules"));
     module.def("_compile_cpu_program_results", &compileCpuProgramResults, nb::arg("modules"),
                nb::arg("options") = nb::dict());

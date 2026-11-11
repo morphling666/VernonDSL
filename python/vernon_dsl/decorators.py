@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar, overload
 from ._markers import dsl_kind, mark, record_declaration_source
 
 if TYPE_CHECKING:
+    from ._runtime.kernel import WorkgroupSize
     from .runtime import Kernel
 
 _T = TypeVar("_T")
@@ -70,17 +71,18 @@ def func(function: Callable[..., Any] | None = None, *, shared: bool = False) ->
 
 
 @overload
-def kernel(function: Callable[..., Any], *, workgroup_size: tuple[int, int, int] = (1, 1, 1)) -> Kernel: ...
+def kernel(function: Callable[..., Any], *, workgroup_size: WorkgroupSize = (1, 1, 1)) -> Kernel: ...
 
 
 @overload
 def kernel(
-    function: None = None, *, workgroup_size: tuple[int, int, int] = (1, 1, 1)
+    function: None = None, *, workgroup_size: WorkgroupSize = (1, 1, 1)
 ) -> Callable[[Callable[..., Any]], Kernel]: ...
 
 
-def kernel(function: Callable[..., Any] | None = None, *, workgroup_size: tuple[int, int, int] = (1, 1, 1)) -> Any:
-    """Declare a compute entry point."""
+def kernel(function: Callable[..., Any] | None = None, *, workgroup_size: WorkgroupSize = (1, 1, 1)) -> Any:
+    """Declare a compute entry point. A workgroup dimension is a positive integer, or an `i32` or `u32`
+    specialization whose value each launch's key supplies."""
 
     def decorate(value: _T) -> _T:
         from .runtime import Kernel

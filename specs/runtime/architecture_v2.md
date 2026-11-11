@@ -450,7 +450,10 @@ index allows before publication.
   zeros starts with a fill operation. So does an export or a gradient that
   starts as zeros: the caller allocates it for the call and does not upload
   its zeros, and the fills of such slots come first in the fragment, their
-  arguments side by side in the record.
+  arguments side by side in the record. Nothing uploads a transient's
+  values, so a `vd.storage.from_values` in `Module.forward()` must be an
+  export, an initial value a kernel updates and `forward()` returns; the
+  capture rejects one that is not.
 - **A boundary argument has a site per binding.** A slot's first binding is
   its offset; each further binding writes the same bytes again, a buffer's
   address as an `ADDRESS` field and a scalar's bytes as a `VALUE` field, and

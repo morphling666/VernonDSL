@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import ast
-import copy
 import importlib.machinery
 import re
 import sys
@@ -21,7 +20,7 @@ from .diagnostics import (
 )
 from .frontend.abi import attribute_layout
 from .frontend.model import ConcreteType
-from .language.ast_utils import call_name
+from .language.ast_utils import call_name, clone_tree
 from .language.ast_utils import decorator_name as _decorator_name
 from .language.ast_utils import dotted_name as _dotted_name
 from .language.scalar_types import SCALAR_ALIASES, SCALAR_TYPES
@@ -142,7 +141,7 @@ def hoist_handle_methods(tree: ast.Module, error: Callable[[ast.AST, str], Excep
             decorators = [_decorator_name(item) for item in member.decorator_list]
             if sorted(decorators) not in (["extern"], ["extern", "staticmethod"]):
                 raise error(member, f"handle '{node.name}' declares only externs, as methods or @staticmethod ones")
-            function = copy.deepcopy(member)
+            function = clone_tree(member)
             function.name = handle_method_name(node.name, member.name)
             function.decorator_list = [
                 item for item, name in zip(function.decorator_list, decorators, strict=True) if name == "extern"
@@ -417,11 +416,11 @@ class _ModuleGraphCache:
             cached = self._parsed_modules.get(path)
         if cached is None or source_file_digest(path) != cached[0]:
             return None
-        return copy.deepcopy(cached[1])
+        return clone_tree(cached[1])
 
     def store_parsed_module(self, module: _Module) -> None:
         with self._lock:
-            self._parsed_modules[module.path] = (source_text_digest(module.source), copy.deepcopy(module))
+            self._parsed_modules[module.path] = (source_text_digest(module.source), clone_tree(module))
 
     def clear(self) -> None:
         with self._lock:
@@ -584,6 +583,11 @@ class _Specializer(ast.NodeTransformer):
                 argument.annotation = self.visit(argument.annotation)
         if node.returns is not None:
             node.returns = self.visit(node.returns)
+        for decorator in node.decorator_list:
+            if isinstance(decorator, ast.Call) and _decorator_name(decorator) == "kernel":
+                for keyword in decorator.keywords:
+                    if keyword.arg == "workgroup_size":
+                        keyword.value = self.visit(keyword.value)
         node.args.args = kept_arguments
         node.body = self._specialize_statements(node.body)
         for value in ast.walk(ast.Module(body=node.body, type_ignores=[])):
@@ -708,7 +712,7 @@ class _Specializer(ast.NodeTransformer):
                     value=ast.Name(id="Annotated", ctx=ast.Load()),
                     slice=ast.Tuple(
                         elts=[
-                            copy.deepcopy(annotation),
+                            clone_tree(annotation),
                             ast.Call(
                                 func=ast.Name(id="attribute", ctx=ast.Load()),
                                 args=[],
@@ -776,7 +780,7 @@ class _Specializer(ast.NodeTransformer):
                     self._fail(value, f"static loop variable '{name}' is assigned in its body")
         expanded: list[ast.stmt] = []
         for index in range(*bounds):
-            body = [_SubstituteName(name, index).visit(copy.deepcopy(statement)) for statement in node.body]
+            body = [_SubstituteName(name, index).visit(clone_tree(statement)) for statement in node.body]
             expanded.extend(self._specialize_statements(body))
             self._expanded_statements += sum(isinstance(value, ast.stmt) for value in ast.walk(ast.Module(body, [])))
             if self._expanded_statements > _STATIC_EXPANSION_BUDGET:
@@ -1190,7 +1194,7 @@ class ModuleGraph:
                     continue
                 if isinstance(definition, ast.ClassDef) and not _is_dsl_class(definition):
                     continue
-                transformed = copy.deepcopy(definition)
+                transformed = clone_tree(definition)
                 transformed = _Specializer(self, module, emitted_names).visit(transformed)
                 assert isinstance(transformed, (ast.FunctionDef, ast.ClassDef))
                 if module.library is not None and isinstance(transformed, ast.FunctionDef):
@@ -1227,7 +1231,7 @@ class ModuleGraph:
         # Analysis runs on hoisted methods so pruning and call-graph checks see calls hidden behind receiver syntax.
         # The emitted source keeps methods inside their classes: the frontend hoists them again and needs the
         # method tables to resolve calls on receivers whose type is known only after inference.
-        analysis = normalize_struct_methods(ast.Module(body=copy.deepcopy(body), type_ignores=[]), str(root.path))
+        analysis = normalize_struct_methods(ast.Module(body=clone_tree(body), type_ignores=[]), str(root.path))
         analysis_body = analysis.body
         for statement in analysis_body:
             if isinstance(statement, ast.FunctionDef):

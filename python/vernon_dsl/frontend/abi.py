@@ -109,6 +109,11 @@ def value_abi_extent(
     return size, alignment
 
 
+# The most workgroup storage any target gives a kernel, the CPU's (kMaxWorkgroupStorageLimit); each target's compile
+# checks its own limit.
+MAX_WORKGROUP_STORAGE = 64 * 1024
+
+
 def workgroup_physical_bytes(
     element: ConcreteType,
     shape: tuple[int, ...],

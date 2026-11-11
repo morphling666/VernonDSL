@@ -136,6 +136,22 @@ to a dynamic input or prior allocation derives its concrete shape from that
 source for each invocation. The descriptor and artifact-identity boundary is
 defined by [`language/tensor_view.md`](../language/tensor_view.md).
 
+A kernel or pipeline argument that `forward()` takes from Module state rather
+than from a forward parameter is a host constant of that call. It may have any
+type the parameter accepts as a Value input (scalar, `Tensor`, `Vector`,
+`Matrix`, shared Struct, or tuple). It is packed by the same conversion a Value
+input takes, against the parameter's annotation, and flattened to the scalars
+of that Value in field and row-major order. The kernel specialization pass
+assembles the constant from those scalars by the parameter's IR type, in the
+compute entry or in each graphics stage that declares the parameter; the stages
+that share a parameter must agree on its annotation. The
+reuse key holds such values by value: Python and NumPy scalars, tuples,
+read-only arrays, and shared Struct values made of these, which are frozen.
+Anything else, such as a writable array, a list or a dict, enters the key by
+type and is refused as a constant because a cached Program would not see it
+change; it belongs in a tuple, a read-only array, or a forward parameter. A
+`Tensor` of Structs has no constant form.
+
 ## 6. Stage and Node binding
 
 Program Values and Stage-local physical endpoints are different ABI layers.

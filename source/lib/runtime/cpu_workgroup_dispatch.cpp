@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -79,6 +80,9 @@ struct SharedAllocation {
 
 class CpuWorkgroupContext {
 public:
+    // A group whose lanes all run on one thread is exclusive, and its arenas take no locks.
+    explicit CpuWorkgroupContext(bool exclusive) noexcept : primal_(exclusive), pullback_(exclusive) {}
+
     uint64_t address(uint64_t site, size_t size, size_t alignment, size_t offset) noexcept {
         if (site & kPullbackAllocationSiteBit)
             return pullback_.address(*this, site, size, alignment, offset);
@@ -117,15 +121,42 @@ public:
         return {};
     }
 
+    // Readies the context for the next group of the same dispatch: its storage keeps the sites and reads zero again,
+    // and the sites are open until that group's first phase, which may reach ones this group did not.
+    void reset() noexcept {
+        primal_.reset();
+        pullback_.reset();
+        status_.store(VERNON_STATUS_OK, std::memory_order_release);
+    }
+
+    // Readies the context for another kernel, whose sites number other allocations; the primal arena keeps its storage.
+    // Only a failed group leaves a diagnostic, and a failed dispatch runs no further groups, so `reset` keeps it.
+    void clear() noexcept {
+        primal_.clear();
+        pullback_.clear();
+        try {
+            std::lock_guard lock(diagnosticMutex_);
+            diagnostic_.clear();
+        } catch (...) {
+        }
+        status_.store(VERNON_STATUS_OK, std::memory_order_release);
+    }
+
 private:
-    static constexpr size_t kArenaSize = 16 * 1024;
+    // The CPU's 64 KiB workgroup storage limit (kMaxWorkgroupStorageLimit), and as much again for the subgroup
+    // emulation's scratch, which the limit does not count.
+    static constexpr size_t kArenaSize = 128 * 1024;
 
     class Arena {
     public:
+        explicit Arena(bool exclusive) noexcept : exclusive(exclusive) {}
+
         uint64_t address(CpuWorkgroupContext &workgroup, uint64_t site, size_t size, size_t alignment, size_t offset,
                          const char *kind) noexcept {
             try {
-                std::lock_guard lock(mutex);
+                std::unique_lock lock(mutex, std::defer_lock);
+                if (!exclusive)
+                    lock.lock();
                 if (workgroup.status() != VERNON_STATUS_OK)
                     return 0;
                 if (!size || !alignment || alignment > kArenaSize || (alignment & (alignment - 1)) || offset >= size) {
@@ -155,7 +186,6 @@ private:
                         return 0;
                     }
                     addressBase = storage.get();
-                    std::memset(addressBase, 0, kArenaSize);
                 }
                 if (nextOffset > kArenaSize - (alignment - 1)) {
                     workgroup.fail(VERNON_STATUS_INTERNAL_ERROR, "workgroup allocation alignment overflows");
@@ -163,11 +193,13 @@ private:
                 }
                 const size_t aligned = (nextOffset + alignment - 1) & ~(alignment - 1);
                 if (size > kArenaSize - aligned) {
-                    std::string diagnostic = std::string(kind) + " storage exceeds the 16 KiB budget";
+                    std::string diagnostic =
+                        std::string(kind) + " storage exceeds the " + std::to_string(kArenaSize / 1024) + " KiB arena";
                     workgroup.fail(VERNON_STATUS_INTERNAL_ERROR, diagnostic.c_str());
                     return 0;
                 }
                 allocations.push_back({site, aligned, size, alignment});
+                std::memset(addressBase + nextOffset, 0, aligned + size - nextOffset);
                 nextOffset = aligned + size;
                 return reinterpret_cast<uint64_t>(addressBase + aligned + offset);
             } catch (...) {
@@ -178,10 +210,25 @@ private:
 
         void seal() noexcept {
             try {
-                std::lock_guard lock(mutex);
+                std::unique_lock lock(mutex, std::defer_lock);
+                if (!exclusive)
+                    lock.lock();
                 sealed = true;
             } catch (...) {
             }
+        }
+
+        void reset() noexcept {
+            if (addressBase)
+                std::memset(addressBase, 0, nextOffset);
+            sealed = false;
+        }
+
+        // `address` zeroes each allocation it makes, so the storage need not be zeroed here.
+        void clear() noexcept {
+            sealed = false;
+            allocations.clear();
+            nextOffset = 0;
         }
 
     private:
@@ -191,6 +238,7 @@ private:
             }
         };
 
+        bool exclusive{};
         std::mutex mutex;
         std::unique_ptr<unsigned char, StorageDeleter> storage;
         unsigned char *addressBase{};
@@ -201,10 +249,14 @@ private:
 
     class DynamicArena {
     public:
+        explicit DynamicArena(bool exclusive) noexcept : exclusive(exclusive) {}
+
         uint64_t address(CpuWorkgroupContext &workgroup, uint64_t site, size_t size, size_t alignment,
                          size_t offset) noexcept {
             try {
-                std::lock_guard lock(mutex);
+                std::unique_lock lock(mutex, std::defer_lock);
+                if (!exclusive)
+                    lock.lock();
                 if (workgroup.status() != VERNON_STATUS_OK)
                     return 0;
                 if (!size || !alignment || (alignment & (alignment - 1)) || offset >= size ||
@@ -249,10 +301,23 @@ private:
 
         void seal() noexcept {
             try {
-                std::lock_guard lock(mutex);
+                std::unique_lock lock(mutex, std::defer_lock);
+                if (!exclusive)
+                    lock.lock();
                 sealed = true;
             } catch (...) {
             }
+        }
+
+        void reset() noexcept {
+            for (DynamicAllocation &allocation : allocations)
+                std::memset(allocation.address, 0, allocation.size);
+            sealed = false;
+        }
+
+        void clear() noexcept {
+            allocations.clear();
+            sealed = false;
         }
 
     private:
@@ -264,6 +329,7 @@ private:
             unsigned char *address{};
         };
 
+        bool exclusive{};
         std::mutex mutex;
         std::vector<DynamicAllocation> allocations;
         bool sealed{};
@@ -282,21 +348,31 @@ struct LaneAllocation {
     size_t alignment{};
     size_t stride{};
     size_t blockStride{};
+    size_t storageSize{};
+    size_t rawSize{};
     std::unique_ptr<unsigned char[]> storage;
     unsigned char *address{};
+};
+
+struct SpareLaneStorage {
+    std::unique_ptr<unsigned char[]> storage;
+    size_t rawSize{};
 };
 
 class CpuLaneArena {
     static constexpr size_t kLaneBlockWidth = 8;
     static constexpr size_t kCacheAlignment = 64;
+    static constexpr size_t kSpareLimit = 16;
 
 public:
-    explicit CpuLaneArena(size_t laneCount) : laneCount_(laneCount) {}
+    CpuLaneArena(size_t laneCount, bool exclusive) : laneCount_(laneCount), exclusive_(exclusive) {}
 
     uint64_t address(CpuWorkgroupContext &workgroup, uint64_t site, size_t size, size_t alignment, size_t offset,
                      size_t lane) noexcept {
         try {
-            std::lock_guard lock(mutex_);
+            std::unique_lock lock(mutex_, std::defer_lock);
+            if (!exclusive_)
+                lock.lock();
             if (!alignment || (alignment & (alignment - 1)) || (size ? offset >= size : offset != 0) ||
                 size > std::numeric_limits<size_t>::max() - (alignment - 1) || lane >= laneCount_) {
                 workgroup.fail(VERNON_STATUS_INTERNAL_ERROR, "invalid lane-private allocation request");
@@ -337,7 +413,20 @@ public:
                     workgroup.fail(VERNON_STATUS_INTERNAL_ERROR, "lane-private allocation size overflows");
                     return 0;
                 }
-                found->storage.reset(new (std::nothrow) unsigned char[allocationSize + storageAlignment - 1]);
+                const size_t rawSize = allocationSize + storageAlignment - 1;
+                // The smallest spare that fits, so a small site leaves the large buffers to the sites that need them.
+                auto spare = spare_.end();
+                for (auto candidate = spare_.begin(); candidate != spare_.end(); ++candidate)
+                    if (candidate->rawSize >= rawSize && (spare == spare_.end() || candidate->rawSize < spare->rawSize))
+                        spare = candidate;
+                if (spare != spare_.end()) {
+                    found->storage = std::move(spare->storage);
+                    found->rawSize = spare->rawSize;
+                    spare_.erase(spare);
+                } else {
+                    found->storage.reset(new (std::nothrow) unsigned char[rawSize]);
+                    found->rawSize = rawSize;
+                }
                 if (!found->storage) {
                     workgroup.fail(VERNON_STATUS_INTERNAL_ERROR, "cannot allocate lane-private storage");
                     return 0;
@@ -345,7 +434,9 @@ public:
                 const uintptr_t raw = reinterpret_cast<uintptr_t>(found->storage.get());
                 found->address =
                     reinterpret_cast<unsigned char *>((raw + storageAlignment - 1) & ~(storageAlignment - 1));
-                std::memset(found->address, 0, allocationSize);
+                found->storageSize = allocationSize;
+                if (site != VERNON_CPU_LANE_COROUTINE_FRAME_SITE)
+                    std::memset(found->address, 0, allocationSize);
             }
             const size_t block = lane / kLaneBlockWidth;
             const size_t blockLane = lane % kLaneBlockWidth;
@@ -357,10 +448,41 @@ public:
         }
     }
 
+    // A reused arena reads zero again. A coroutine frame is its coroutine's to initialize when the lane starts, so it
+    // is never zeroed.
+    void reset() noexcept {
+        for (LaneAllocation &allocation : allocations_)
+            if (allocation.address && allocation.site != VERNON_CPU_LANE_COROUTINE_FRAME_SITE)
+                std::memset(allocation.address, 0, allocation.storageSize);
+    }
+
+    // Readies the arena for another kernel, whose sites number other allocations; their buffers serve its sites. At
+    // most kSpareLimit spares are kept, the largest, which serve the most sites.
+    void clear() noexcept {
+        try {
+            for (LaneAllocation &allocation : allocations_)
+                if (allocation.storage)
+                    spare_.push_back({std::move(allocation.storage), allocation.rawSize});
+            if (spare_.size() > kSpareLimit) {
+                std::nth_element(spare_.begin(), spare_.begin() + kSpareLimit, spare_.end(),
+                                 [](const SpareLaneStorage &left, const SpareLaneStorage &right) {
+                                     return left.rawSize > right.rawSize;
+                                 });
+                spare_.resize(kSpareLimit);
+            }
+        } catch (...) {
+        }
+        allocations_.clear();
+    }
+
+    size_t laneCount() const noexcept { return laneCount_; }
+
 private:
     size_t laneCount_{};
+    bool exclusive_{};
     std::mutex mutex_;
     std::vector<LaneAllocation> allocations_;
+    std::vector<SpareLaneStorage> spare_;
     unsigned char empty_{};
 };
 
@@ -558,10 +680,24 @@ private:
 
     struct GroupState {
         GroupState(size_t workgroupVolume, size_t chunkCount, size_t groupLinear, size_t runnerBegin)
-            : laneArena(workgroupVolume), chunkCount(chunkCount), groupLinear(groupLinear), runnerBegin(runnerBegin) {}
+            : context(chunkCount == 1), laneArena(workgroupVolume, chunkCount == 1), laneCoroutines(workgroupVolume),
+              chunkCount(chunkCount), groupLinear(groupLinear), runnerBegin(runnerBegin) {}
+
+        void reset(size_t nextGroupLinear) noexcept {
+            context.reset();
+            laneArena.reset();
+            std::fill(laneCoroutines.begin(), laneCoroutines.end(), nullptr);
+            groupLinear = nextGroupLinear;
+        }
+
+        void clear() noexcept {
+            context.clear();
+            laneArena.clear();
+        }
 
         CpuWorkgroupContext context;
         CpuLaneArena laneArena;
+        std::vector<void *> laneCoroutines;
         size_t chunkCount{};
         size_t groupLinear{};
         size_t runnerBegin{};
@@ -602,6 +738,7 @@ private:
         range.active_lane = laneBegin;
         range.phase = phase;
         range.outcome = VERNON_CPU_RANGE_COMPLETE;
+        range.lane_coroutines = groupState.laneCoroutines.data();
         VernonStatus rangeStatus = VERNON_STATUS_INTERNAL_ERROR;
         std::string exceptionDiagnostic;
         {
@@ -640,8 +777,8 @@ private:
         return true;
     }
 
-    bool runWholeGroup(size_t groupLinear) noexcept {
-        GroupState group(workgroupVolume_, 1, groupLinear, 0);
+    bool runWholeGroup(GroupState &group, size_t groupLinear) noexcept {
+        group.reset(groupLinear);
         for (uint64_t phase = 0;; ++phase) {
             VernonCpuRange range{};
             if (!invokeRange(group, 0, workgroupVolume_, phase, range))
@@ -652,9 +789,59 @@ private:
         }
     }
 
+    // A thread's whole-group states outlive its dispatches, so a launch reuses the arenas and coroutine frames of the
+    // last one instead of allocating and zeroing them; a dispatch is never nested, so a thread uses one at a time.
+    class CachedGroup {
+    public:
+        explicit CachedGroup(size_t workgroupVolume) {
+            auto &cache = threadCache();
+            const auto found = std::find_if(cache.begin(), cache.end(), [&](const std::unique_ptr<GroupState> &state) {
+                return state->laneArena.laneCount() == workgroupVolume;
+            });
+            if (found != cache.end()) {
+                state_ = std::move(*found);
+                cache.erase(found);
+                state_->clear();
+            } else {
+                state_ = std::make_unique<GroupState>(workgroupVolume, 1, 0, 0);
+            }
+        }
+        // A thread keeps the states of its kCachedGroups most recent workgroup volumes, the last at the back.
+        ~CachedGroup() {
+            try {
+                auto &cache = threadCache();
+                cache.push_back(std::move(state_));
+                if (cache.size() > kCachedGroups)
+                    cache.erase(cache.begin());
+            } catch (...) {
+            }
+        }
+        CachedGroup(const CachedGroup &) = delete;
+        CachedGroup &operator=(const CachedGroup &) = delete;
+
+        GroupState &operator*() const noexcept { return *state_; }
+
+    private:
+        static constexpr size_t kCachedGroups = 4;
+
+        static std::vector<std::unique_ptr<GroupState>> &threadCache() {
+            thread_local std::vector<std::unique_ptr<GroupState>> cache;
+            return cache;
+        }
+
+        std::unique_ptr<GroupState> state_;
+    };
+
     void runGroupRanges(size_t runnerOrdinal) noexcept {
         constexpr size_t groupsPerClaim = 8;
-        if (!runWholeGroup(groupBegin_ + runnerOrdinal))
+        std::optional<CachedGroup> group;
+        try {
+            group.emplace(workgroupVolume_);
+        } catch (...) {
+            recordFailure(VERNON_STATUS_INTERNAL_ERROR, "cannot allocate CPU workgroup state");
+            return;
+        }
+        if (!runWholeGroup(**group, groupBegin_ + runnerOrdinal))
             return;
         while (status() == VERNON_STATUS_OK) {
             const size_t begin = nextGroupClaim_.fetch_add(groupsPerClaim, std::memory_order_relaxed);
@@ -662,7 +849,7 @@ private:
                 return;
             const size_t end = std::min(begin + groupsPerClaim, groupCount_);
             for (size_t groupLinear = begin; groupLinear < end && status() == VERNON_STATUS_OK; ++groupLinear)
-                if (!runWholeGroup(groupBegin_ + groupLinear))
+                if (!runWholeGroup(**group, groupBegin_ + groupLinear))
                     return;
         }
     }

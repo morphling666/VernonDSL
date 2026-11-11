@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import ast
-import copy
 from dataclasses import dataclass
 
 from .diagnostics import CompileError, copy_location, fix_missing_locations, node_location
+from .language.ast_utils import clone_tree
 
 
 def _name(node: ast.AST | None) -> str | None:
@@ -243,7 +243,7 @@ def normalize_struct_methods(module: ast.Module, filename: str) -> ast.Module:
             ):
                 if statement.target.id in fields:
                     _error(filename, statement, f"duplicate {kind.replace('_', ' ')} field '{statement.target.id}'")
-                fields[statement.target.id] = copy.deepcopy(statement.annotation)
+                fields[statement.target.id] = clone_tree(statement.annotation)
                 kept.append(statement)
                 continue
             if not isinstance(statement, ast.FunctionDef):
@@ -253,7 +253,7 @@ def normalize_struct_methods(module: ast.Module, filename: str) -> ast.Module:
             _validate_method(statement, kind, shared_struct, filename)
             helper_name = f"{node.name}__{statement.name}"
             methods[statement.name] = helper_name
-            helper = copy.deepcopy(statement)
+            helper = clone_tree(statement)
             helper.name = helper_name
             helper.args.args[0].annotation = copy_location(
                 ast.Name(id=node.name, ctx=ast.Load()),

@@ -12,9 +12,11 @@ from typing import Any, ClassVar
 
 import numpy as np
 
+from ._markers import is_struct_class
 from ._params import assemble_params, is_params, params_leaf_items
 from ._runtime.session import _SessionArtifactCache
 from ._runtime.tensor import TensorStorage, TensorView
+from .host_values import declared_fields
 
 _RUNTIME_FIELDS = frozenset({"_module_initialized", "_modules", "_program_cache", "_configuration_cache"})
 # Bumped by every Module attribute write; a child's write changes its parents' configurations too, so the counter is
@@ -42,6 +44,21 @@ def _annotation_signature(annotation: Any) -> Any:
         getattr(descriptor, "access", None),
         getattr(descriptor, "as_view", None),
     )
+
+
+def keyed_by_value(value: Any) -> bool:
+    """Whether a captured value enters the specialization key by value, which a kernel call needs to fold it as a
+    constant: scalars, tuples, read-only arrays and shared Struct values made of these. Anything else enters by
+    type and could change under a cached Program."""
+    if isinstance(value, (np.generic, str, int, float, bool, type(None))):
+        return True
+    if isinstance(value, tuple):
+        return all(keyed_by_value(member) for member in value)
+    if isinstance(value, np.ndarray):
+        return not value.flags.writeable
+    if is_struct_class(type(value)):
+        return all(keyed_by_value(getattr(value, name)) for name in declared_fields(type(value)))
+    return False
 
 
 @dataclass(frozen=True)
@@ -259,12 +276,22 @@ class Module:
                     repr(getattr(value, "_element_type", None)),
                     str(getattr(value, "access", "read_write")),
                 )
+            # The values `keyed_by_value` accepts enter by value; a Program refuses to fold any other.
             if isinstance(value, np.generic):
-                return ("scalar", str(value.dtype))
+                return ("scalar", str(value.dtype), value.item())
             if isinstance(value, (str, int, float, bool, type(None))):
                 return (type(value).__name__, value)
             if isinstance(value, tuple):
                 return ("tuple", tuple(signature(member) for member in value))
+            if isinstance(value, np.ndarray) and not value.flags.writeable:
+                return ("array", str(value.dtype), value.shape, value.tobytes())
+            if is_struct_class(type(value)):
+                return (
+                    "struct",
+                    type(value).__module__,
+                    type(value).__qualname__,
+                    tuple((name, signature(getattr(value, name))) for name in declared_fields(type(value))),
+                )
             return (type(value).__module__, type(value).__qualname__)
 
         def module_configuration(module: Module) -> tuple[Any, ...]:

@@ -5,6 +5,7 @@ import ctypes
 import hashlib
 import importlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -41,6 +42,7 @@ else:
 
 import vernon_dsl as vd  # noqa: E402
 import vernon_dsl._program_assets.compile_orchestration as compile_orchestration_module  # noqa: E402
+import vernon_dsl._program_assets.stage_cache as stage_cache_module  # noqa: E402
 import vernon_dsl._runtime.pipeline as pipeline_runtime_module  # noqa: E402
 import vernon_dsl._runtime.program_autodiff as program_autodiff_module  # noqa: E402
 from program_asset_fixture import (  # noqa: E402
@@ -371,9 +373,11 @@ class CompileSurfaceParityTests(unittest.TestCase):
                 ]
                 if target_name == "opengl":
                     cli_arguments.extend(["--opengl-version", "330"])
+                stage_cache_module.clear_memory()
                 with (
                     mock.patch.object(compile_orchestration_module, "_native_module", return_value=proxy),
                     mock.patch("subprocess.run", side_effect=AssertionError("offline cooking spawned a subprocess")),
+                    mock.patch.dict(os.environ, {"VERNON_DSL_STAGE_CACHE": "off"}),
                 ):
                     manifest_path = cook_program_asset(
                         program_asset=f"{FIXTURE}:triangle_asset",
@@ -382,9 +386,9 @@ class CompileSurfaceParityTests(unittest.TestCase):
                     )
                     cli_status = program_asset_main(cli_arguments)
                 self.assertEqual(cli_status, 0)
-                # Two stage/feature specializations per cook. The unchanged
-                # fragment artifact is deduplicated after compilation.
-                self.assertEqual(compile_calls, 8)
+                # Two stage/feature specializations, compiled by the first cook;
+                # the second cook shares its stages.
+                self.assertEqual(compile_calls, 4)
                 cooked = json.loads(manifest_path.read_text(encoding="utf-8"))
                 cli_cooked = json.loads((cli_dir / "cli.program.json").read_text(encoding="utf-8"))
                 self.assertEqual(cooked, cli_cooked)

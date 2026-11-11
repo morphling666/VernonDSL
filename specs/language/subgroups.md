@@ -88,8 +88,8 @@ voting and slot assignment use, and they have one u32 meaning everywhere.
 **The CPU emulates subgroups over the workgroup.** CPU workgroups already run their invocations as phases separated
 by barriers, so a collective operation becomes a store to a per-entry scratch buffer of one 32- or 64-bit slot per
 invocation, a barrier, a read of the subgroup's slots, and a barrier. Reductions read the 32 slots in lane order, so
-a CPU float sum is deterministic. The scratch is a compiler-owned allocation outside the 16 KiB workgroup-storage
-budget. `subgroup_lane()` is the invocation's workgroup-linear index modulo 32, from the CPU ABI's
+a CPU float sum is deterministic. The scratch is a compiler-owned allocation outside the 64 KiB workgroup-storage
+budget; the CPU's 128 KiB arena holds both. `subgroup_lane()` is the invocation's workgroup-linear index modulo 32, from the CPU ABI's
 `vernonCpuWorkgroupLane` helper.
 
 **OpenGL builds shuffle and min/max from ballots.** spirv-cross translates only ballot, ballot bit count and the

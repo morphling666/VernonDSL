@@ -8,8 +8,8 @@ against CUDA, which links them over the kernel fragment
 
 ## Provenance
 
-- Source revision: VernonDSL `44c80d5` with uncommitted work (`-dirty`);
-  compiler contract 1, Program version 2, release 0.1.2. Release build of
+- Source revision: the VernonDSL working tree that became `516b480`; compiler
+  contract 1, Program version 2, release 0.1.2. Release build of
   `windows_build`.
 - Command: `python examples/launch_benchmark/run.py <arch> 1 8 64` from the
   repository root with `PYTHONPATH=python`, for `cuda`, `vulkan` and

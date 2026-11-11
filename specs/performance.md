@@ -87,6 +87,15 @@ per-machine measurement of the cost of waking a worker replaces it.
   as they finish the last, because a kernel whose cost varies per lane
   (`nearest_segment`) leaves a static partition unbalanced. The calling
   thread is one of the runners.
+- **Exclusive workgroups.** A workgroup whose lanes all run on one runner
+  touches its workgroup and lane-private arenas from that thread only, so
+  they take no locks; a kernel with barriers resumes each lane's coroutine
+  from a handle slot the workgroup state holds, with no runtime call. A
+  runner keeps one workgroup state for the groups it claims, whose arenas
+  keep their sites and zero only the bytes they allocated before the next
+  group, where a fresh state would allocate and zero a 128 KiB arena per
+  group. A thread keeps the states of its 4 most recent workgroup volumes
+  across launches, so kernels that alternate volumes reuse them too.
 - **No spinning.** Idle workers sleep rather than poll for the next
   launch: a polling thread takes issue slots from its SMT sibling, which
   is still running the launch's last spans.
