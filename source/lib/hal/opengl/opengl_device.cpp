@@ -688,8 +688,7 @@ class OpenGLDevice;
 // Builds the recording of one call's planned passes.
 class Builder {
 public:
-    Builder(OpenGLDevice &device, Recording &recording, const PlannedPasses &planned,
-            const std::vector<std::optional<runtime::PlannedComputeLaunch>> &launches);
+    Builder(OpenGLDevice &device, Recording &recording, const PlannedPasses &planned, const ComputeLaunches &launches);
     Made<void> build(const std::vector<const InternalBuffers::Internal *> &internals);
 
 private:
@@ -752,7 +751,7 @@ private:
     const Caps &caps_;
     Recording &recording_;
     const PlannedPasses &planned_;
-    const std::vector<std::optional<runtime::PlannedComputeLaunch>> &launches_;
+    const ComputeLaunches &launches_;
     Tracker tracker_;
     std::map<std::vector<const void *>, uint32_t> instances_;
     std::unordered_map<ResolvedKey, gl::Uint, ResolvedKeyHash> resolved_;
@@ -874,12 +873,10 @@ private:
     static constexpr size_t kKeptTimings = 32;
 
     Made<std::unique_ptr<Recording>> build(const OpenGLCommandBuffer &commands, const PlannedPasses &planned,
-                                           const std::vector<std::optional<runtime::PlannedComputeLaunch>> &launches,
-                                           bool timed);
+                                           const ComputeLaunches &launches, bool timed);
     Made<void> planLaunch(const PlannedPass &pass, std::optional<runtime::PlannedComputeLaunch> &launch,
                           std::vector<uint64_t> &key);
-    Made<void> fill(Recording &recording, const PlannedPasses &planned,
-                    const std::vector<std::optional<runtime::PlannedComputeLaunch>> &launches);
+    Made<void> fill(Recording &recording, const PlannedPasses &planned, const ComputeLaunches &launches);
     Slot &acquire(Recording &recording);
     // Called with the context's mutex held.
     void execute(const Recording &recording, const Slot &slot, const std::vector<gl::Uint> &queries);
@@ -1150,7 +1147,7 @@ Made<void> OpenGLDevice::reserveZeros(uint64_t bytes) {
 }
 
 Builder::Builder(OpenGLDevice &device, Recording &recording, const PlannedPasses &planned,
-                 const std::vector<std::optional<runtime::PlannedComputeLaunch>> &launches)
+                 const ComputeLaunches &launches)
     : device_(device), state_(device.state()), caps_(device.caps()), recording_(recording), planned_(planned),
       launches_(launches) {}
 
@@ -2103,9 +2100,8 @@ Made<void> Builder::buildScope(size_t begin, size_t end) {
     return Made<void>{ok()};
 }
 
-Made<std::unique_ptr<Recording>>
-OpenGLDevice::build(const OpenGLCommandBuffer &commands, const PlannedPasses &planned,
-                    const std::vector<std::optional<runtime::PlannedComputeLaunch>> &launches, bool timed) {
+Made<std::unique_ptr<Recording>> OpenGLDevice::build(const OpenGLCommandBuffer &commands, const PlannedPasses &planned,
+                                                     const ComputeLaunches &launches, bool timed) {
     auto recording = std::make_unique<Recording>();
     recording->context = shared_;
     recording->timed = timed;
@@ -2123,7 +2119,7 @@ OpenGLDevice::build(const OpenGLCommandBuffer &commands, const PlannedPasses &pl
 Made<void> OpenGLDevice::planLaunch(const PlannedPass &pass, std::optional<runtime::PlannedComputeLaunch> &launch,
                                     std::vector<uint64_t> &key) {
     const bool empty = !pass.grid.x || !pass.grid.y || !pass.grid.z;
-    key.insert(key.end(), {1, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pass.executable)), empty ? 0u : 1u});
+    addDispatchKey(key, pass);
     if (empty)
         return Made<void>{ok()};
     const std::string name = "pass '" + pass.executable->source().node->name + "': ";
@@ -2167,8 +2163,7 @@ Made<void> OpenGLDevice::planLaunch(const PlannedPass &pass, std::optional<runti
 
 // Writes the bytes a call varies: the sites' inline values, the dispatches' group counts and the host draw streams'
 // records.
-Made<void> OpenGLDevice::fill(Recording &recording, const PlannedPasses &planned,
-                              const std::vector<std::optional<runtime::PlannedComputeLaunch>> &launches) {
+Made<void> OpenGLDevice::fill(Recording &recording, const PlannedPasses &planned, const ComputeLaunches &launches) {
     VernonRuntimeProviderBindingValue value{};
     std::vector<uint8_t> storage;
     std::string error;
@@ -2561,19 +2556,22 @@ Made<TimelinePoint> OpenGLDevice::submit(const CommandBuffer &commands, const ui
     }
     if (made.isErr())
         return failure<TimelinePoint>(std::move(made).error());
-    std::vector<std::optional<runtime::PlannedComputeLaunch>> launches(planned.passes.size());
+    ComputeLaunches launches(planned.passes.size());
     std::vector<uint64_t> key;
     std::vector<uint64_t> plans;
     bool cacheable = true;
     for (size_t at = 0; at < planned.passes.size(); ++at) {
-        const PlannedPass &pass = *planned.passes[at];
+        PlannedPass &pass = *planned.passes[at];
         if (pass.copy) {
             addCopyKey(key, *pass.copy);
             continue;
         }
         if (pass.compute) {
-            if (auto launched = planLaunch(pass, launches[at], key); launched.isErr())
+            auto launched =
+                computeLaunch(pass, key, [&](auto &launch, auto &words) { return planLaunch(pass, launch, words); });
+            if (launched.isErr())
                 return failure<TimelinePoint>(std::move(launched).error());
+            launches[at] = launched.value();
             continue;
         }
         cacheable = cacheable && pass.plan != 0;

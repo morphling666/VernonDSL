@@ -758,10 +758,7 @@ class ModuleTests(unittest.TestCase):
             TransientTable()(vd.storage.zeros(dtype=vd.f32, shape=(1,)))
 
     def test_typed_storage_activity_drives_program_dependencies(self) -> None:
-        lowered = module_square._lower()
-        entry = next(
-            function for function in lowered.frontend.typed_functions if function.source.name == module_square._entry
-        )
+        entry = module_square._lower().frontend.entry
         assert entry.storage_activity is not None
         self.assertEqual(entry.storage_activity.readable_roots, frozenset({"source"}))
         self.assertEqual(entry.storage_activity.writable_roots, frozenset({"output"}))

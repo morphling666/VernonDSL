@@ -398,8 +398,8 @@ asset = vd.program_asset(
 """,
                 encoding="utf-8",
             )
-            with self.assertRaisesRegex(ProgramCompileError, "has no symbol 'fullscreen_vertex'"):
-                lint_python_program_asset(reexported, "asset")
+            lint = lint_python_program_asset(reexported, "asset")
+            self.assertIn("fullscreen_vertex", lint.entries)
 
     def test_the_lint_reads_a_declaration_without_executing_it(self) -> None:
         """Cooking evaluates the source; the lint is the part that still promises not to."""

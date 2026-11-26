@@ -449,8 +449,10 @@ class _ForwardInterpreter:
             lowered = callee._lower(assignments)
             leaves = callee._launch_leaves(lowered, tuple(args))
             grid_value = None
+            counts = None
             if isinstance(grid, GraphBuffer):
-                grid_value = callee._device_grid(lowered, leaves, grid)
+                callee._check_device_counts(lowered, leaves, grid)
+                counts = grid
             elif grid is not None:
                 if (
                     not isinstance(grid, tuple)
@@ -463,7 +465,7 @@ class _ForwardInterpreter:
                 ):
                     raise TypeError("grid must contain three positive compile-time integers or scalar Program values")
                 grid_value = grid
-            self.capture.capture_kernel(callee, tuple(value for _, value in leaves), grid_value, assignments)
+            self.capture.capture_kernel(callee, tuple(value for _, value in leaves), grid_value, assignments, counts)
             return None
         if _is_pipeline(callee):
             if args:

@@ -125,6 +125,8 @@ Architecture and tutorials link to the contract instead of redefining fields.
   keep Vernon's copies coherent while consumers hold views.
 - [`runtime/gpu_profiling.md`](runtime/gpu_profiling.md) proposes per-Node
   and recorded debug groups and opt-in timed scopes.
+- [`testing/compiler_correctness_plan.md`](testing/compiler_correctness_plan.md): independent
+  oracles (reference interpreter, differential, metamorphic, random programs, validators).
 - [`testing/cross_backend_language_testing_plan.md`](testing/cross_backend_language_testing_plan.md)
   tracks contract-driven, capability-based language test normalization.
 - [`testing/language_feature_inventory.md`](testing/language_feature_inventory.md)

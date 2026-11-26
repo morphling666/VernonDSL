@@ -14,15 +14,15 @@ from .autodiff_profiles import (
     build_structured_profile_plan,
     structured_profile_symbols,
 )
-from .model import AccessMode, ConcreteType, TypedFunctionInstance
+from .model import AccessMode, ConcreteType
 from .parameter_paths import split_parameter_path
-from .request import FrontendCompileResult
+from .request import FrontendCompileResult, FrontendEntry
 
 
 @dataclass(frozen=True)
 class StructuredVjpBuild:
     transform: ProgramTransformSpec
-    entry: TypedFunctionInstance
+    entry: FrontendEntry
     plan: AutodiffProfilePlan
     profiles: Mapping[str, str]
     uses_dynamic_tape: bool
@@ -52,7 +52,7 @@ def resolve_vjp_transform(
 
 
 def _validate_selected_outputs(
-    entry: TypedFunctionInstance,
+    entry: FrontendEntry,
     transform: ProgramTransformSpec,
     structs: dict[str, tuple[tuple[str, ConcreteType], ...]],
 ) -> tuple[tuple[str, ConcreteType], ...]:
@@ -91,12 +91,7 @@ def is_structured_vjp_abi_eligible(
     frontend: FrontendCompileResult,
     transform: ProgramTransformSpec,
 ) -> bool:
-    entry = next(
-        (function for function in frontend.typed_functions if function.symbol == frontend.request.entry),
-        None,
-    )
-    if entry is None:
-        return False
+    entry = frontend.entry
     structs = dict(frontend.structs)
     try:
         _validate_selected_outputs(entry, transform, structs)
@@ -141,12 +136,7 @@ def build_structured_vjp(
         frontend = Compiler().compile_request(
             replace(frontend.request, autodiff_planning_policy=transform.planning_policy)
         )
-    entry = next(
-        (function for function in frontend.typed_functions if function.symbol == frontend.request.entry),
-        None,
-    )
-    if entry is None:
-        raise ValueError("structured VJP frontend produced no typed entry")
+    entry = frontend.entry
     _validate_nonoverlapping_paths(transform.wrt, "wrt")
     _validate_nonoverlapping_paths(transform.output_cotangents, "output")
     if not is_structured_vjp_abi_eligible(frontend, transform):

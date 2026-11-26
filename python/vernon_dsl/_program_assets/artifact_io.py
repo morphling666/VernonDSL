@@ -12,6 +12,7 @@ from ..bundle import (
     build_program_manifest,
     inline_artifact_descriptor,
 )
+from . import cook_profile
 
 
 def encode_runtime_stage(record: dict[str, Any], artifact: bytes) -> dict[str, Any]:
@@ -93,24 +94,27 @@ def write_external_artifact(
 def write_bundle_artifacts(plan: BundlePlan, output: Path) -> Path:
     """Write a compiled bundle plan and its external artifacts."""
     output.mkdir(parents=True, exist_ok=True)
-    descriptors = {
-        stage.id: write_external_artifact(
-            output,
-            stage.artifact.data,
-            stage.artifact.format,
-            stage.stage,
-            stage.artifact.filename,
-        )
-        for stage in plan.compiled_stages
-    }
-    bundle = build_program_manifest(plan, descriptors)
+    with cook_profile.phase("write_artifacts"):
+        descriptors = {
+            stage.id: write_external_artifact(
+                output,
+                stage.artifact.data,
+                stage.artifact.format,
+                stage.stage,
+                stage.artifact.filename,
+            )
+            for stage in plan.compiled_stages
+        }
+    with cook_profile.phase("build_manifest"):
+        bundle = build_program_manifest(plan, descriptors)
     owned = {output / descriptor["path"] for descriptor in descriptors.values()}
     manifest = output / f"{output.name}.program.json"
-    manifest.write_text(
-        json.dumps(bundle, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-        newline="\n",
-    )
+    with cook_profile.phase("write_manifest"):
+        manifest.write_text(
+            json.dumps(bundle, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
     prune_stale_artifacts(output, owned)
     return manifest
 

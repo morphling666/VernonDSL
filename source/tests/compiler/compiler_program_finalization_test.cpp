@@ -242,9 +242,13 @@ TEST(CompilerProgramBoundaryPlanner, PublishesBorrowedAttachmentOutputsInPlace) 
         "gradients": []
       },
       "values": [
+        {"id": 0, "type": "image<rgba8_unorm>", "storage": 0},
         {"id": 1, "type": "image<rgba8_unorm>", "storage": 0},
+        {"id": 2, "type": "image<rgba8_unorm>", "storage": 1},
         {"id": 3, "type": "image<rgba8_unorm>", "storage": 1},
-        {"id": 5, "type": "image<rgba8_unorm>", "storage": 2}
+        {"id": 4, "type": "image<rgba8_unorm>", "storage": 2},
+        {"id": 5, "type": "image<rgba8_unorm>", "storage": 2},
+        {"id": 6, "type": "image<rgba8_unorm>", "storage": 2}
       ],
       "storages": [
         {"id": 0, "ownership": "borrowed", "descriptor": {"tag": "image"}},
@@ -348,17 +352,17 @@ TEST(CompilerProgramStorageAliasPlanner, ProducesTypedOwnerGroupsAndRejectsCycle
 TEST(CompilerProgramStoragePlanner, CapturedDynamicExtentUsesCanonicalValueIdentity) {
     using namespace vernon::compiler;
     llvm::json::Value values = parse(R"([
-      {"id": 6, "shape": [-1]},
-      {"id": 9, "shape": [-1], "like": 6}
+      {"id": 0, "shape": [-1]},
+      {"id": 1, "shape": [-1], "like": 0}
     ])");
     llvm::json::Value shape = parse(R"([-1])");
     llvm::json::Array extents;
     std::string error;
-    ASSERT_TRUE(planOwnedDynamicExtents(*values.getAsArray(), 9, "backward", true, *shape.getAsArray(), {}, {6}, {}, {},
+    ASSERT_TRUE(planOwnedDynamicExtents(*values.getAsArray(), 1, "backward", true, *shape.getAsArray(), {}, {0}, {}, {},
                                         extents, error))
         << error;
     EXPECT_EQ(extents, *parse(R"([
-                {"dimension": {"control": {"value": 6}, "axis": 0}}
+                {"dimension": {"control": {"value": 0}, "axis": 0}}
               ])")
                             .getAsArray());
 }

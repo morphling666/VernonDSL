@@ -33,6 +33,7 @@ from .language.syntax import (
     snake_case,
 )
 from .shader_contracts import DEVICE_ONLY_OPERATION_NAMES, DEVICE_ONLY_TYPE_NAMES
+from .source_files import clear_parsed_sources, parsed_source
 from .source_identity import (
     import_root,
     package_module_name,
@@ -63,6 +64,16 @@ _HOST_MODULES = {
     "unittest",
     "vernon_dsl",
 }
+# The package of `vernon_dsl` whose device functions kernels import; the rest of `vernon_dsl` is the language.
+_DEVICE_LIBRARY = "vernon_dsl.lib"
+
+
+def _host_module(name: str) -> bool:
+    if name == _DEVICE_LIBRARY or name.startswith(_DEVICE_LIBRARY + "."):
+        return False
+    return name.split(".", 1)[0] in _HOST_MODULES
+
+
 _STANDARD_FINDERS = (
     importlib.machinery.BuiltinImporter,
     importlib.machinery.FrozenImporter,
@@ -1336,16 +1347,17 @@ class ModuleGraph:
             self.order.append(cached)
             return cached
         try:
-            source = path.read_text(encoding="utf-8")
+            parsed = parsed_source(path)
         except OSError as error:
             raise CompileError(str(error), SourceLocation(str(path), 1, 1)) from None
-        try:
-            tree = ast.parse(source, filename=str(path), type_comments=False)
         except SyntaxError as error:
             raise CompileError(
                 error.msg,
                 SourceLocation(str(path), error.lineno or 1, error.offset or 1),
             ) from None
+        source = parsed.text
+        # The graph rewrites its modules' trees, and the parsed tree is shared.
+        tree = clone_tree(parsed.tree)
         mark_source_file(tree, str(path))
         hoist_handle_methods(tree, lambda node, message: CompileError(message, node_location(node, str(path))))
 
@@ -1460,8 +1472,7 @@ class ModuleGraph:
         for node in module.tree.body:
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    top_level = alias.name.split(".", 1)[0]
-                    if top_level in _HOST_MODULES:
+                    if _host_module(alias.name):
                         continue
                     local_name = alias.asname or alias.name
                     self._add_import_spec(
@@ -1470,7 +1481,7 @@ class ModuleGraph:
                     )
             elif isinstance(node, ast.ImportFrom):
                 imported_module = node.module or ""
-                if node.level == 0 and imported_module.split(".", 1)[0] in _HOST_MODULES:
+                if node.level == 0 and _host_module(imported_module):
                     continue
                 for alias in node.names:
                     if alias.name == "*":
@@ -1508,6 +1519,11 @@ class ModuleGraph:
             self._add_module_import(module, local_name, target, spec.node)
             return target, None
         symbol = spec.symbol_name
+        if not target.declares_symbol(symbol) and (symbol in target.symbol_imports or symbol in target.import_specs):
+            forwarded = self._materialize_import(target, symbol)
+            if forwarded is not None and forwarded[1] is not None:
+                self._add_symbol_import(module, local_name, forwarded[0], forwarded[1], spec.node)
+                return forwarded
         if not target.declares_symbol(symbol):
             self._error(module, spec.node, f"module '{target.name}' has no symbol '{symbol}'")
         misuse = _handle_member_misuse(target.definitions.get(symbol), symbol)
@@ -2172,3 +2188,4 @@ def resolve_project_entry(input_path: str | Path, entry: str) -> ProjectEntryRes
 
 def clear_project_cache() -> None:
     _module_graph_cache.clear()
+    clear_parsed_sources()

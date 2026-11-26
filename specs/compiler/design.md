@@ -256,7 +256,33 @@ rehashes every previously discovered source dependency before returning the
 immutable semantic result. This keeps the hit path independent of Python AST
 objects while invalidating changes to any transitive module; failed requests
 are not cached. The cache applies to entry-specialized `compile_request`
-operations used by runtime and pipeline compilation. Raw-source compilation
+operations used by runtime and pipeline compilation.
+
+Results also persist across processes, under `frontend` in the compile cache
+directory (see the stage cache below). A request names no target, so the cooks
+of one declaration for every target share each result: Vulkan, DirectX and CUDA
+cooks of the sand-bed continuum make the same 108 requests, and capture fell
+from about 31 s to 8 s in the cooks after the first. The directory is per
+build of the native libraries, the package's Python sources and the
+interpreter, because an entry is pickled frontend state that only the code
+that produced it can read. The key is a digest
+of the request's repr, and a stored request must equal the caller's. A type
+assignment's host class takes no part in that equality and cannot be imported
+by another process when it comes from a Program asset module, so it is stored
+without the class and a hit returns the caller's request. A hit rehashes the
+dependencies as a memory hit does.
+
+A result (`FrontendCompileResult`) holds the MLIR and what its callers read of
+the entry (`FrontendEntry`): parameters, effects, storage activity, and, for a
+request that plans autodiff, the TensorView access evidence VJP planning
+reads. It keeps no specialized AST or typed functions. Those dominated an
+entry: a world-tier `constrain` request was 68 MB pickled, 10.8 MB of it MLIR,
+and unpickling the 118 hits of a 128-world CUDA cook took 28.7 s, most of it
+in the garbage collector, of a 45 s capture that now takes 1 s. The full typed
+model comes from `Compiler.analyze_request`, which is uncached; only tests and
+diagnostics need it.
+
+Raw-source compilation
 and whole-module `compile_file(entry=None)` are uncached validation/emission
 surfaces because they do not have a complete `FrontendCompileRequest`.
 
@@ -269,6 +295,12 @@ its reachable definitions before applying the key and before semantic
 analysis. Dependency digests guard reuse, so
 different graphics stages share discovery without sharing mutable specialized
 AST or typed records.
+
+A source file is parsed once per process (`source_files.parsed_source`), keyed
+by its resolved path and checked against its text digest on every use. The
+module graph and the Kernel loader both read that tree, and the graph clones it
+before rewriting a module, because the tree is shared. Each parsing it
+separately cost 3.8 s of the 128-world capture.
 
 Specialization values are substituted, static branches pruned, and `When`
 parameters removed by the module graph (`module_graph._Specializer`), per
@@ -372,20 +404,33 @@ itself) also keys the host's triple or its CPU name and features, so a
 directory shared with or moved to another machine never runs objects built
 for an instruction set it lacks. A process keeps up to 1024 results
 in memory and Programs share them, because compile results are read-only. The
-disk cache lives in the platform cache directory (`%LOCALAPPDATA%`,
-`~/Library/Caches` or `$XDG_CACHE_HOME`) under `vernon_dsl/stages`, or under
-`VERNON_DSL_STAGE_CACHE`, which also turns the cache off with `0`, `off`,
-`false` or `no`; `Kernel.clear_cache` empties the memory. A subdirectory per native
-build is named by the size and mtime of the package's native libraries plus the
-compiler-contract and Program versions. A new build of the same package prunes
-its older directories, so a rebuilt compiler never loads artifacts it did not
-produce. An entry holds canonical reflection and the artifacts. It is written
-to a temporary file and renamed, so concurrent processes see either a whole
-entry or none, and an unreadable entry is recompiled. A hit rebuilds the
+disk caches (`_compile_cache.py`) live in the platform cache directory
+(`%LOCALAPPDATA%`, `~/Library/Caches` or `$XDG_CACHE_HOME`) under `vernon_dsl`,
+or under `VERNON_DSL_COMPILE_CACHE`, which also turns them off with `0`, `off`,
+`false` or `no`; `Kernel.clear_cache` empties the memory. Stages are under
+`stages`, in a subdirectory per native build named by the size and mtime of the
+package's native libraries plus the compiler-contract and Program versions. A
+new build of the same package prunes its older directories, so a rebuilt
+compiler never loads artifacts it did not produce. An entry holds canonical
+reflection and the artifacts. Entries are written to a temporary file and
+renamed, so concurrent processes see either a whole entry or none, and an
+unreadable entry is recompiled. A hit rebuilds the
 compile result through `vernonCompilerLoadCompiled`. For a CPU stage whose
 triple is the host's, this JITs the stored object, so loaded stages execute in
 process like fresh ones. The JIT is skipped when the object needs a runtime
 helper this build does not register.
+
+A Program variant lowers all of its requests before it compiles any stage, and
+the stages neither cache holds compile in one native batch
+(`_compile_program_results`). Workers each own a `Compiler`, so an MLIR
+context is never shared across threads, and they run without the GIL. A batch
+runs `VERNON_DSL_COMPILE_JOBS` workers (default: one per hardware thread);
+`VERNON_PROGRAM_COOK_JOBS` sets it for CMake cooks, so that a build running
+several cooks at once does not oversubscribe the CPU. The batch takes as long
+as its longest stage, so one very large stage still bounds a cook. Results come
+back in module order, and a failed stage fails the variant as a serial compile
+would. The cook profile records each miss's own compile time, so the misses'
+sum can exceed the `stage_compile` phase that ran them together.
 
 Stage cache identity is derived from the semantic module ID, entry, stage,
 target options, reflected dependencies and interface, and exact artifact
@@ -476,6 +521,16 @@ ProgramAsset accepts a graphics target. The same backend-independent
 ProgramAsset may be cooked separately for multiple targets. Target and options
 participate in artifact and cache identity and are recorded in the resulting
 manifest, but do not alter backend-independent program semantic identity.
+
+A build learns what a cook read from the depfile the cooker writes
+(`--depfile`). It lists the Python modules the cooking process imported from
+outside the interpreter's installation and the DSL sources the frontend
+compiled, so a build re-cooks a Program when a source it reaches changes rather
+than when any file of its package does. Data files a declaration opens are not
+listed; the build names them (`vernon_add_program_asset(DEPENDS ...)`).
+`vernon_add_program_asset(AFTER ...)` orders the other targets' cooks of a
+declaration after the first one, so they load its frontend results from the
+compile cache instead of compiling the same requests at the same time.
 
 The legacy stage-specific
 `program_asset(compute=..., vertex=..., fragment=..., targets=...)` signature
@@ -578,6 +633,17 @@ Vernon desktop/mobile builds link target objects into the application and
 register their exported wrappers;
 the lightweight Runtime never embeds an object linker. Initial cross-target
 support covers the compiler host and iOS arm64 Mach-O.
+
+On Windows the LLJIT links COFF objects with RuntimeDyld, whose image-relative
+relocations (the unwind tables) and RIP-relative ones need all of an object's
+sections within 2 GB of each other. LLVM's default `SectionMemoryManager` maps
+code, read-only and read-write sections separately, and once a process has
+held several gigabytes those mappings land far apart: the next object aborts
+on an image-relative overflow, or runs with a silently truncated RIP-relative
+address. So COFF objects load through a memory manager that reserves one
+block per object, laid out code, read-only data, read-write data, from
+RuntimeDyld's total sizes. JITLink, which allocates one slab per object, is
+not used for COFF because LLJIT does not yet default to it there.
 
 ## Target routing invariant
 
@@ -957,6 +1023,25 @@ is exact wherever the original is defined; `a == 0` and signed `SMIN / -1` are
 undefined, so any result is a valid refinement. CUDA and CPU keep the idiom
 because LLVM recognizes it as a multiply-with-overflow check.
 
+## Device library small matrices
+
+`vernon_dsl.lib._matrix` (`specs/language/device_library.md`, "Small matrices") is DSL source, not compiler
+support.
+
+- Cyclic Jacobi rather than a closed-form cubic (Smith 1961) for the symmetric eigensolve: the cubic's `acos` loses
+  the eigenvectors of nearly repeated eigenvalues, which elastic energies at rest hit constantly, while Jacobi's
+  rotations stay orthogonal at any spectrum and its fixed sweep count keeps the code branch-light. Numerical
+  Recipes' rotation (Press et al., section 11.1) is the small-angle form, accurate where `a_pq` is tiny. Five sweeps:
+  four leave a relative off-diagonal below `1e-22` in f64 over random, clustered and badly scaled inputs.
+- The SVD is Irving, Teran and Fedkiw, "Invertible Finite Elements for Robust Simulation of Large Deformation"
+  (SCA 2004), because FEM needs its sign convention: rotations `U` and `V`, the inversion carried by the sign of
+  `sigma3`. McAdams et al.'s branch-free quaternion Jacobi (2011) targets SIMD f32 alone and gives the same
+  factors. In f32 the eigenvectors of `a^T a` lose singular values below about `sqrt(eps) sigma1` (`diag(1e4, 1,
+  1e-4)` returned `sigma2 = 0.27`), so two one-sided Jacobi sweeps (Hestenes 1958) on `b = a v` polish the basis
+  before `u` is formed. They act on `a` itself, and from Irving's nearly orthogonal start two sweeps reach rounding.
+- The library's helpers are importable into kernels because the module graph resolves `vernon_dsl.lib` as DSL source
+  and follows a package's re-exports; the rest of `vernon_dsl` stays the language's own import.
+
 ## Python division semantics
 
 `//` and `%` follow Python, because kernels are Python syntax and module-level
@@ -1156,6 +1241,35 @@ ResourceAccess version transitions, and canonical node order; ResolveProgram
 derives producer and overlapping-resource RAW/WAR/WAW edges exactly as
 specified by the Program manifest. The compiler rejects forked Storage
 versions before cooking.
+
+### Finalization cost
+
+Finalization is linear in the Program's node and Value counts, which matters
+because physics Programs reach thousands of nodes and tens of thousands of
+Values. Two rules keep it so:
+
+- Values are looked up by indexing, never by scanning. Finalization relies on
+  the manifest rule that `values[i].id == i`. Program reflection produces Values
+  in that order, and finalization checks it once at its entry point, rejecting
+  a plan that breaks it.
+- Normalizing a kernel's ABI edits only its own request and node. The
+  plan-level data derived from all nodes, the node dependencies and the
+  signature captures, is rebuilt once after every kernel is normalized. Nothing
+  in the kernel loop reads it. Rebuilding it per kernel made finalization
+  quadratic.
+
+Measured on the mixed sand-bed CUDA Program (3,326 nodes, 50,491 Values),
+finalization took 1,231 s with the per-kernel rebuild and the scans, and 38 s
+after these two changes. Most of the remainder is appending kernel modules and
+serializing the 342 MB manifest, both linear in the size of the output.
+
+Capture refines each resource owner's logical type once per kernel call that
+passes it, and a buffer a physics step updates in place has thousands of
+versions. `OperationGraph` therefore indexes the versions of each owner and
+keeps the merge of its refinements. Merging is associative and commutative, so
+a refinement that leaves that merge unchanged, with no version defined since
+the last one, is skipped. Applying every refinement to every version cost 12 s
+of the sand bed's 32 s capture.
 
 ## Language representation boundary
 

@@ -1,6 +1,9 @@
 #include "native_program.h"
 
-#include <future>
+#include <atomic>
+#include <chrono>
+#include <exception>
+#include <thread>
 
 std::string nativeStringView(VernonStringView view) {
     return view.data ? std::string(view.data, view.size) : std::string();
@@ -309,33 +312,51 @@ std::unique_ptr<CompiledProgram> verifyProgramResult(Compiler &compiler, const s
                                              VERNON_TARGET_CPU);
 }
 
-std::vector<std::unique_ptr<CompiledProgram>> compileCpuProgramResults(const std::vector<std::string> &modules,
-                                                                       const nb::dict &targetOptions) {
-    const CpuTargetOptionStrings cpu = parseCpuTargetOptions(targetOptions);
-
-    std::vector<std::future<std::unique_ptr<CompiledProgram>>> futures;
-    std::vector<std::unique_ptr<CompiledProgram>> results;
-    futures.reserve(modules.size());
-    results.reserve(modules.size());
+std::vector<std::unique_ptr<CompiledProgram>>
+compileProgramResults(const std::vector<std::pair<std::string, std::string>> &modules, VernonTarget target,
+                      const nb::dict &targetOptions, uint32_t jobs) {
+    // The options are read while the GIL is held; each worker copies them, so `refresh` repoints its views.
+    const OwnedCompileOptions parsed = parseCompileOptions(target, targetOptions);
+    std::vector<std::unique_ptr<CompiledProgram>> results(modules.size());
+    std::vector<std::exception_ptr> failures(modules.size());
+    std::atomic<size_t> next{0};
+    const size_t available = jobs ? jobs : std::max(1u, std::thread::hardware_concurrency());
+    const size_t workers = std::min(available, modules.size());
     {
         nb::gil_scoped_release release;
-        for (const std::string &module : modules) {
-            futures.push_back(std::async(std::launch::async, [module, cpu] {
-                Compiler compiler;
-                VernonCompileOptions options{};
-                options.struct_size = sizeof(options);
-                options.target = VERNON_TARGET_CPU;
-                options.as.cpu.triple = VernonStringView{cpu.triple.data(), cpu.triple.size()};
-                options.as.cpu.processor = VernonStringView{cpu.processor.data(), cpu.processor.size()};
-                options.as.cpu.features = VernonStringView{cpu.features.data(), cpu.features.size()};
-                return std::make_unique<CompiledProgram>(
-                    vernonCompilerCompileMlirWithOptions(compiler.context, module.data(), module.size(), &options),
-                    VERNON_TARGET_CPU);
-            }));
-        }
-        for (auto &future : futures)
-            results.push_back(future.get());
+        // A worker compiles in its own MLIR context, which it reuses for every module it takes.
+        auto work = [&] {
+            Compiler compiler;
+            OwnedCompileOptions options = parsed;
+            options.refresh();
+            for (size_t index = next++; index < modules.size(); index = next++) {
+                const auto &[mlir, layout] = modules[index];
+                options.value.graphics_binding_layout = VernonStringView{layout.data(), layout.size()};
+                const auto start = std::chrono::steady_clock::now();
+                try {
+                    results[index] = std::make_unique<CompiledProgram>(
+                        vernonCompilerCompileMlirWithOptions(compiler.context, mlir.data(), mlir.size(),
+                                                             &options.value),
+                        target);
+                    results[index]->seconds =
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+                } catch (...) {
+                    failures[index] = std::current_exception();
+                }
+            }
+        };
+        std::vector<std::thread> threads;
+        threads.reserve(workers > 0 ? workers - 1 : 0);
+        for (size_t worker = 1; worker < workers; ++worker)
+            threads.emplace_back(work);
+        if (workers > 0)
+            work();
+        for (std::thread &thread : threads)
+            thread.join();
     }
+    for (const std::exception_ptr &failure : failures)
+        if (failure)
+            std::rethrow_exception(failure);
     return results;
 }
 

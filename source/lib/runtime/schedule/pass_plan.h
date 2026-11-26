@@ -9,6 +9,7 @@
 #include "hal/hal.h"
 #include "hal/native_buffers.h"
 #include "runtime/capi/graphics_recording.h"
+#include "runtime/compute_launch_planner.h"
 #include "runtime/graphics_invocation_planner.h"
 #include "runtime/graphics_scope_materializer.h"
 #include "runtime/pipeline_groups.h"
@@ -192,6 +193,11 @@ struct PlannedPass {
         uint64_t offset{};
     };
     std::optional<IndirectCounts> counts;
+    // A compute pass's launch as the device planned it, once per plan of the pass, and the words of it a recording key
+    // holds; a dispatch of an empty grid has no launch.
+    bool launched{};
+    std::optional<runtime::PlannedComputeLaunch> launch;
+    std::vector<uint64_t> launchKey;
     // The id of the cached plan this is, or zero for a plan of one call.
     uint64_t plan{};
     // The table's debug commands after its last entry.
@@ -211,13 +217,25 @@ struct CachedPass {
     std::vector<std::tuple<PlannedDraw *, uint32_t, uint32_t>> hostArguments;
 };
 
+// A compute pass as the last call planned it, and the words of everything of that call its plan read: each argument,
+// with the extents, strides and host bytes it points to, and each grid scalar.
+struct CachedCompute {
+    std::vector<uint64_t> key;
+    PlannedPass pass;
+};
+
 struct PassCache {
     // Held while a call plans and encodes, so a plan it reuses stays as it was planned until encoded.
     std::mutex mutex;
     // By command, the most recent plan last.
     std::vector<std::deque<CachedPass>> commands;
+    // By command, the plan of a compute pass.
+    std::vector<std::unique_ptr<CachedCompute>> compute;
     uint64_t nextPlan{1};
 };
+
+// Per planned pass, the device's launch of a compute pass, or null.
+using ComputeLaunches = std::vector<const runtime::PlannedComputeLaunch *>;
 
 // The passes of one call in command order, each planned in `fresh` or reused from the cache, and the render scopes
 // the graphics passes fall in; a compute pass ends the scope before it.
@@ -312,6 +330,24 @@ void addReference(std::vector<uint64_t> &key, const VernonRuntimeProviderResourc
 // The words of a render scope's attachments and their load and store operations.
 void addScopeKey(std::vector<uint64_t> &key, const runtime::GraphicsRenderScope &scope);
 void addCopyKey(std::vector<uint64_t> &key, const PlannedCopy &copy);
+// The words of a compute pass's Stage, whether it dispatches, and the buffer and offset of its device workgroup
+// counts, which no Stage binding holds but its recording dispatches from.
+void addDispatchKey(std::vector<uint64_t> &key, const PlannedPass &pass);
+
+// The launch of compute pass `pass`, which `plan(launch, words)` plans once per plan of the pass, adding the words of
+// it a recording key holds to `words`; appends those words to `key`.
+template <typename Plan>
+Made<const runtime::PlannedComputeLaunch *> computeLaunch(PlannedPass &pass, std::vector<uint64_t> &key, Plan &&plan) {
+    if (!pass.launched) {
+        pass.launch.reset();
+        pass.launchKey.clear();
+        if (auto planned = plan(pass.launch, pass.launchKey); planned.isErr())
+            return Made<const runtime::PlannedComputeLaunch *>{err(std::move(planned).error())};
+        pass.launched = true;
+    }
+    key.insert(key.end(), pass.launchKey.begin(), pass.launchKey.end());
+    return Made<const runtime::PlannedComputeLaunch *>{ok(pass.launch ? &*pass.launch : nullptr)};
+}
 
 VernonStatus describeImage(void *userData, VernonRuntimeProviderResourceReference resource,
                            VernonRuntimeProviderImageDescription *description);
@@ -327,8 +363,12 @@ public:
     struct PassCall;
 
 private:
-    Made<void> planCompute(const PassExecutable &executable, const PassOffsets &offsets, const uint8_t *record,
-                           PlannedPass &pass);
+    // The words of what a compute pass's plan reads of the call, or none when it reads host bytes too large to key.
+    Made<std::optional<std::vector<uint64_t>>> computeKey(const PassOffsets &offsets, const uint8_t *record);
+    Made<PlannedPass *> planCompute(const PassExecutable &executable, const PassOffsets &offsets, const uint8_t *record,
+                                    PassCache &cache, size_t command, PlannedPasses &planned);
+    Made<void> planDispatch(const PassExecutable &executable, const PassOffsets &offsets, const uint8_t *record,
+                            PlannedPass &pass);
     Made<void> planCopy(const DispatchCommand &command, const uint8_t *record, PlannedPass &pass);
     Made<void> planInputs(const PassExecutable &executable, const PassOffsets &offsets, const uint8_t *record,
                           PlannedPass &pass, PassCall &call);

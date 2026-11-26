@@ -11,6 +11,7 @@ from unittest import mock
 
 import numpy as np
 import vernon_dsl as vd
+from vernon_dsl import _compile_cache
 from vernon_dsl._program_assets import stage_cache
 
 
@@ -61,7 +62,7 @@ class StageCacheTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.directory = Path(directory.name)
-        environment = mock.patch.dict(os.environ, {"VERNON_DSL_STAGE_CACHE": str(self.directory)})
+        environment = mock.patch.dict(os.environ, {"VERNON_DSL_COMPILE_CACHE": str(self.directory)})
         environment.start()
         self.addCleanup(environment.stop)
         stage_cache.clear_memory()
@@ -73,20 +74,46 @@ class StageCacheTest(unittest.TestCase):
         np.testing.assert_array_equal(summed.to_numpy(), np.full(4, SOURCE.sum(), dtype=np.float32))
 
     def stored_stages(self) -> list[Path]:
-        return [path for path in self.directory.rglob("*") if path.is_file() and path.name != "build.json"]
+        stages = self.directory / "stages"
+        return [path for path in stages.rglob("*") if path.is_file() and path.name != "build.json"]
 
     def without_compiling(self):
-        original = stage_cache.compile_or_load
+        native = importlib.import_module("vernon_dsl._native")
+        return mock.patch.object(
+            native, "_compile_program_results", side_effect=AssertionError("compiled a stage it had before")
+        )
 
-        def load_only(compiler, native_target, key, compile_result):
-            return original(compiler, native_target, key, lambda: self.fail("compiled a stage it had before"))
+    def compiling(self, batches: list[tuple[int, int]]):
+        """Records the `(stage count, jobs)` of each native batch compile."""
+        native = importlib.import_module("vernon_dsl._native")
+        original = native._compile_program_results
 
-        return mock.patch.object(stage_cache, "compile_or_load", load_only)
+        def recording(modules, target, options, jobs):
+            batches.append((len(modules), jobs))
+            return original(modules, target, options, jobs)
+
+        return mock.patch.object(native, "_compile_program_results", recording)
 
     def test_modules_share_the_stages_they_have_in_common(self) -> None:
         self.run_module()
-        with mock.patch.object(stage_cache, "compile_or_load", side_effect=AssertionError("compiled a stage again")):
+        with self.without_compiling():
             self.run_module()
+
+    def test_a_programs_missing_stages_compile_in_one_batch_of_the_configured_jobs(self) -> None:
+        batches: list[tuple[int, int]] = []
+        with self.compiling(batches), mock.patch.dict(os.environ, {"VERNON_DSL_COMPILE_JOBS": "3"}):
+            self.run_module()
+        self.assertEqual(batches, [(2, 3)])
+
+    def test_the_jobs_budget_defaults_to_the_native_choice_and_must_be_positive(self) -> None:
+        from vernon_dsl.bundle import ProgramCompileError
+
+        with mock.patch.dict(os.environ, {"VERNON_DSL_COMPILE_JOBS": ""}):
+            self.assertEqual(stage_cache.compile_jobs(), 0)
+        for value in ("0", "-2", "four"):
+            with mock.patch.dict(os.environ, {"VERNON_DSL_COMPILE_JOBS": value}):
+                with self.assertRaisesRegex(ProgramCompileError, "VERNON_DSL_COMPILE_JOBS"):
+                    stage_cache.compile_jobs()
 
     def test_a_later_process_loads_the_stored_stages_and_runs_them(self) -> None:
         self.run_module()
@@ -100,37 +127,24 @@ class StageCacheTest(unittest.TestCase):
         for path in self.stored_stages():
             path.write_bytes(path.read_bytes()[:-1])
         stage_cache.clear_memory()
-        compiled = []
-        original = stage_cache.compile_or_load
-
-        def counting(compiler, native_target, key, compile_result):
-            return original(compiler, native_target, key, lambda: compiled.append(key) or compile_result())
-
-        with mock.patch.object(stage_cache, "compile_or_load", counting):
+        batches: list[tuple[int, int]] = []
+        with self.compiling(batches):
             self.run_module()
-        self.assertEqual(len(compiled), 2)
+        self.assertEqual([count for count, _ in batches], [2])
 
     def test_a_stage_that_fails_to_load_is_compiled_again(self) -> None:
         self.run_module()
         stage_cache.clear_memory()
-        compiled = []
-        original = stage_cache.compile_or_load
+        batches: list[tuple[int, int]] = []
+        original = stage_cache._load
+        refusing_compiler = SimpleNamespace(load_compiled_result=lambda *_: SimpleNamespace(ok=False))
 
-        class RefusingLoads:
-            def __init__(self, compiler) -> None:
-                self.compiler = compiler
+        def refusing(compiler, native_target, path):
+            return original(refusing_compiler, native_target, path)
 
-            def load_compiled_result(self, *arguments):
-                return SimpleNamespace(ok=False)
-
-        def refusing(compiler, native_target, key, compile_result):
-            return original(
-                RefusingLoads(compiler), native_target, key, lambda: compiled.append(key) or compile_result()
-            )
-
-        with mock.patch.object(stage_cache, "compile_or_load", refusing):
+        with self.compiling(batches), mock.patch.object(stage_cache, "_load", refusing):
             self.run_module()
-        self.assertEqual(len(compiled), 2)
+        self.assertEqual([count for count, _ in batches], [2])
 
     def test_the_key_covers_entry_target_options_layout_and_mlir(self) -> None:
         from vernon_dsl.bundle import CpuTargetOptions
@@ -192,9 +206,10 @@ class StageCacheTest(unittest.TestCase):
             self.assertEqual(compile_graphics(), keys)
 
     def test_the_directory_can_be_turned_off(self) -> None:
-        with mock.patch.dict(os.environ, {"VERNON_DSL_STAGE_CACHE": "off"}):
+        with mock.patch.dict(os.environ, {"VERNON_DSL_COMPILE_CACHE": "off"}):
             self.run_module()
-        self.assertEqual(self.stored_stages(), [])
+        self.assertFalse(self.directory.joinpath("stages").exists())
+        self.assertFalse(self.directory.joinpath("frontend").exists())
 
     def test_a_stage_for_the_native_cpu_is_keyed_by_the_host_cpu(self) -> None:
         from vernon_dsl import _native
@@ -214,12 +229,11 @@ class StageCacheTest(unittest.TestCase):
 
     def test_a_rebuild_removes_the_stages_of_the_earlier_build(self) -> None:
         self.run_module()
-        package, identity = stage_cache._native_build()
-        stage_cache._pruned.clear()
-        with mock.patch.object(stage_cache, "_native_build", return_value=(package, "rebuilt")):
-            stage_cache._directory()
-        self.assertFalse((self.directory / identity).exists())
-        self.assertTrue((self.directory / "rebuilt" / "build.json").exists())
+        identity = _compile_cache.native_build()
+        self.assertTrue((self.directory / "stages" / identity).exists())
+        _compile_cache.build_directory("stages", "rebuilt")
+        self.assertFalse((self.directory / "stages" / identity).exists())
+        self.assertTrue((self.directory / "stages" / "rebuilt" / "build.json").exists())
 
 
 if __name__ == "__main__":

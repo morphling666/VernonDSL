@@ -125,7 +125,8 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DSKBUILD=ON \
             -DBUILD_TESTING=OFF \
-            -DVERNON_ENABLE_VULKAN_RUNTIME=OFF \
+            -DVERNON_RUNTIME_BACKENDS=SELECTED \
+            -DVERNON_GRAPHICS_BACKEND=METAL \
             -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/vernon-runtime-package"
           cmake --build build-runtime-source-package --parallel 3 --target VernonRuntime
           cmake --install build-runtime-source-package --component VernonWheel
@@ -140,9 +141,9 @@ jobs:
             -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
             -DVERNON_RUNTIME_PROFILE=mobile \
             -DVERNON_RUNTIME_LIBRARY_TYPE=STATIC \
-            -DVERNON_ENABLE_METAL_RUNTIME=ON \
+            -DVERNON_RUNTIME_BACKENDS=SELECTED \
+            -DVERNON_GRAPHICS_BACKEND=METAL \
             -DVERNON_BUILD_IOS_METAL_SMOKE_HOST=ON \
-            -DVERNON_ENABLE_VULKAN_RUNTIME=OFF \
             -DBUILD_TESTING=OFF
           cmake --build build-ios-simulator --config Release --target VernonRuntime VernonIosMetalSmoke \
             -- -parallelizeTargets CODE_SIGNING_ALLOWED=NO
@@ -179,9 +180,9 @@ jobs:
             -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
             -DVERNON_RUNTIME_PROFILE=mobile \
             -DVERNON_RUNTIME_LIBRARY_TYPE=STATIC \
-            -DVERNON_ENABLE_METAL_RUNTIME=ON \
+            -DVERNON_RUNTIME_BACKENDS=SELECTED \
+            -DVERNON_GRAPHICS_BACKEND=METAL \
             -DVERNON_BUILD_IOS_METAL_SMOKE_HOST=ON \
-            -DVERNON_ENABLE_VULKAN_RUNTIME=OFF \
             -DBUILD_TESTING=OFF
           cmake --build build-ios-device --config Release --target VernonRuntime VernonIosMetalSmoke \
             -- -parallelizeTargets CODE_SIGNING_ALLOWED=NO

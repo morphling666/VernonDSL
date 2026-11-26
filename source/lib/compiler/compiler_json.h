@@ -11,7 +11,10 @@ namespace vernon::compiler {
 llvm::json::Array copyJsonArray(const llvm::json::Array &source);
 llvm::json::Object copyJsonObject(const llvm::json::Object &source);
 
-const llvm::json::Object *findJsonObjectByIntegerId(const llvm::json::Array &objects, int64_t id);
+/* A Program's values are stored by id: `values[i]` has id `i`, which `validateProgramValueIds` checks once where a
+ * Program enters finalization, so a lookup is an index rather than a scan. */
+const llvm::json::Object *programValueById(const llvm::json::Array &values, int64_t id);
+bool validateProgramValueIds(const llvm::json::Array &values, std::string &error);
 
 std::string canonicalJsonSha256(const llvm::json::Value &value);
 

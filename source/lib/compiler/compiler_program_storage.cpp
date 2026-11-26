@@ -69,7 +69,7 @@ int64_t walkLikeSource(const llvm::json::Array &values, int64_t root, llvm::Stri
             error = "owned Program Storage like-source cycle";
             return -1;
         }
-        const llvm::json::Object *value = findJsonObjectByIntegerId(values, current);
+        const llvm::json::Object *value = programValueById(values, current);
         if (!value) {
             error = "owned Program Storage like-source is unknown";
             return -1;
@@ -84,7 +84,7 @@ int64_t walkLikeSource(const llvm::json::Array &values, int64_t root, llvm::Stri
             error = "owned Program Storage like-source is not a ControlValueRef";
             return -1;
         }
-        const llvm::json::Object *allocated = findJsonObjectByIntegerId(values, programStorageRoot(parents, current));
+        const llvm::json::Object *allocated = programValueById(values, programStorageRoot(parents, current));
         if (allocated)
             if (const std::optional<int64_t> like = allocated->getInteger("like"); like && *like != current) {
                 current = *like;
@@ -179,7 +179,7 @@ bool indexProgramResources(const llvm::json::Array &values, const std::vector<Ca
                     index.allocationGraph.try_emplace(*id, view.name);
             for (const llvm::json::Value &value : *nodeResults) {
                 const std::optional<int64_t> id = value.getAsInteger();
-                if (!id || !findJsonObjectByIntegerId(values, *id) ||
+                if (!id || !programValueById(values, *id) ||
                     !index.producerByValue
                          .emplace(*id, ProgramValueProducer{view.name, node->getInteger("id").value_or(-1)})
                          .second) {
@@ -196,7 +196,7 @@ bool indexProgramResources(const llvm::json::Array &values, const std::vector<Ca
                     error = "canonical Program node has an invalid resource access";
                     return false;
                 }
-                const llvm::json::Object *logicalValue = findJsonObjectByIntegerId(values, *value);
+                const llvm::json::Object *logicalValue = programValueById(values, *value);
                 const llvm::StringRef type = logicalValue ? logicalValue->getString("type").value_or("") : "";
                 const bool actualResource = isProgramTensorViewType(type) || isProgramTextureType(type) ||
                                             isProgramSamplerType(type) || isProgramAdTapeType(type);
@@ -290,7 +290,7 @@ bool materializeProgramStoragePlan(const llvm::json::Array &rawValues,
     for (const auto &[id, graphName] : index.allocationGraph) {
         if (index.graphDirections[graphName] != "backward")
             continue;
-        const llvm::json::Object *allocated = findJsonObjectByIntegerId(rawValues, id);
+        const llvm::json::Object *allocated = programValueById(rawValues, id);
         const llvm::json::Array *shape = allocated ? allocated->getArray("shape") : nullptr;
         bool needsRuntimeExtents = false;
         if (shape)
@@ -334,7 +334,7 @@ bool materializeProgramStoragePlan(const llvm::json::Array &rawValues,
     for (const auto &[owner, versions] : plan.aliases.versionsByOwner) {
         (void)versions;
         const int64_t root = owner.value;
-        const llvm::json::Object *value = findJsonObjectByIntegerId(rawValues, root);
+        const llvm::json::Object *value = programValueById(rawValues, root);
         const llvm::json::Object *layout = value ? value->getObject("value_layout") : nullptr;
         const llvm::json::Array *shape = value ? value->getArray("shape") : nullptr;
         const llvm::StringRef type = value ? value->getString("type").value_or("") : "";
@@ -475,8 +475,8 @@ bool materializeProgramStoragePlan(const llvm::json::Array &rawValues,
     for (const auto &[owner, versions] : plan.aliases.versionsByOwner) {
         const int64_t root = owner.value;
         for (int64_t version : versions) {
-            const llvm::json::Object *initial = findJsonObjectByIntegerId(rawValues, root);
-            const llvm::json::Object *current = findJsonObjectByIntegerId(rawValues, version);
+            const llvm::json::Object *initial = programValueById(rawValues, root);
+            const llvm::json::Object *current = programValueById(rawValues, version);
             const llvm::json::Object *initialLayout = initial ? initial->getObject("value_layout") : nullptr;
             const llvm::json::Object *currentLayout = current ? current->getObject("value_layout") : nullptr;
             const llvm::json::Array *initialShape = initial ? initial->getArray("shape") : nullptr;
@@ -503,7 +503,7 @@ bool materializeProgramStoragePlan(const llvm::json::Array &rawValues,
             resource.storage = plan.storageByValue[before];
     }
     for (size_t expectedId = 0; expectedId < rawValues.size(); ++expectedId) {
-        const llvm::json::Object *value = findJsonObjectByIntegerId(rawValues, static_cast<int64_t>(expectedId));
+        const llvm::json::Object *value = programValueById(rawValues, static_cast<int64_t>(expectedId));
         const llvm::json::Object *layout = value ? value->getObject("value_layout") : nullptr;
         const llvm::json::Array *shape = value ? value->getArray("shape") : nullptr;
         const std::optional<llvm::StringRef> type = value ? value->getString("type") : std::nullopt;
@@ -590,7 +590,7 @@ bool planOwnedDynamicExtents(const llvm::json::Array &values, int64_t root, llvm
         controlValueReference(like, allocationGraph, captureLegal, argumentSlots, captures, producerByValue, error);
     if (!reference)
         return false;
-    const llvm::json::Object *likeValue = findJsonObjectByIntegerId(values, like);
+    const llvm::json::Object *likeValue = programValueById(values, like);
     const llvm::json::Array *likeShape = likeValue ? likeValue->getArray("shape") : nullptr;
     if (!likeShape || likeShape->size() != shape.size()) {
         error = "owned Program Storage like-source rank does not match the allocated value";

@@ -317,11 +317,11 @@ def _lower_forward_function(
         resource_sources = []
         for result_name in result_names:
             resource_sources.append(str(operand_names.index(result_name)) if result_name in operand_names else "-1")
-        from ..operation_graph import DeviceGrid, DispatchControlKind
+        from ..operation_graph import DispatchControlKind
 
         static_grid: list[int] = []
         grid_controls: list[str] = []
-        for component in () if isinstance(node.grid, DeviceGrid) else node.grid:
+        for component in node.grid:
             if component.kind is DispatchControlKind.STATIC:
                 if component.static_value is None:
                     raise RuntimeError("static dispatch control has no value")
@@ -353,16 +353,14 @@ def _lower_forward_function(
         ]
         if any(control != "-1" for control in grid_controls):
             compute_attributes.append(("vernon_program.grid_control_arguments", _i64_array(grid_controls)))
-        if isinstance(node.grid, DeviceGrid):
-            if node.grid.parameter not in operand_names:
-                raise RuntimeError("device workgroup counts are not a Program value of the kernel call")
-            compute_attributes.append(("grid_counts", _quoted(node.grid.parameter)))
+        # The counts follow the arguments, as the one operand `operand_names` leaves unnamed.
+        counts = () if node.counts is None else (("counts", f"%v{node.counts}"),)
         operations.append(
             MlirOperation(
                 node.id,
                 "vernon_program.compute",
                 node.name,
-                tuple(operands),
+                (*operands, *counts),
                 results,
                 tuple(compute_attributes),
             )
@@ -444,13 +442,7 @@ def parse_program(
             structs[name] = fields
         if isinstance(operation, GraphicsCallOp):
             continue
-        entry = next(
-            (function for function in frontend.typed_functions if function.symbol == operation.kernel._entry),
-            None,
-        )
-        if entry is None:
-            raise ValueError(f"Program callee {operation.name!r} has no typed entry function")
-        by_name = {parameter.name: parameter for parameter in entry.parameters}
+        by_name = {parameter.name: parameter for parameter in frontend.entry.parameters}
         for parameter in operation.parameters:
             value_id = operation.inputs.get(parameter.name, operation.outputs.get(parameter.name))
             if value_id is None:

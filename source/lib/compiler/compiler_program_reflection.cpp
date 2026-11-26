@@ -370,10 +370,12 @@ mlir::FailureOr<std::optional<ProgramReflection>> buildProgramReflection(mlir::M
                     return findPrimalType(primalOutputs, source.getValue());
                 return {};
             };
+            auto computeOp = mlir::dyn_cast<mlir::vernon::program::ComputeOp>(operation);
             const size_t operandOffset =
                 mlir::isa<mlir::vernon::program::GraphicsOp>(operation) ? operation.getNumResults() : 0;
+            const size_t countsOperands = computeOp && computeOp.getCounts() ? 1 : 0;
             if (!nodeId || !stage || !operandIds || !resultIds || !dependencies || !operandNames || !resultNames ||
-                operandNames.size() + operandOffset != static_cast<size_t>(operandIds.size()) ||
+                operandNames.size() + operandOffset + countsOperands != static_cast<size_t>(operandIds.size()) ||
                 resultNames.size() != static_cast<size_t>(resultIds.size())) {
                 operation.emitError("has incomplete executable Program metadata");
                 invalid = true;
@@ -536,9 +538,8 @@ mlir::FailureOr<std::optional<ProgramReflection>> buildProgramReflection(mlir::M
                 for (int64_t extent : {1, 1, 1})
                     grid.emplace_back(extent);
             node["grid"] = std::move(grid);
-            if (auto compute = mlir::dyn_cast<mlir::vernon::program::ComputeOp>(operation))
-                if (std::optional<llvm::StringRef> counts = compute.getGridCounts())
-                    node["grid_counts"] = counts->str();
+            if (countsOperands)
+                node["workgroup_counts"] = operandIds.asArrayRef().back();
 
             llvm::json::Object request;
             request["id"] = requestId;
@@ -555,7 +556,7 @@ mlir::FailureOr<std::optional<ProgramReflection>> buildProgramReflection(mlir::M
             llvm::json::Array requestResults;
             llvm::json::Array requestBindings;
             llvm::json::Array requestGrid;
-            for (int64_t id : operandIds.asArrayRef())
+            for (int64_t id : operandIds.asArrayRef().drop_back(countsOperands))
                 requestOperands.emplace_back(id);
             for (auto [index, id] : llvm::enumerate(resultIds.asArrayRef()))
                 if (!resultResourceSources || index >= static_cast<size_t>(resultResourceSources.size()) ||

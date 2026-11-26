@@ -15,12 +15,20 @@ endforeach()
 
 get_filename_component(asset_dir "${MANIFEST}" DIRECTORY)
 file(READ "${MANIFEST}" document)
+# Every string(JSON) call parses its whole input, and a manifest runs to hundreds of MB, so the small blobs member is
+# taken out once and the per-blob queries parse only it.
 string(
     JSON
-    blob_count
+    blobs
     ERROR_VARIABLE
     blob_error
-    LENGTH "${document}" blobs)
+    GET
+    "${document}"
+    blobs)
+unset(document)
+if(NOT blob_error)
+    string(JSON blob_count LENGTH "${blobs}")
+endif()
 if(blob_error OR blob_count EQUAL 0)
     message(FATAL_ERROR "CPU Program manifest has no blobs: ${MANIFEST}")
 endif()
@@ -32,8 +40,7 @@ foreach(blob_index RANGE 0 ${last_blob_index})
         JSON
         blob_id
         MEMBER
-        "${document}"
-        blobs
+        "${blobs}"
         ${blob_index})
     string(
         JSON
@@ -41,8 +48,7 @@ foreach(blob_index RANGE 0 ${last_blob_index})
         ERROR_VARIABLE
         uri_error
         GET
-        "${document}"
-        blobs
+        "${blobs}"
         "${blob_id}"
         location
         uri)
@@ -56,7 +62,15 @@ endif()
 
 file(REMOVE "${ARCHIVE}")
 if(ARCHIVER_FLAVOR STREQUAL "msvc")
-    execute_process(COMMAND "${ARCHIVER}" /NOLOGO "/OUT:${ARCHIVE}" ${objects} RESULT_VARIABLE archive_result)
+    # A Program's objects overflow the 32767-character Windows command line, so lib.exe reads them from a response file.
+    # POSIX argument limits are megabytes, and Apple's ar takes no response files.
+    set(response "${ARCHIVE}.rsp")
+    set(response_lines)
+    foreach(object IN LISTS objects)
+        string(APPEND response_lines "\"${object}\"\n")
+    endforeach()
+    file(WRITE "${response}" "${response_lines}")
+    execute_process(COMMAND "${ARCHIVER}" /NOLOGO "/OUT:${ARCHIVE}" "@${response}" RESULT_VARIABLE archive_result)
 else()
     execute_process(COMMAND "${ARCHIVER}" rcs "${ARCHIVE}" ${objects} RESULT_VARIABLE archive_result)
 endif()

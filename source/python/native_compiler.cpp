@@ -137,8 +137,8 @@ void bindNativeCompiler(nb::module_ &module) {
         .def("load_compiled_result", &loadCompiledResult, nb::arg("target"), nb::arg("reflection"),
              nb::arg("artifacts"))
         .def("link_graphics_bindings_result", &linkGraphicsBindingsResult, nb::arg("modules"));
-    module.def("_compile_cpu_program_results", &compileCpuProgramResults, nb::arg("modules"),
-               nb::arg("options") = nb::dict());
+    module.def("_compile_program_results", &compileProgramResults, nb::arg("modules"), nb::arg("target"),
+               nb::arg("options") = nb::dict(), nb::arg("jobs") = 0);
     nb::class_<CompiledProgram>(module, "CompiledProgram")
         .def_prop_ro("ok", &CompiledProgram::ok)
         .def_prop_ro("status", &CompiledProgram::status)
@@ -146,6 +146,7 @@ void bindNativeCompiler(nb::module_ &module) {
         .def_prop_ro("artifacts", &CompiledProgram::artifacts)
         .def_prop_ro("reflection", &CompiledProgram::reflection)
         .def_prop_ro("target", [](const CompiledProgram &value) { return value.target; })
+        .def_prop_ro("seconds", [](const CompiledProgram &value) { return value.seconds; })
         .def("has_cpu_entry", &CompiledProgram::hasCpuEntry);
     nb::class_<HalDevice>(module, "HalDevice")
         .def(nb::init<VernonRuntimeBackend, uint32_t>(), nb::arg("backend"), nb::arg("device_index") = 0)

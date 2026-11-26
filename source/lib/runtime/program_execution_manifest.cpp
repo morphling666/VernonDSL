@@ -1131,11 +1131,11 @@ static bool parseProgram(const nlohmann::json &value, Program &program, Diagnost
                                       nodePath + "/operation/workgroups/" + std::to_string(axis)))
                         return false;
                 if (operation.contains("workgroup_counts")) {
-                    uint32_t argument = 0;
-                    if (!uint32Value(operation["workgroup_counts"], argument))
+                    uint32_t access = 0;
+                    if (!uint32Value(operation["workgroup_counts"], access))
                         return fail(diagnostic, "PROGRAM_OPERATION_UNSUPPORTED", "parse",
-                                    nodePath + "/operation/workgroup_counts", "workgroup counts name no argument");
-                    compute.workgroupCounts = argument;
+                                    nodePath + "/operation/workgroup_counts", "workgroup counts name no access");
+                    compute.workgroupCounts = access;
                 }
                 node.operation = std::move(compute);
             } else if (operationTag == "graphics") {
@@ -2708,16 +2708,16 @@ static bool resolveProgram(Program program, const ArtifactSystem &artifacts, Res
                     }
                 }
                 if (const std::optional<uint32_t> counts = computeOperation(node).workgroupCounts) {
-                    const auto endpoint = std::find_if(stageArtifact.endpoints.begin(), stageArtifact.endpoints.end(),
-                                                       [&](const ReflectedEndpoint &e) {
-                                                           return e.tag == "resource" &&
-                                                                  e.interfaceKind == "argument" && e.index == *counts;
-                                                       });
-                    if (endpoint == stageArtifact.endpoints.end() || endpoint->type != "tensor_view<3xu32>" ||
-                        endpoint->access != "read")
+                    const ResourceAccess *access = *counts < node.accesses.size() ? &node.accesses[*counts] : nullptr;
+                    const auto written = [&](const ResourceAccess &other) {
+                        return other.kind != AccessKind::Read && other.before == access->value;
+                    };
+                    if (!access || access->kind != AccessKind::Read || access->value >= program.values.size() ||
+                        program.values[access->value].type != "tensor_view<3xu32>" ||
+                        std::any_of(node.accesses.begin(), node.accesses.end(), written))
                         return fail(diagnostic, "PROGRAM_OPERATION_UNSUPPORTED", "resolve",
                                     nodePath + "/operation/workgroup_counts",
-                                    "workgroup counts are no read-only u32 TensorView of shape (3,)");
+                                    "workgroup counts are no u32 TensorView of shape (3,) the node only reads");
                 }
             } else {
                 const GraphicsOperation &graphics = graphicsOperation(node);

@@ -762,8 +762,7 @@ class VulkanDevice;
 // Builds the recording of one call's planned passes.
 class Builder {
 public:
-    Builder(VulkanDevice &device, Recording &recording, const PlannedPasses &planned,
-            const std::vector<std::optional<runtime::PlannedComputeLaunch>> &launches);
+    Builder(VulkanDevice &device, Recording &recording, const PlannedPasses &planned, const ComputeLaunches &launches);
     Made<void> build(const std::vector<const InternalBuffers::Internal *> &internals);
 
 private:
@@ -812,7 +811,7 @@ private:
     rv::DeviceState &state_;
     Recording &recording_;
     const PlannedPasses &planned_;
-    const std::vector<std::optional<runtime::PlannedComputeLaunch>> &launches_;
+    const ComputeLaunches &launches_;
     std::map<std::vector<const void *>, uint32_t> instances_;
     ResolvedCache resolved_;
     std::unordered_map<const VernonStageExecutable *, StageObjects *> stages_;
@@ -928,14 +927,12 @@ private:
     static constexpr size_t kKeptTimings = 32;
 
     Made<std::unique_ptr<Recording>> build(const VulkanCommandBuffer &commands, const PlannedPasses &planned,
-                                           const std::vector<std::optional<runtime::PlannedComputeLaunch>> &launches,
-                                           bool timed);
+                                           const ComputeLaunches &launches, bool timed);
     Made<void> planLaunch(const PlannedPass &pass, std::optional<runtime::PlannedComputeLaunch> &launch,
                           std::vector<uint64_t> &key);
     Made<Slot *> acquire(Recording &recording);
     Made<void> createSlot(Recording &recording, Slot &slot);
-    Made<void> fill(Recording &recording, Slot &slot, const PlannedPasses &planned,
-                    const std::vector<std::optional<runtime::PlannedComputeLaunch>> &launches);
+    Made<void> fill(Recording &recording, Slot &slot, const PlannedPasses &planned, const ComputeLaunches &launches);
     Made<void> recordCommands(Recording &recording, Slot &slot);
 
     // Called with mutex_ held, or before the slot of the capture records again.
@@ -1477,7 +1474,7 @@ Made<VkPipeline> VulkanDevice::variant(StageObjects &stage, const runtime::Graph
 }
 
 Builder::Builder(VulkanDevice &device, Recording &recording, const PlannedPasses &planned,
-                 const std::vector<std::optional<runtime::PlannedComputeLaunch>> &launches)
+                 const ComputeLaunches &launches)
     : device_(device), state_(device.state()), recording_(recording), planned_(planned), launches_(launches) {
     for (auto &sets : bound_)
         sets.fill(kNone);
@@ -2301,9 +2298,8 @@ Made<void> Builder::buildScope(size_t begin, size_t end) {
     return Made<void>{ok()};
 }
 
-Made<std::unique_ptr<Recording>>
-VulkanDevice::build(const VulkanCommandBuffer &commands, const PlannedPasses &planned,
-                    const std::vector<std::optional<runtime::PlannedComputeLaunch>> &launches, bool timed) {
+Made<std::unique_ptr<Recording>> VulkanDevice::build(const VulkanCommandBuffer &commands, const PlannedPasses &planned,
+                                                     const ComputeLaunches &launches, bool timed) {
     auto recording = std::make_unique<Recording>();
     recording->retirer = retirer_;
     recording->timed = timed;
@@ -2321,7 +2317,7 @@ VulkanDevice::build(const VulkanCommandBuffer &commands, const PlannedPasses &pl
 Made<void> VulkanDevice::planLaunch(const PlannedPass &pass, std::optional<runtime::PlannedComputeLaunch> &launch,
                                     std::vector<uint64_t> &key) {
     const bool empty = !pass.grid.x || !pass.grid.y || !pass.grid.z;
-    key.insert(key.end(), {1, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pass.executable)), empty ? 0u : 1u});
+    addDispatchKey(key, pass);
     if (empty)
         return Made<void>{ok()};
     const auto name = [&]() { return "pass '" + pass.executable->source().node->name + "': "; };
@@ -2540,7 +2536,7 @@ Made<Slot *> VulkanDevice::acquire(Recording &recording) {
 
 // Writes the bytes a call varies: the sites' inline values and push data, and the host draw streams' records.
 Made<void> VulkanDevice::fill(Recording &recording, Slot &slot, const PlannedPasses &planned,
-                              const std::vector<std::optional<runtime::PlannedComputeLaunch>> &launches) {
+                              const ComputeLaunches &launches) {
     VernonRuntimeProviderBindingValue value{};
     std::vector<uint8_t> storage;
     std::string error;
@@ -2806,19 +2802,22 @@ Made<TimelinePoint> VulkanDevice::submit(const CommandBuffer &commands, const ui
     }
     if (made.isErr())
         return failure<TimelinePoint>(std::move(made).error());
-    std::vector<std::optional<runtime::PlannedComputeLaunch>> launches(planned.passes.size());
+    ComputeLaunches launches(planned.passes.size());
     std::vector<uint64_t> key;
     std::vector<uint64_t> plans;
     bool cacheable = true;
     for (size_t at = 0; at < planned.passes.size(); ++at) {
-        const PlannedPass &pass = *planned.passes[at];
+        PlannedPass &pass = *planned.passes[at];
         if (pass.copy) {
             addCopyKey(key, *pass.copy);
             continue;
         }
         if (pass.compute) {
-            if (auto planned = planLaunch(pass, launches[at], key); planned.isErr())
-                return failure<TimelinePoint>(std::move(planned).error());
+            auto launched =
+                computeLaunch(pass, key, [&](auto &launch, auto &words) { return planLaunch(pass, launch, words); });
+            if (launched.isErr())
+                return failure<TimelinePoint>(std::move(launched).error());
+            launches[at] = launched.value();
             continue;
         }
         cacheable = cacheable && pass.plan != 0;

@@ -19,7 +19,7 @@ from .model import AccessMode, ConcreteType, StorageEffect, StorageOwnerKind, St
 from .monomorphize import infer_and_monomorphize_helpers
 from .parameter_paths import split_parameter_path
 from .params import flatten_params
-from .request import FrontendCompileRequest, FrontendCompileResult
+from .request import FrontendAnalysis, FrontendCompileRequest, FrontendCompileResult, FrontendEntry
 from .scatter import rewrite_scatters
 from .specialization import specialize_frontend_module
 from .type_parser import AnnotatedType, TypeParser
@@ -182,12 +182,16 @@ class Compiler:
     def compile_request(self, request: FrontendCompileRequest) -> FrontendCompileResult:
         cached = frontend_cache.get(request)
         if cached is not None:
-            self._helper_specializations = cached.helper_specializations
-            self._typed_functions = cached.typed_functions
-            self._autodiff_profiles = cached.autodiff_profiles
-            self._entry_workgroup_size = cached.entry_workgroup_size
             return cached
+        analysis, dependency_files = self._analyze(request)
+        frontend_cache.put(request, analysis.result, dependency_files)
+        return analysis.result
 
+    def analyze_request(self, request: FrontendCompileRequest) -> FrontendAnalysis:
+        """Compile `request` without the cache, keeping the typed model a cached result drops."""
+        return self._analyze(request)[0]
+
+    def _analyze(self, request: FrontendCompileRequest) -> tuple[FrontendAnalysis, tuple[tuple[Path, str], ...]]:
         selected_features = enabled_features(request.specializations)
         project = load_project(request.source_path, request.specializations, request.entry)
         specialized_module = specialize_frontend_module(project.module, request)
@@ -203,20 +207,34 @@ class Compiler:
             autodiff_planning_policy=request.autodiff_planning_policy,
             textures_read_elsewhere=request.textures_read_elsewhere,
         )
+        typed_entry = next(
+            (function for function in self._typed_functions if function.symbol == request.entry),
+            None,
+        )
+        definition = next(
+            (
+                node
+                for node in specialized_module.body
+                if isinstance(node, ast.FunctionDef) and node.name == request.entry
+            ),
+            None,
+        )
+        if typed_entry is None or definition is None:
+            raise CompileError(
+                f"entry '{request.entry}' has no typed definition", SourceLocation(str(request.source_path), 1, 1)
+            )
         result = FrontendCompileResult(
             mlir,
-            specialized_module,
+            FrontendEntry.of(typed_entry, definition, request),
             project.dependencies,
             project.features,
             request,
             self._helper_specializations,
-            self._typed_functions,
             self._autodiff_profiles,
             self._entry_workgroup_size,
             self._structs,
         )
-        frontend_cache.put(request, result, project.dependency_files)
-        return result
+        return FrontendAnalysis(result, specialized_module, self._typed_functions), project.dependency_files
 
     @staticmethod
     def clear_cache() -> None:

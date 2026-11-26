@@ -576,6 +576,10 @@ Value and accepts a compatible NumPy array or immutable host Tensor Value. It
 does not accept `TensorStorage` or `TensorView`. A `TensorView` parameter
 accepts a compatible `TensorStorage` owner as its canonical full view or an
 explicit subview; a raw NumPy array is not implicitly allocated as Storage.
+A `TensorView` parameter that no kernel the Program traces reads accepts the
+same arguments on every backend, host or device resident, as one a kernel
+reads: whether a parameter is read depends on what the call traced, not on its
+declaration.
 Every asynchronous dispatch retains borrowed owners until completion.
 
 Graphics transport does not change semantic category. A
@@ -845,7 +849,11 @@ program's project root. After those come `sys.path` entries and then the
 `sys.meta_path` finders of editable installs. A source found through the last
 two joins the graph only if it imports `vernon_dsl`. Any other module, such as
 the standard library or `numpy`, stays a Python import that DSL code cannot
-name. The module graph cache keys on `sys.path`. Variant keys are scoped to one Program, so identities need only be
+name, and so does `vernon_dsl` itself, except its device library
+`vernon_dsl.lib` and that package's modules
+([`device_library.md`](device_library.md#small-matrices)). A symbol imported
+from a module that itself imports it under that name resolves to the module
+defining it, so a package re-exports its modules' declarations. The module graph cache keys on `sys.path`. Variant keys are scoped to one Program, so identities need only be
 unique among one Program's variants: types from two files with one identity
 in the same Program fail with `share the identity`. A scalar type's identity is
 its scalar name. A class without such a

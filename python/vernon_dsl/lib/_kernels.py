@@ -135,7 +135,6 @@ def digit_counts(
     keys: vd.TensorView[vd.u32, (vd.dyn,), vd.read],
     counts: vd.TensorView[vd.u32, (vd.dyn,), vd.write],
     live: vd.TensorView[vd.u32, (1,), vd.read],
-    groups: vd.TensorView[vd.u32, (3,), vd.read],
     shift: vd.u32,
     mask: vd.u32,
     count: vd.u32,
@@ -147,8 +146,7 @@ def digit_counts(
     group: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("workgroup_id")],
 ) -> None:
     """How many of each block's keys have each digit, digit-major: `counts[digit * blocks + block]`, so that the
-    exclusive scan of `counts` is each block's first destination for each digit. `groups` is the grid of a counted
-    sort."""
+    exclusive scan of `counts` is each block's first destination for each digit."""
     shared = vd.workgroup_storage(vd.u32, shape=(DIGITS,))
     lane = lid[0]
     real, blocks = _sort_extent(count, extent, capacity, counted, live)
@@ -174,7 +172,6 @@ def digit_scatter(
     sorted_values: vd.TensorView[vd.u32, (vd.dyn,), vd.write],
     offsets: vd.TensorView[vd.u32, (vd.dyn,), vd.read],
     live: vd.TensorView[vd.u32, (1,), vd.read],
-    groups: vd.TensorView[vd.u32, (3,), vd.read],
     shift: vd.u32,
     mask: vd.u32,
     count: vd.u32,

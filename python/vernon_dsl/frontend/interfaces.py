@@ -3,13 +3,16 @@ from __future__ import annotations
 import ast
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from ..language.ast_utils import dotted_name
 from ..language.stage_registry import GRAPHICS_STAGES
 from ..shader_contracts import GENERATED_INTERFACE_CONTRACTS
-from .model import ConcreteType, ResourceEffect, TypedEffect, TypedFunctionInstance, resource_sampler_modes
+from .model import ConcreteType, ResourceEffect, TypedEffect, resource_sampler_modes
 from .type_parser import AnnotatedType
+
+if TYPE_CHECKING:
+    from .request import FrontendEntry
 
 
 class InterfaceContext(Protocol):
@@ -44,15 +47,15 @@ def _read_textures(argument_types: Mapping[str, ConcreteType], effects: tuple[Ty
     return {effect.owner for effect in effects if isinstance(effect, ResourceEffect) and effect.owner in sampled}
 
 
-def _entry_argument_types(entry: TypedFunctionInstance) -> dict[str, ConcreteType]:
+def _entry_argument_types(entry: FrontendEntry) -> dict[str, ConcreteType]:
     return {parameter.name: parameter.type for parameter in entry.parameters}
 
 
-def read_sampled_textures(entry: TypedFunctionInstance) -> frozenset[str]:
+def read_sampled_textures(entry: FrontendEntry) -> frozenset[str]:
     return frozenset(_read_textures(_entry_argument_types(entry), entry.effects))
 
 
-def unread_sampled_textures(entry: TypedFunctionInstance) -> frozenset[str]:
+def unread_sampled_textures(entry: FrontendEntry) -> frozenset[str]:
     argument_types = _entry_argument_types(entry)
     return frozenset(_sampled_textures(argument_types) - _read_textures(argument_types, entry.effects))
 

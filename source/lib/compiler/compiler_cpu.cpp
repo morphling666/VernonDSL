@@ -21,6 +21,8 @@
 #include "llvm/ADT/StringSet.h"
 #include "llvm/ExecutionEngine/Orc/ExecutionUtils.h"
 #include "llvm/ExecutionEngine/Orc/LLJIT.h"
+#include "llvm/ExecutionEngine/Orc/RTDyldObjectLinkingLayer.h"
+#include "llvm/ExecutionEngine/RTDyldMemoryManager.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
@@ -29,16 +31,21 @@
 #include "llvm/Object/ObjectFile.h"
 #include "llvm/Passes/OptimizationLevel.h"
 #include "llvm/Passes/PassBuilder.h"
+#include "llvm/Support/Alignment.h"
 #include "llvm/Support/CodeGen.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/JSON.h"
+#include "llvm/Support/Memory.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Process.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/TargetParser/Host.h"
 #include "llvm/TargetParser/Triple.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <optional>
@@ -311,14 +318,119 @@ struct CpuJitEntry {
     bool chunked{};
 };
 
+// RuntimeDyld resolves a COFF object's image-relative relocations (its unwind tables) against its lowest section and
+// its RIP-relative ones across sections, so an object's sections must lie within 2 GB of each other; an image-relative
+// overflow aborts the process and a RIP-relative one is silently truncated. LLJIT's default SectionMemoryManager maps
+// each kind of section separately, and once the process has grown those mappings can land gigabytes apart. This
+// manager maps one block per object: code, then read-only data, then read-write data.
+class ContiguousSectionMemoryManager final : public llvm::RTDyldMemoryManager {
+public:
+    ContiguousSectionMemoryManager() = default;
+    ContiguousSectionMemoryManager(const ContiguousSectionMemoryManager &) = delete;
+    ContiguousSectionMemoryManager &operator=(const ContiguousSectionMemoryManager &) = delete;
+
+    ~ContiguousSectionMemoryManager() override {
+        if (block.base())
+            llvm::sys::Memory::releaseMappedMemory(block);
+    }
+
+    bool needsToReserveAllocationSpace() override { return true; }
+
+    void reserveAllocationSpace(uintptr_t codeSize, llvm::Align codeAlign, uintptr_t roDataSize,
+                                llvm::Align roDataAlign, uintptr_t rwDataSize, llvm::Align rwDataAlign) override {
+        const uint64_t page = llvm::sys::Process::getPageSizeEstimate();
+        // The sizes pad every section to its kind's largest alignment; the extra alignment covers the first one.
+        const auto span = [page](uintptr_t size, llvm::Align align) {
+            return llvm::alignTo(size + align.value(), page);
+        };
+        const uint64_t codeSpan = span(codeSize, codeAlign);
+        const uint64_t roDataSpan = span(roDataSize, roDataAlign);
+        const uint64_t rwDataSpan = span(rwDataSize, rwDataAlign);
+        std::error_code error;
+        block =
+            llvm::sys::Memory::allocateMappedMemory(codeSpan + roDataSpan + rwDataSpan, nullptr,
+                                                    llvm::sys::Memory::MF_READ | llvm::sys::Memory::MF_WRITE, error);
+        if (error || !block.base()) {
+            block = llvm::sys::MemoryBlock();
+            return;
+        }
+        auto *base = static_cast<uint8_t *>(block.base());
+        code = Region{base, base + codeSpan, base};
+        roData = Region{code.end, code.end + roDataSpan, code.end};
+        rwData = Region{roData.end, roData.end + rwDataSpan, roData.end};
+    }
+
+    uint8_t *allocateCodeSection(uintptr_t size, unsigned alignment, unsigned, llvm::StringRef) override {
+        return code.take(size, alignment);
+    }
+
+    uint8_t *allocateDataSection(uintptr_t size, unsigned alignment, unsigned, llvm::StringRef,
+                                 bool readOnly) override {
+        return (readOnly ? roData : rwData).take(size, alignment);
+    }
+
+    bool finalizeMemory(std::string *message) override {
+        if (!block.base())
+            return false;
+        llvm::sys::MemoryBlock codeBlock(code.begin, static_cast<size_t>(code.end - code.begin));
+        llvm::sys::MemoryBlock roDataBlock(roData.begin, static_cast<size_t>(roData.end - roData.begin));
+        std::error_code error =
+            llvm::sys::Memory::protectMappedMemory(codeBlock, llvm::sys::Memory::MF_READ | llvm::sys::Memory::MF_EXEC);
+        if (!error)
+            error = llvm::sys::Memory::protectMappedMemory(roDataBlock, llvm::sys::Memory::MF_READ);
+        if (error) {
+            if (message)
+                *message = error.message();
+            return true;
+        }
+        llvm::sys::Memory::InvalidateInstructionCache(codeBlock.base(), codeBlock.allocatedSize());
+        return false;
+    }
+
+private:
+    struct Region {
+        uint8_t *begin{};
+        uint8_t *end{};
+        uint8_t *next{};
+
+        // Null when the reservation failed or does not hold the section, which RuntimeDyld reports as an error.
+        uint8_t *take(uintptr_t size, unsigned alignment) {
+            if (!next)
+                return nullptr;
+            const uint64_t at = llvm::alignTo(reinterpret_cast<uint64_t>(next), llvm::Align(std::max(alignment, 1U)));
+            if (at + size > reinterpret_cast<uint64_t>(end))
+                return nullptr;
+            next = reinterpret_cast<uint8_t *>(at + size);
+            return reinterpret_cast<uint8_t *>(at);
+        }
+    };
+
+    llvm::sys::MemoryBlock block;
+    Region code;
+    Region roData;
+    Region rwData;
+};
+
+llvm::Expected<std::unique_ptr<llvm::orc::ObjectLayer>> createCoffObjectLayer(llvm::orc::ExecutionSession &session) {
+    auto layer = std::make_unique<llvm::orc::RTDyldObjectLinkingLayer>(
+        session, [](const llvm::MemoryBuffer &) { return std::make_unique<ContiguousSectionMemoryManager>(); });
+    // As LLJIT's own COFF layer: COFF objects do not mark their symbols' linkage as ORC expects.
+    layer->setOverrideObjectFlagsWithResponsibilityFlags(true);
+    layer->setAutoClaimResponsibilityForObjectSymbols(true);
+    return std::unique_ptr<llvm::orc::ObjectLayer>(std::move(layer));
+}
+
 // The JIT that runs `object` in this process, with `usedHelpers` the runtime helpers the object calls; each must be
 // registered.
 bool jitCpuObject(const std::string &object, const llvm::Triple &triple, llvm::orc::JITTargetMachineBuilder host,
                   const llvm::DataLayout &dataLayout, const std::vector<CpuJitEntry> &entries,
                   const std::vector<const char *> &usedHelpers, const VernonCpuRuntimeHelpers *runtimeHelpers,
                   CpuExecutionStatePtr &execution, std::string &diagnostics) {
-    auto createdJit =
-        llvm::orc::LLJITBuilder().setJITTargetMachineBuilder(std::move(host)).setDataLayout(dataLayout).create();
+    llvm::orc::LLJITBuilder builder;
+    builder.setJITTargetMachineBuilder(std::move(host)).setDataLayout(dataLayout);
+    if (triple.isOSBinFormatCOFF())
+        builder.setObjectLinkingLayerCreator(createCoffObjectLayer);
+    auto createdJit = builder.create();
     if (!createdJit) {
         diagnostics = llvm::toString(createdJit.takeError());
         return false;

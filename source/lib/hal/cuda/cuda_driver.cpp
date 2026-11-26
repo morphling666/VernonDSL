@@ -60,6 +60,7 @@ bool Driver::load() {
     VERNON_LOAD_CUDA(eventSynchronize, "cuEventSynchronize");
     VERNON_LOAD_CUDA(eventElapsedTime, "cuEventElapsedTime");
     VERNON_LOAD_CUDA(launchKernel, "cuLaunchKernel");
+    VERNON_LOAD_CUDA(occupancyMaxActiveBlocksPerMultiprocessor, "cuOccupancyMaxActiveBlocksPerMultiprocessor");
     // KernelNodeParams is the v2 layout, which the unsuffixed v1 kernel-node symbols read a prefix of.
     graphCreate = reinterpret_cast<GraphCreate>(library.symbol("cuGraphCreate"));
     graphDestroy = reinterpret_cast<GraphDestroy>(library.symbol("cuGraphDestroy"));

@@ -277,7 +277,7 @@ bool buildCanonicalGraphicsInterfaces(const llvm::json::Object &compiledReflecti
                     return false;
                 }
                 const int64_t valueId = logicalBinding->second.front().value;
-                const llvm::json::Object *logicalValue = findJsonObjectByIntegerId(rawValues, valueId);
+                const llvm::json::Object *logicalValue = programValueById(rawValues, valueId);
                 if (!logicalValue) {
                     error = "compiled graphics endpoint references an unknown logical value";
                     return false;
@@ -597,7 +597,7 @@ bool buildCanonicalGraphicsOperation(const llvm::json::Object &node, const llvm:
             {"aspects", llvm::json::Array{"depth"}}});
     const int64_t vertexCount = [&]() {
         if (vertexCountValue)
-            if (const llvm::json::Object *value = findJsonObjectByIntegerId(rawValues, *vertexCountValue))
+            if (const llvm::json::Object *value = programValueById(rawValues, *vertexCountValue))
                 if (const llvm::json::Array *shape = value->getArray("shape"); shape && !shape->empty()) {
                     const int64_t extent = (*shape)[0].getAsInteger().value_or(0);
                     return std::max(int64_t{0}, extent);

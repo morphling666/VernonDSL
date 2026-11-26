@@ -1581,6 +1581,51 @@ private:
         return Checked{ok()};
     }
 
+    // The slot or transient of the u32 (3,) Storage that the node's read access `counts` names, from which the
+    // dispatch reads its workgroup counts when it runs.
+    Checked bindCounts(const nlohmann::json &node, const nlohmann::json *counts, Bound &bound) {
+        const nlohmann::json *accesses = member(node, "accesses");
+        uint32_t accessIndex = 0;
+        uint32_t storageId = 0;
+        if (!readUint(counts, accessIndex) || !accesses || !accesses->is_array() || accessIndex >= accesses->size() ||
+            readString(member((*accesses)[accessIndex], "tag")) != "read" ||
+            !readUint(member((*accesses)[accessIndex], "storage"), storageId) || !storage(storageId) ||
+            isTape(storageId))
+            return failCheck("Program node reads its workgroup counts from no Storage");
+        const auto typed = [](uint32_t dtype, uint64_t elementSize) {
+            return dtype == VERNON_DATA_U32 && elementSize == sizeof(uint32_t);
+        };
+        if (storageSlot_[storageId] != kNoSlot) {
+            bound = {false, storageSlot_[storageId]};
+            VernonScheduleSlot &slot = fragment_.slots[bound.index];
+            if (slot.kind != VERNON_SCHEDULE_SLOT_BUFFER || slot.rank != 1)
+                return failCheck("Program node reads its workgroup counts from a Storage of another rank");
+            if (!typed_[bound.index]) {
+                slot.dtype = VERNON_DATA_U32;
+                slot.element_size = sizeof(uint32_t);
+                typed_[bound.index] = true;
+            } else if (!typed(slot.dtype, slot.element_size)) {
+                return failCheck("Program node reads its workgroup counts from a Storage of " + elementType(slot));
+            }
+            Extent extent = fragment_.extents[bound.index][0];
+            return tighten(extent, 3);
+        }
+        if (storageTransient_[storageId] == kNoSlot)
+            return failCheck("Program node reads its workgroup counts from neither an argument nor an allocation");
+        bound = {true, storageTransient_[storageId]};
+        Transient &transient = fragment_.transients[bound.index];
+        if (transient.extents.size() != 1)
+            return failCheck("Program node reads its workgroup counts from an allocation of another rank");
+        if (!transientTyped_[bound.index]) {
+            transient.dtype = VERNON_DATA_U32;
+            transient.elementSize = sizeof(uint32_t);
+            transientTyped_[bound.index] = true;
+        } else if (!typed(transient.dtype, transient.elementSize)) {
+            return failCheck("Program node reads its workgroup counts from an allocation that is no u32");
+        }
+        return tighten(transient.extents[0], 3);
+    }
+
     // A constant's view is the whole of its static shape, so its metadata goes into the record template; its address
     // is the executor's.
     Checked placeConstantField(const VernonScheduleField &field, const std::vector<int64_t> &shape,
@@ -1723,11 +1768,31 @@ private:
     // whose extents name it (a VJP keeps a weight whose gradient needs only its shape), so it gets a site of its own
     // that no operation reads. A scalar's site is its bytes; a view's is an address, then its offset, extents and
     // strides, 8 bytes each, which a caller writes as for any binding. Its types are its Value's, as a kernel's
-    // reflection names them: the first leaf's scalar type and the whole element's size.
+    // reflection names them: the first leaf's scalar type and the whole element's size. A Tensor Value no node binds
+    // is a view, not a scalar: whether a kernel reads a parameter is a matter of what the Program traced, so the
+    // caller binds it as it would a read view, a host or device Tensor alike.
     Checked placeUnbound(uint32_t index, uint32_t valueId) {
         if (placed_[index])
             return Checked{ok()};
         VernonScheduleSlot &slot = fragment_.slots[index];
+        const nlohmann::json *shape = member(*value(valueId), "shape");
+        if (!typed_[index] && slot.kind == VERNON_SCHEDULE_SLOT_SCALAR && shape && shape->is_array() &&
+            !shape->empty()) {
+            slot.kind = VERNON_SCHEDULE_SLOT_BUFFER;
+            slot.size = sizeof(void *);
+            slot.access = VERNON_SCHEDULE_ACCESS_READ;
+            for (const nlohmann::json &extent : *shape) {
+                if (!extent.is_number_integer() || extent.get<int64_t>() < -1)
+                    return failCheck("unbound Program slot shape is malformed");
+                fragment_.shapes[index].push_back(extent.get<int64_t>());
+            }
+            slot.rank = static_cast<uint32_t>(fragment_.shapes[index].size());
+            for (uint32_t dimension = 0; dimension < slot.rank; ++dimension) {
+                const int64_t declared = fragment_.shapes[index][dimension];
+                fragment_.extents[index].push_back(declared >= 0 ? Extent{declared, kNoSlot, 0}
+                                                                 : Extent{0, index, dimension});
+            }
+        }
         if (!typed_[index]) {
             const nlohmann::json *layout = member(*value(valueId), "value_layout");
             const nlohmann::json *leaves = layout ? member(*layout, "leaves") : nullptr;
@@ -1923,18 +1988,11 @@ private:
             if (auto checked = bindKernelSlot(kernel, index, node, bound[index], carriers); checked.isErr())
                 return checked;
         // The record's grid, tape, carriers and results are sized before the dispatch runs, and its counts only then.
-        std::optional<size_t> countsSlot;
-        if (const nlohmann::json *counts = member(*operation, "workgroup_counts")) {
-            uint32_t argument = 0;
-            if (readUint(counts, argument))
-                for (size_t index = 0; index < kernel.slots.size(); ++index)
-                    if (kernel.slotArguments[index] == argument)
-                        countsSlot = index;
-            if (!countsSlot || kernel.slots[*countsSlot].kind != VERNON_SCHEDULE_SLOT_BUFFER ||
-                kernel.slots[*countsSlot].dtype != VERNON_DATA_U32 || kernel.slots[*countsSlot].rank != 1 ||
-                kernel.slots[*countsSlot].access != VERNON_SCHEDULE_ACCESS_READ ||
-                bound[*countsSlot].tapeCarrier != DeviceTapeCarrier::None)
-                return failCheck("Program node takes its workgroup counts from no read-only u32 TensorView argument");
+        std::optional<Bound> counts;
+        if (const nlohmann::json *access = member(*operation, "workgroup_counts")) {
+            counts.emplace();
+            if (auto checked = bindCounts(node, access, *counts); checked.isErr())
+                return checked;
             if (kernel.operations.front().tape.present() || !kernel.operations.front().results.empty() ||
                 kernel.elementGrid)
                 return failCheck("Program node sizes an autodiff tape or a result by its device workgroup counts");
@@ -1944,6 +2002,8 @@ private:
         std::vector<Bound> filled = bound;
         for (const Carrier &carrier : carriers)
             filled.push_back(carrier.storage);
+        if (counts)
+            filled.push_back(*counts);
         for (const Bound &target : filled) {
             if (!target.transient || touched_[target.index] || !fragment_.transients[target.index].zeroed)
                 continue;
@@ -2023,7 +2083,7 @@ private:
             if (kernel.slotInvocationCarrier[field.slot] &&
                 (field.kind == VERNON_SCHEDULE_FIELD_EXTENT || field.kind == VERNON_SCHEDULE_FIELD_STRIDE)) {
                 if (field.dimension == 0) {
-                    if (countsSlot)
+                    if (counts)
                         return failCheck("Program node sizes an autodiff carrier by its device workgroup counts");
                     const uint32_t *workgroup = kernel.executables.front().workgroup;
                     const uint64_t volume = uint64_t{workgroup[0]} * workgroup[1] * workgroup[2];
@@ -2046,20 +2106,32 @@ private:
         }
 
         Dispatch dispatch = kernel.operations.front();
-        if (countsSlot) {
-            dispatch.counts.address = base + kernel.slots[*countsSlot].offset;
-            std::copy_n(dispatch.unitGridAxes, 3, dispatch.counts.unitAxes);
-            for (const VernonScheduleField &field : kernel.fields) {
-                if (field.slot != *countsSlot || field.dimension != 0)
-                    continue;
-                if (field.kind == VERNON_SCHEDULE_FIELD_OFFSET) {
-                    dispatch.counts.offset = base + field.offset;
-                    dispatch.counts.offsetBytes = field.size;
-                } else if (field.kind == VERNON_SCHEDULE_FIELD_STRIDE) {
-                    dispatch.counts.stride = base + field.offset;
-                    dispatch.counts.strideBytes = field.size;
+        if (counts) {
+            // The counts' address, then the element offset, extent and stride of their view, as a kernel binding has.
+            const uint64_t at = alignUp(end_, alignof(uint64_t));
+            end_ = at + 4 * sizeof(uint64_t);
+            image_.resize(end_, 0);
+            const std::vector<VernonScheduleField> view{{counts->index, VERNON_SCHEDULE_FIELD_OFFSET, 0, 8, at + 8},
+                                                        {counts->index, VERNON_SCHEDULE_FIELD_EXTENT, 0, 8, at + 16},
+                                                        {counts->index, VERNON_SCHEDULE_FIELD_STRIDE, 0, 8, at + 24}};
+            if (counts->transient) {
+                fragment_.transientFields.push_back({counts->index, VERNON_SCHEDULE_FIELD_ADDRESS, 0, 8, at});
+                fragment_.transientFields.insert(fragment_.transientFields.end(), view.begin(), view.end());
+            } else {
+                if (!placed_[counts->index]) {
+                    fragment_.slots[counts->index].offset = at;
+                    placed_[counts->index] = true;
+                } else {
+                    fragment_.fields.push_back({counts->index, VERNON_SCHEDULE_FIELD_ADDRESS, 0, 8, at});
                 }
+                fragment_.fields.insert(fragment_.fields.end(), view.begin(), view.end());
             }
+            dispatch.counts.address = at;
+            dispatch.counts.offset = at + 8;
+            dispatch.counts.offsetBytes = 8;
+            dispatch.counts.stride = at + 24;
+            dispatch.counts.strideBytes = 8;
+            std::copy_n(dispatch.unitGridAxes, 3, dispatch.counts.unitAxes);
         }
         for (ResultUse &result : dispatch.results) {
             const auto sameResult = [&](const ResultUse &other) { return other.result == result.result; };
@@ -2090,6 +2162,11 @@ private:
         }
         for (const ResultUse &result : dispatch.results)
             dispatch.accesses.push_back({false, result.slot, VERNON_SCHEDULE_ACCESS_WRITE});
+        if (counts) {
+            dispatch.accesses.push_back({counts->transient, counts->index, VERNON_SCHEDULE_ACCESS_READ});
+            if (counts->transient)
+                touch(counts->index);
+        }
         if (kernel.elementGrid) {
             size_t first = kernel.slots.size();
             for (size_t index = 0; index < kernel.slots.size(); ++index)

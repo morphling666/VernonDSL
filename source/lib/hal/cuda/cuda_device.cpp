@@ -30,6 +30,10 @@ struct CudaExecutable final : Executable {
     PreparedFunction function;
     // The compiler's `<entry>__vernon_indirect` twin, when its parameter layout is the record's.
     cuda::Function indirect{};
+    // The compiler's `<entry>__vernon_counted` twin, under the same condition, and the blocks it launches with: as
+    // many as the device holds at once, each running a share of the device-written workgroup counts.
+    cuda::Function counted{};
+    unsigned residentBlocks{};
     uint32_t workgroup[3]{};
     std::vector<uint64_t> parameterOffsets;
 };
@@ -291,9 +295,11 @@ private:
 // A command buffer of several commands whose kernels all have indirect twins replays as a CUDA graph: each stream
 // launch costs several microseconds of host time, a graph launch about one. The twins read their parameters from the
 // record in device memory, so a call copies its record into a slot of a ring and launches the graph instance bound to
-// that slot; the instance's nodes change only when a grid or a fill does, which the slot's last record shows. A slot
-// is rewritten once the event recorded after its last launch has completed, as that launch still reads it. Every
-// mutable member is touched only under the owning device's lock.
+// that slot; the instance's nodes change only when a grid, a counted dispatch's counts address or a fill does, which
+// the slot's last record shows. A counted dispatch's node runs its counted twin over a grid fixed per kernel, which
+// reads the workgroup counts on the device, so a count an earlier node wrote needs no host read. A slot is rewritten
+// once the event recorded after its last launch has completed, as that launch still reads it. Every mutable member is
+// touched only under the owning device's lock.
 struct CudaCommandBuffer final : CommandBuffer {
     static constexpr size_t kSlots = 4;
 
@@ -337,7 +343,8 @@ struct CudaCommandBuffer final : CommandBuffer {
     mutable std::vector<void *> parameters;
     // Whether every dispatch has an indirect twin, so the buffer may replay as a graph.
     bool indirect{};
-    // Whether a dispatch takes record addresses, so even a stream launch stages its record in the ring.
+    // Whether even a stream launch stages its record in the ring: a dispatch takes record addresses, or runs a counted
+    // twin, which loads its parameters from there.
     bool addresses{};
     mutable cuda::Graph graph{};
     // Per graph node, its first command and how many it runs: one dispatch, or a run of fills whose arguments lie
@@ -392,12 +399,20 @@ public:
         std::memcpy(executable->workgroup, source.workgroup, sizeof(executable->workgroup));
         try {
             executable->parameterOffsets = source.parameterOffsets;
-            const std::string twin = source.entry + "__vernon_indirect";
-            if (cuda::driver().hasGraphs() &&
-                packedParameters(source.artifact, source.entry, source.parameterOffsets) &&
-                cuda::driver().moduleGetFunction(&executable->indirect, executable->function.module, twin.c_str()) !=
+            if (packedParameters(source.artifact, source.entry, source.parameterOffsets)) {
+                cuda::Driver &api = cuda::driver();
+                const std::string indirect = source.entry + "__vernon_indirect";
+                if (!api.hasGraphs() || api.moduleGetFunction(&executable->indirect, executable->function.module,
+                                                              indirect.c_str()) != cuda::kSuccess)
+                    executable->indirect = nullptr;
+                const std::string counted = source.entry + "__vernon_counted";
+                if (api.moduleGetFunction(&executable->counted, executable->function.module, counted.c_str()) !=
                     cuda::kSuccess)
-                executable->indirect = nullptr;
+                    executable->counted = nullptr;
+                executable->residentBlocks = residentBlocks(executable->counted, source.workgroup);
+                if (!executable->residentBlocks)
+                    executable->counted = nullptr;
+            }
         } catch (const std::bad_alloc &) {
             return Created{err(std::string("cannot allocate a CUDA executable"))};
         }
@@ -487,8 +502,10 @@ public:
                 if (offset >= command.argumentsSize)
                     return Recorded{err(std::string("CUDA kernel parameter lies outside its arguments"))};
             parameters = std::max(parameters, executable->parameterOffsets.size());
-            buffer->indirect = buffer->indirect && executable->indirect;
-            buffer->addresses = buffer->addresses || !command.recordAddresses.empty();
+            const bool counted = command.counts.present() && executable->counted;
+            buffer->indirect =
+                buffer->indirect && (command.counts.present() ? counted : executable->indirect != nullptr);
+            buffer->addresses = buffer->addresses || !command.recordAddresses.empty() || counted;
         }
         try {
             buffer->commands = commands;
@@ -551,9 +568,11 @@ public:
             if (command.counts.present())
                 if (auto counts = deviceCounts(command.counts, record, size); counts.isErr())
                     return Submitted{err("CUDA dispatch: " + counts.error())};
+            if (command.counts.present())
+                continue;
             uint32_t grid[3];
             std::memcpy(grid, record + command.gridOffset, sizeof(grid));
-            graphable = graphable && grid[0] && grid[1] && grid[2] && !command.counts.present();
+            graphable = graphable && grid[0] && grid[1] && grid[2];
         }
         cuda::Result status = state_.makeCurrent();
         if (status != cuda::kSuccess)
@@ -613,7 +632,16 @@ public:
             }
             // cuLaunchKernel copies the parameters it is pointed at, so the record is free once the launch returns.
             cuda::KernelNodeParams launch = kernelParams(tape, record, command);
-            if (command.counts.present()) {
+            const auto &executable = static_cast<const CudaExecutable &>(*command.executable);
+            IndirectArgument countedArgument;
+            if (command.counts.present() && executable.counted) {
+                countedArgument.address = tape.ring + staged * tape.stride + command.argumentsOffset;
+                countedArgument.counts = countsAddress(record, size, command);
+                launch.function = executable.counted;
+                launch.gridDimX = executable.residentBlocks;
+                launch.gridDimY = launch.gridDimZ = 1;
+                launch.kernelParams = countedArgument.parameters;
+            } else if (command.counts.present()) {
                 // CUDA launches no grid it reads from the device, so the stream drains before the counts are read.
                 uint32_t counts[3]{};
                 if (status = readCounts(record, size, command.counts, counts); status != cuda::kSuccess)
@@ -820,21 +848,22 @@ private:
         return api.streamSynchronize(state_.stream);
     }
 
-    // The one parameter of an indirect twin: the device address of its arguments, and the parameter array the driver
-    // reads it through.
+    // The parameters of a twin, and the array the driver reads them through: the device address of its arguments,
+    // then a counted twin's device address of its workgroup counts.
     struct IndirectArgument {
         uint64_t address{};
-        void *parameters[1]{&address};
+        uint64_t counts{};
+        void *parameters[2]{&address, &counts};
 
         IndirectArgument() = default;
         IndirectArgument(const IndirectArgument &) = delete;
         IndirectArgument &operator=(const IndirectArgument &) = delete;
     };
 
-    // The graph node of a group reading its arguments from slot `slot`: a dispatch's indirect twin, or the fill kernel
-    // with a row per fill over a grid sized for the largest at the first record, whose loop covers any later size.
-    // `argument` must outlive the use of the result.
-    cuda::KernelNodeParams nodeParams(const CudaCommandBuffer &tape, const uint8_t *record,
+    // The graph node of a group reading its arguments from slot `slot`: a dispatch's indirect twin, a counted
+    // dispatch's counted twin over its resident blocks, or the fill kernel with a row per fill over a grid sized for
+    // the largest at the first record, whose loop covers any later size. `argument` must outlive the use of the result.
+    cuda::KernelNodeParams nodeParams(const CudaCommandBuffer &tape, const uint8_t *record, size_t size,
                                       const CudaCommandBuffer::Group &group, size_t slot,
                                       IndirectArgument &argument) const {
         const DispatchCommand &command = tape.commands[group.command];
@@ -853,23 +882,52 @@ private:
             return params;
         }
         const auto &executable = static_cast<const CudaExecutable &>(*command.executable);
-        uint32_t grid[3];
-        std::memcpy(grid, record + command.gridOffset, sizeof(grid));
-        params.function = executable.indirect;
-        params.gridDimX = grid[0];
-        params.gridDimY = grid[1];
-        params.gridDimZ = grid[2];
+        if (command.counts.present()) {
+            argument.counts = countsAddress(record, size, command);
+            params.function = executable.counted;
+            params.gridDimX = executable.residentBlocks;
+        } else {
+            uint32_t grid[3];
+            std::memcpy(grid, record + command.gridOffset, sizeof(grid));
+            params.function = executable.indirect;
+            params.gridDimX = grid[0];
+            params.gridDimY = grid[1];
+            params.gridDimZ = grid[2];
+        }
         params.blockDimX = executable.workgroup[0];
         params.blockDimY = executable.workgroup[1];
         params.blockDimZ = executable.workgroup[2];
         return params;
     }
 
-    // Whether a node built from `left` serves `right`: a dispatch's node holds its grid; a fill's holds nothing that
-    // varies.
-    static bool sameNode(const uint8_t *left, const uint8_t *right, const DispatchCommand &command) {
-        return command.kind == CommandKind::Fill ||
-               !std::memcmp(left + command.gridOffset, right + command.gridOffset, 3 * sizeof(uint32_t));
+    // The blocks of `function`, `workgroup` threads each, that the device runs at once; 0 without the function.
+    unsigned residentBlocks(cuda::Function function, const uint32_t workgroup[3]) const {
+        if (!function)
+            return 0;
+        cuda::Driver &api = cuda::driver();
+        int perMultiprocessor = 0;
+        int multiprocessors = 0;
+        const auto threads = static_cast<int>(workgroup[0] * workgroup[1] * workgroup[2]);
+        if (api.occupancyMaxActiveBlocksPerMultiprocessor(&perMultiprocessor, function, threads, 0) != cuda::kSuccess ||
+            api.deviceGetAttribute(&multiprocessors, cuda::kAttributeMultiprocessorCount, state_.device) !=
+                cuda::kSuccess)
+            return 0;
+        return static_cast<unsigned>(std::max(perMultiprocessor, 1) * std::max(multiprocessors, 1));
+    }
+
+    // The device address of a counted dispatch's workgroup counts in `record` of `size` bytes, which submit checked.
+    static uint64_t countsAddress(const uint8_t *record, size_t size, const DispatchCommand &command) {
+        return deviceCounts(command.counts, record, size).value();
+    }
+
+    // Whether a node built from `left` serves `right`, both `size` bytes: a dispatch's node holds its grid, a counted
+    // dispatch's the address of its counts; a fill's holds nothing that varies.
+    static bool sameNode(const uint8_t *left, const uint8_t *right, size_t size, const DispatchCommand &command) {
+        if (command.kind == CommandKind::Fill)
+            return true;
+        if (command.counts.present())
+            return countsAddress(left, size, command) == countsAddress(right, size, command);
+        return !std::memcmp(left + command.gridOffset, right + command.gridOffset, 3 * sizeof(uint32_t));
     }
 
     // Builds the graph on first use, then copies `record` into the next slot and launches that slot's instance.
@@ -887,10 +945,10 @@ private:
         if (const cuda::Result status = waitSlot(tape, index); status != cuda::kSuccess)
             return status;
         for (size_t node = 0; node < tape.groups.size(); ++node) {
-            if (sameNode(slot.record.data(), record, tape.commands[tape.groups[node].command]))
+            if (sameNode(slot.record.data(), record, size, tape.commands[tape.groups[node].command]))
                 continue;
             IndirectArgument argument;
-            const cuda::KernelNodeParams launch = nodeParams(tape, record, tape.groups[node], index, argument);
+            const cuda::KernelNodeParams launch = nodeParams(tape, record, size, tape.groups[node], index, argument);
             if (api.graphExecKernelNodeSetParams(slot.exec, tape.nodes[node], &launch) != cuda::kSuccess) {
                 tape.streamOnly = true;
                 return cuda::kSuccess;
@@ -995,7 +1053,7 @@ private:
         for (size_t node = 0; node < tape.groups.size(); ++node) {
             const cuda::GraphNode *dependency = node ? &tape.nodes[node - 1] : nullptr;
             IndirectArgument argument;
-            const cuda::KernelNodeParams launch = nodeParams(tape, record, tape.groups[node], 0, argument);
+            const cuda::KernelNodeParams launch = nodeParams(tape, record, size, tape.groups[node], 0, argument);
             if (api.graphAddKernelNode(&tape.nodes[node], tape.graph, dependency, node ? 1 : 0, &launch) !=
                 cuda::kSuccess)
                 return false;
@@ -1008,7 +1066,8 @@ private:
             }
             for (size_t node = 0; index && node < tape.groups.size(); ++node) {
                 IndirectArgument argument;
-                const cuda::KernelNodeParams launch = nodeParams(tape, record, tape.groups[node], index, argument);
+                const cuda::KernelNodeParams launch =
+                    nodeParams(tape, record, size, tape.groups[node], index, argument);
                 if (api.graphExecKernelNodeSetParams(slot.exec, tape.nodes[node], &launch) != cuda::kSuccess)
                     return false;
             }

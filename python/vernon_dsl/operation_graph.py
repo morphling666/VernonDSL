@@ -189,14 +189,6 @@ class AllocOp:
 
 
 @dataclass(frozen=True)
-class DeviceGrid:
-    """The workgroup counts a dispatch reads on the device when it runs, from the u32 (3,) TensorView bound to the
-    kernel parameter `parameter`."""
-
-    parameter: str
-
-
-@dataclass(frozen=True)
 class KernelCallOp:
     id: int
     kind: OperationKind
@@ -206,8 +198,11 @@ class KernelCallOp:
     parameters: tuple[KernelParameter, ...]
     inputs: Mapping[str, int]
     outputs: Mapping[str, int]
-    grid: tuple[DispatchControl, DispatchControl, DispatchControl] | DeviceGrid
+    grid: tuple[DispatchControl, DispatchControl, DispatchControl]
     specializations: tuple[SpecializationAssignment, ...]
+    # The version of the u32 (3,) buffer whose counts the dispatch reads on the device when it runs, in place of its
+    # unit `grid`; the call writes no version of it.
+    counts: int | None = None
 
 
 @dataclass(frozen=True)
@@ -282,6 +277,10 @@ class OperationGraph:
 
     def __init__(self):
         self._values: list[ResourceVersion] = []
+        # Owner id -> the ids of its versions in version order; every appended version joins its owner's list.
+        self._versions: dict[int, list[int]] = {}
+        # Owner id -> the merge of every logical type refined onto it, and its version count at the last refinement.
+        self._refinements: dict[int, tuple[ConcreteType, int]] = {}
         self._nodes: list[AllocOp | KernelCallOp | GraphicsCallOp] = []
         self._current: dict[int, int] = {}
         self._owner_ids: dict[int, int] = {}
@@ -351,12 +350,18 @@ class OperationGraph:
         bindings: Mapping[str, Any],
         binding_slots: Mapping[str, int],
         parameters: tuple[KernelParameter, ...],
-        grid: tuple[int | GraphValueInput, int | GraphValueInput, int | GraphValueInput] | DeviceGrid,
+        grid: tuple[int | GraphValueInput, int | GraphValueInput, int | GraphValueInput],
         specializations: tuple[SpecializationAssignment, ...],
+        counts: Any = None,
     ) -> KernelCallOp:
         operation_id = len(self._nodes)
         inputs: dict[str, int] = {}
         outputs: dict[str, int] = {}
+        counts_version = None
+        if counts is not None:
+            if _resource_owner(counts) is None:
+                raise TypeError("device workgroup counts must be a Program buffer")
+            counts_version = self._current_version(counts)
         for parameter in parameters:
             value = bindings[parameter.name]
             owner = _resource_owner(value)
@@ -365,6 +370,11 @@ class OperationGraph:
             before = self._current_version(value)
             inputs[parameter.name] = before
             if parameter.access in {"write", "read_write"}:
+                if before == counts_version:
+                    raise TypeError(
+                        f"{name} writes {parameter.name!r}, the buffer its dispatch reads its device workgroup counts "
+                        "from"
+                    )
                 outputs[parameter.name] = self._advance(value, operation_id)
         operation = KernelCallOp(
             operation_id,
@@ -375,10 +385,9 @@ class OperationGraph:
             parameters,
             MappingProxyType(inputs),
             MappingProxyType(outputs),
-            grid
-            if isinstance(grid, DeviceGrid)
-            else tuple(DispatchControl.from_value(component) for component in grid),
+            tuple(DispatchControl.from_value(component) for component in grid),  # type: ignore[arg-type]
             specializations,
+            counts_version,
         )
         self._nodes.append(operation)
         return operation
@@ -452,9 +461,16 @@ class OperationGraph:
         if value_id < 0 or value_id >= len(self._values):
             raise ValueError(f"Program value {value_id} is not present in this graph")
         owner = self._values[value_id].owner
-        for index, value in enumerate(self._values):
-            if value.owner != owner:
-                continue
+        versions = self._versions[owner]
+        # Merging is associative and commutative, so a refinement that leaves the merge of the owner's refinements
+        # unchanged changes no version it was applied to. A version defined since then has not seen them.
+        previous = self._refinements.get(owner)
+        merged = _merge_logical_resource_type(previous[0] if previous else None, logical)
+        if previous is not None and previous == (merged, len(versions)):
+            return
+        self._refinements[owner] = (merged, len(versions))
+        for index in versions:
+            value = self._values[index]
             resource_type = ResourceType(
                 value.type.shape,
                 value.type.dtype,
@@ -488,6 +504,7 @@ class OperationGraph:
             return existing
         value_id = len(self._values)
         self._values.append(ResourceVersion(value_id, owner_id, 0, _resource_type(value), producer))
+        self._versions[owner_id] = [value_id]
         self._current[owner_id] = value_id
         return value_id
 
@@ -510,10 +527,18 @@ class OperationGraph:
                 producer,
             )
         )
+        self._versions[previous.owner].append(value_id)
         self._current[previous.owner] = value_id
         return value_id
 
     def _validate(self) -> None:
+        versions: dict[int, list[int]] = {}
+        for value in self._values:
+            versions.setdefault(value.owner, []).append(value.id)
+        if versions != self._versions or any(
+            self._values[index].version != version for owned in versions.values() for version, index in enumerate(owned)
+        ):
+            raise ValueError("Program graph owner versions are inconsistent with its values")
         produced: set[int] = set(self.entry_values)
         declared_results: set[int] = set()
         for node in self._nodes:
@@ -522,7 +547,10 @@ class OperationGraph:
                     raise ValueError(f"AllocOp {node.name!r} copies an unavailable resource version")
                 results = (node.result,)
             else:
-                if any(value not in produced for value in node.inputs.values()):
+                read = list(node.inputs.values())
+                if isinstance(node, KernelCallOp) and node.counts is not None:
+                    read.append(node.counts)
+                if any(value not in produced for value in read):
                     raise ValueError(f"{type(node).__name__} {node.name!r} consumes an unavailable resource version")
                 results = tuple(node.outputs.values())
             if any(result in produced or result in declared_results for result in results):
@@ -542,7 +570,6 @@ class OperationGraph:
 
 __all__ = [
     "AllocOp",
-    "DeviceGrid",
     "DispatchControl",
     "DispatchControlKind",
     "GraphBuffer",

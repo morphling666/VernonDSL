@@ -2,7 +2,9 @@
 #include "compiler_dispatch.h"
 #include "compiler_frontend.h"
 #include "compiler_internal.h"
+#include "compiler_json.h"
 #include "compiler_program_aggregation.h"
+#include "compiler_program_capture.h"
 #include "compiler_program_finalization.h"
 #include "compiler_program_implementation.h"
 #include "compiler_program_stage.h"
@@ -22,6 +24,7 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -324,6 +327,10 @@ VernonCompileResult *vernonCompilerFinalizeProgramWithShapes(VernonCompilerConte
         result->diagnostics = "Program plan has no kernel requests or executable values";
         return result.release();
     }
+    if (!vernon::compiler::validateProgramValueIds(*values, result->diagnostics)) {
+        result->status = VERNON_STATUS_INVALID_ARGUMENT;
+        return result.release();
+    }
     std::map<std::string, llvm::json::Object *> requestById;
     for (llvm::json::Value &requestValue : *requests) {
         llvm::json::Object *request = requestValue.getAsObject();
@@ -335,16 +342,14 @@ VernonCompileResult *vernonCompilerFinalizeProgramWithShapes(VernonCompilerConte
         }
     }
     const auto valueById = [&](int64_t id) -> llvm::json::Object * {
-        for (llvm::json::Value &value : *values)
-            if (llvm::json::Object *object = value.getAsObject())
-                if (object->getInteger("id") == id)
-                    return object;
-        return nullptr;
+        return vernon::compiler::programValueById(*values, id) ? (*values)[static_cast<size_t>(id)].getAsObject()
+                                                               : nullptr;
     };
     llvm::json::Object canonicalProgram;
     llvm::json::Object stageContracts;
     std::vector<vernon::compiler::CanonicalProgramStage> canonicalStages;
     std::map<std::string, size_t> canonicalStageByRequest;
+    std::set<std::string> normalizedGraphs;
     for (size_t index = 0; index < kernelCount; ++index) {
         const VernonCompiledKernel &kernel = kernels[index];
         const std::string requestId = stringOf(kernel.request_id);
@@ -387,10 +392,13 @@ VernonCompileResult *vernonCompilerFinalizeProgramWithShapes(VernonCompilerConte
             result->diagnostics = "compiled kernel entry or stage does not match Program request '" + requestId + "'";
             return result.release();
         }
-        if (expectedStage == "compute" &&
-            !vernon::compiler::normalizeProgramImplementationAbi(*execution, *request, *entry, result->diagnostics)) {
-            result->status = VERNON_STATUS_VERIFICATION_ERROR;
-            return result.release();
+        if (expectedStage == "compute") {
+            if (!vernon::compiler::normalizeProgramImplementationAbi(*execution, *request, *entry,
+                                                                     result->diagnostics)) {
+                result->status = VERNON_STATUS_VERIFICATION_ERROR;
+                return result.release();
+            }
+            normalizedGraphs.insert(request->getString("graph").value_or("").str());
         }
         for (size_t factIndex = 0; factIndex < shapeFactCount; ++factIndex) {
             const VernonProgramShapeFact &fact = shapeFacts[factIndex];
@@ -711,6 +719,10 @@ VernonCompileResult *vernonCompilerFinalizeProgramWithShapes(VernonCompilerConte
             }
         }
     }
+    for (const std::string &graph : normalizedGraphs)
+        vernon::compiler::rebuildProgramDependencies(*execution, graph);
+    if (!normalizedGraphs.empty())
+        vernon::compiler::rebuildProgramCaptures(*execution);
     if (canonicalStageByRequest.size() != requestById.size()) {
         result->status = VERNON_STATUS_INVALID_ARGUMENT;
         result->diagnostics = "compiled kernels do not exactly cover Program kernel requests";

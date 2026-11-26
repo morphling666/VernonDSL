@@ -350,8 +350,8 @@ struct ResourceAccess {
 
 struct ComputeOperation {
     ControlComponent workgroups[3];
-    // The compute argument whose u32[3] TensorView the device reads its workgroup counts from, in place of
-    // `workgroups`, when the dispatch runs.
+    // The node's read access of the u32[3] TensorView the device reads its workgroup counts from, in place of
+    // `workgroups`, when the dispatch runs. Its Value need be no argument of the Stage.
     std::optional<uint32_t> workgroupCounts;
 };
 

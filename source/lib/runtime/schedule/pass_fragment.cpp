@@ -537,13 +537,43 @@ Built graphicsProgramFragment(VernonProgramExecutable &executable, const std::st
             if (const std::optional<std::string> failed = gridOf(node, pass.pass.grid))
                 return failBuild(*failed);
             if (const std::optional<uint32_t> counts = program::computeOperation(node).workgroupCounts) {
-                for (size_t parameter = 0; parameter < resolved->projections.size(); ++parameter) {
-                    const auto &endpoint = resolved->projections[parameter].target.endpoint;
-                    if (endpoint.interfaceKind == "argument" && endpoint.index == *counts)
-                        pass.pass.grid.device = static_cast<uint32_t>(parameter);
+                if (*counts >= node.accesses.size() || pass.pass.grid.linearized || pass.tape.present())
+                    return failBuild("node '" + node.name + "' takes its workgroup counts from no read access");
+                const uint32_t value = node.accesses[*counts].value;
+                const size_t entry = pass.pass.parameters.size();
+                if (const auto found = slotOfValue.find(value); found != slotOfValue.end()) {
+                    pass.pass.parameters.push_back(fragment.slots[found->second].offset);
+                    pass.accesses.push_back({false, found->second, VERNON_SCHEDULE_ACCESS_READ});
+                    if (zeroedSlots.count(found->second)) {
+                        pass.pass.zeroed.resize(entry + 1);
+                        pass.pass.zeroed[entry] = 1;
+                    }
+                } else {
+                    auto internal = internalBuffer(source->values[value]);
+                    if (internal.isErr() || !internal.value().buffer)
+                        return failBuild("node '" + node.name +
+                                         "' reads its workgroup counts from no argument or "
+                                         "owned Storage");
+                    pass.pass.internals.resize(entry + 1);
+                    pass.pass.internals[entry] = internal.value().buffer;
+                    if (!internal.value().extents.empty()) {
+                        pass.pass.internalExtents.resize(entry + 1);
+                        pass.pass.internalExtents[entry] = internal.value().extents;
+                    }
+                    pass.pass.parameters.push_back(UINT64_MAX);
                 }
-                if (pass.pass.grid.device == UINT32_MAX || pass.pass.grid.linearized || pass.tape.present())
-                    return failBuild("node '" + node.name + "' takes its workgroup counts from no Stage parameter");
+                // Each table is empty or has an entry per parameter, the counts' included.
+                if (!pass.pass.zeroed.empty())
+                    pass.pass.zeroed.resize(entry + 1);
+                if (!pass.pass.internals.empty())
+                    pass.pass.internals.resize(entry + 1);
+                if (!pass.pass.internalExtents.empty())
+                    pass.pass.internalExtents.resize(entry + 1);
+                if (!pass.pass.attachments.empty())
+                    pass.pass.attachments.resize(entry + 1);
+                if (!pass.pass.launches.empty())
+                    pass.pass.launches.resize(entry + 1);
+                pass.pass.grid.device = static_cast<uint32_t>(entry);
             }
             // The executor sizes a tape's carriers from the grid before the pass's arguments are planned.
             if (pass.tape.present() && pass.pass.grid.linearized)

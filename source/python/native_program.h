@@ -185,6 +185,8 @@ struct CompiledProgram {
 
     SharedCompileResult result;
     VernonTarget target;
+    // Wall time of the compile that made it, when a batch compiled it.
+    double seconds = 0.0;
 };
 
 struct CpuTargetOptionStrings {
@@ -211,8 +213,11 @@ finalizeProgramResult(Compiler &compiler, const std::string &plan,
 std::unique_ptr<CompiledProgram> analyzeProgramResult(Compiler &compiler, const std::string &mlir);
 std::unique_ptr<CompiledProgram> verifyProgramResult(Compiler &compiler, const std::string &mlir);
 
-std::vector<std::unique_ptr<CompiledProgram>> compileCpuProgramResults(const std::vector<std::string> &modules,
-                                                                       const nb::dict &targetOptions);
+/* Compiles each `(mlir, graphics binding layout)` module for `target` with at most `jobs` at once (0: one per
+ * hardware thread), without the GIL; the results are in module order. */
+std::vector<std::unique_ptr<CompiledProgram>>
+compileProgramResults(const std::vector<std::pair<std::string, std::string>> &modules, VernonTarget target,
+                      const nb::dict &targetOptions, uint32_t jobs);
 
 struct ProgramParameterMetadata {
     struct PathComponent {

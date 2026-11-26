@@ -65,7 +65,7 @@ bool prepareCanonicalComputeInterface(const llvm::json::Object &compiledEntry, c
         if (projections.empty())
             continue;
         const int64_t value = projections.front().value;
-        const llvm::json::Object *logical = findJsonObjectByIntegerId(rawValues, value);
+        const llvm::json::Object *logical = programValueById(rawValues, value);
         const llvm::StringRef type = logical ? logical->getString("type").value_or("") : "";
         if (name == "tape" || isProgramAdTapeType(type))
             continue;
@@ -77,7 +77,7 @@ bool prepareCanonicalComputeInterface(const llvm::json::Object &compiledEntry, c
         return false;
     }
     for (const auto &[name, value] : namedBound)
-        if (!endpointNames.count(name) || !findJsonObjectByIntegerId(rawValues, value)) {
+        if (!endpointNames.count(name) || !programValueById(rawValues, value)) {
             error = "compiled compute ABI does not exactly cover logical endpoint '" + name + "'";
             return false;
         }
@@ -177,7 +177,7 @@ bool buildCanonicalComputeEndpoints(const llvm::json::Object &compiledEntry, con
             logicalBindings.resize(1);
         }
         const int64_t valueId = logicalBindings.front().value;
-        const llvm::json::Object *logicalValue = findJsonObjectByIntegerId(rawValues, valueId);
+        const llvm::json::Object *logicalValue = programValueById(rawValues, valueId);
         auto resourceIt = resources.find(valueId);
         const bool resource = resourceIt != resources.end();
         const llvm::StringRef endpointKind = row.getString("kind").value_or("");
@@ -214,7 +214,7 @@ bool buildCanonicalComputeEndpoints(const llvm::json::Object &compiledEntry, con
                     error = "aggregate physical endpoint has an invalid or duplicate leaf projection";
                     return false;
                 }
-                const llvm::json::Object *value = findJsonObjectByIntegerId(rawValues, projection.value);
+                const llvm::json::Object *value = programValueById(rawValues, projection.value);
                 const llvm::json::Object *layout = value ? value->getObject("value_layout") : nullptr;
                 const llvm::json::Array *leaves = layout ? layout->getArray("leaves") : nullptr;
                 const size_t logicalLeaf = projection.leaf ? static_cast<size_t>(*projection.leaf) : 0;
@@ -492,7 +492,7 @@ bool buildCanonicalComputeEndpoints(const llvm::json::Object &compiledEntry, con
         }
     for (const auto &[valueId, resource] : resources) {
         (void)resource;
-        const llvm::json::Object *logical = findJsonObjectByIntegerId(rawValues, valueId);
+        const llvm::json::Object *logical = programValueById(rawValues, valueId);
         const llvm::StringRef type = logical ? logical->getString("type").value_or("") : "";
         if (isProgramAdTapeType(type))
             (void)ensureProgramResourceAccess(valueId, false, resources, accessByValue, plan.accesses.json());

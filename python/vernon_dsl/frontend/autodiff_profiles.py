@@ -4,7 +4,7 @@ import ast
 import hashlib
 import itertools
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..ad import ProgramTransformSpec
 from ..bundle import canonical_json
@@ -16,6 +16,9 @@ from .autodiff_types import (
 )
 from .model import ConcreteType, TypedFunctionInstance
 from .parameter_paths import split_parameter_path
+
+if TYPE_CHECKING:
+    from .request import FrontendEntry
 
 
 @dataclass(frozen=True)
@@ -254,6 +257,17 @@ def _resolve_path(
     return value_type
 
 
+def tensor_view_access_evidence(
+    entry: TypedFunctionInstance,
+) -> tuple[tuple[str, tuple[AccessPatternEvidence, ...], tuple[int, ...]], ...]:
+    """Each TensorView parameter's access evidence and the invocation axes that index it."""
+    return tuple(
+        (parameter.name, *_tensor_view_evidence(entry, parameter.name))
+        for parameter in entry.parameters
+        if parameter.type.kind == "tensor_view"
+    )
+
+
 def _tensor_view_evidence(
     entry: TypedFunctionInstance, parameter_name: str
 ) -> tuple[tuple[AccessPatternEvidence, ...], tuple[int, ...]]:
@@ -328,7 +342,7 @@ def _tensor_view_evidence(
 
 def build_structured_profile_plan(
     transform: ProgramTransformSpec,
-    entry: TypedFunctionInstance,
+    entry: FrontendEntry,
     structs: dict[str, tuple[tuple[str, ConcreteType], ...]],
     primal_mlir: str,
     tape_bytes: int,
@@ -400,13 +414,16 @@ def build_structured_profile_plan(
 
     storage_gradients = tuple(binding for binding in gradients if gradient_source(binding.path).kind == "tensor_view")
     value_gradients = tuple(binding for binding in gradients if gradient_source(binding.path).kind != "tensor_view")
+    if entry.access_evidence is None:
+        raise ValueError(f"entry '{entry.symbol}' was compiled without autodiff planning")
+    access_evidence = {name: (evidence, axes) for name, evidence, axes in entry.access_evidence}
 
     def gradient_evidence(path: str) -> tuple[tuple[AccessPatternEvidence, ...], tuple[int, ...]]:
         source = gradient_source(path)
         if source.kind != "tensor_view":
             return (AccessPatternEvidence.SHARED_VALUE,), ()
         wrt_path = gradient_group_by_leaf[path]
-        return _tensor_view_evidence(entry, split_parameter_path(wrt_path, parameters)[0])
+        return access_evidence[split_parameter_path(wrt_path, parameters)[0]]
 
     def accumulation_plan(wrt_path: str) -> AccumulationPlan:
         source = _resolve_path(wrt_path, parameters, structs)
@@ -501,7 +518,7 @@ def build_structured_profile_plan(
 
 def structured_profile_symbols(
     transform: ProgramTransformSpec,
-    entry: TypedFunctionInstance,
+    entry: FrontendEntry,
     primal_mlir: str,
 ) -> tuple[str, str, str]:
     program_identity = hashlib.sha256(primal_mlir.encode("utf-8")).hexdigest()

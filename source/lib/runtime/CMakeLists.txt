@@ -8,24 +8,14 @@ endif()
 include("${_vernon_runtime_cmake_dir}/VernonVersions.cmake")
 # Every project that adds VernonRuntime also gets build-time Program cooking; CMake functions are global.
 include("${_vernon_runtime_cmake_dir}/VernonProgramAsset.cmake")
+include("${_vernon_runtime_cmake_dir}/VernonBackends.cmake")
 set(_vernon_is_ios OFF)
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS" OR CMAKE_OSX_SYSROOT MATCHES "(^|/)(iphoneos|iphonesimulator)(\\.sdk)?$")
     set(_vernon_is_ios ON)
 endif()
-if(APPLE OR _vernon_is_ios)
-    set(_vernon_preproject_metal_default ON)
-    if(DEFINED VERNON_RUNTIME_PROFILE
-       AND NOT
-           VERNON_RUNTIME_PROFILE
-           STREQUAL
-           "desktop"
-       AND NOT (_vernon_is_ios AND VERNON_RUNTIME_PROFILE STREQUAL "mobile"))
-        set(_vernon_preproject_metal_default OFF)
-    endif()
-    option(VERNON_ENABLE_METAL_RUNTIME "Enable the Metal backend" ${_vernon_preproject_metal_default})
-endif()
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    if((APPLE OR _vernon_is_ios) AND VERNON_ENABLE_METAL_RUNTIME)
+    vernon_backends_metal_requested(${_vernon_is_ios} _vernon_metal_requested)
+    if((APPLE OR _vernon_is_ios) AND _vernon_metal_requested)
         project(
             VernonRuntime
             VERSION ${VERNON_PROJECT_VERSION}
@@ -117,55 +107,9 @@ if(_vernon_is_ios)
     endif()
 endif()
 
-set(_vernon_default_desktop_backend OFF)
-if(VERNON_RUNTIME_PROFILE STREQUAL "desktop")
-    set(_vernon_default_desktop_backend ON)
-endif()
-
-string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _vernon_target_processor)
-set(_vernon_cuda_runtime_supported OFF)
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND _vernon_target_processor MATCHES "^(aarch64|amd64|arm64|x86_64)$")
-    set(_vernon_cuda_runtime_supported ON)
-elseif(WIN32 AND _vernon_target_processor MATCHES "^(amd64|x64|x86_64)$")
-    set(_vernon_cuda_runtime_supported ON)
-endif()
-
-if(_vernon_cuda_runtime_supported)
-    option(VERNON_ENABLE_CUDA_RUNTIME "Enable the CUDA Driver backend" ${_vernon_default_desktop_backend})
-else()
-    set(VERNON_ENABLE_CUDA_RUNTIME
-        OFF
-        CACHE BOOL "Enable the CUDA Driver backend" FORCE)
-endif()
-option(VERNON_ENABLE_VULKAN_RUNTIME "Enable the Vulkan backend" ${_vernon_default_desktop_backend})
-if(NOT APPLE AND NOT _vernon_is_ios)
-    set(VERNON_ENABLE_METAL_RUNTIME
-        OFF
-        CACHE BOOL "Enable the Metal backend" FORCE)
-endif()
-if(WIN32)
-    option(VERNON_ENABLE_DIRECTX12_RUNTIME "Enable the DirectX 12 backend" ${_vernon_default_desktop_backend})
-else()
-    set(VERNON_ENABLE_DIRECTX12_RUNTIME
-        OFF
-        CACHE BOOL "Enable the DirectX 12 backend" FORCE)
-endif()
-if(VERNON_RUNTIME_PROFILE STREQUAL "web")
-    set(VERNON_ENABLE_CUDA_RUNTIME
-        OFF
-        CACHE BOOL "" FORCE)
-    set(VERNON_ENABLE_VULKAN_RUNTIME
-        OFF
-        CACHE BOOL "" FORCE)
-    set(VERNON_ENABLE_METAL_RUNTIME
-        OFF
-        CACHE BOOL "" FORCE)
-    set(VERNON_ENABLE_DIRECTX12_RUNTIME
-        OFF
-        CACHE BOOL "" FORCE)
-endif()
+vernon_resolve_backends("${VERNON_RUNTIME_PROFILE}" ${_vernon_is_ios})
 if(_vernon_is_ios AND NOT VERNON_ENABLE_METAL_RUNTIME)
-    message(FATAL_ERROR "The packaged iOS Runtime requires VERNON_ENABLE_METAL_RUNTIME=ON")
+    message(FATAL_ERROR "The packaged iOS Runtime requires the Metal backend: VERNON_GRAPHICS_BACKEND=METAL or AUTO")
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../include/VernonRuntime.h")
@@ -231,6 +175,7 @@ if(SKBUILD)
         FILES "${_vernon_runtime_target_file}"
               "${_vernon_repository_root}/cmake/VernonVersions.cmake"
               "${_vernon_repository_root}/cmake/VernonProgramAsset.cmake"
+              "${_vernon_repository_root}/cmake/VernonBackends.cmake"
               "${_vernon_repository_root}/cmake/VernonArchiveCpuProgram.cmake"
         DESTINATION vernon_dsl/runtime_src/cmake
         COMPONENT VernonWheel)

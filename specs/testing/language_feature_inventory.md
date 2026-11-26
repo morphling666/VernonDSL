@@ -459,15 +459,15 @@ compile failure with the stated stable reason, never a runtime skip.
 
 ### `LANG-DISPATCH-003` — device-sized grids
 
-- Valid: `grid=counts` where `counts` is a `TensorView[u32, (3,), read]`
-  argument of the same call, in eager calls and Module `forward`, including
-  counts a previous call of the same Module wrote.
-- Invalid: counts that are not an argument of the call, of another type or
-  shape, or writable by the call they size.
+- Valid: `grid=counts` where `counts` is a u32 (3,) TensorStorage or
+  TensorView, whether or not the kernel takes it as a read argument, in eager
+  calls and Module `forward`, including counts a previous call of the same
+  Module wrote.
+- Invalid: counts of another type or shape, or that the call they size writes.
 - Capabilities: compile `compute`; runtime `compute`.
 - Layers: `F`.
-- Diagnostic/oracle: argument/type/access reason; the cooked node names its
-  counts argument, and on every backend (`python/tests/test_device_grid.py`)
+- Diagnostic/oracle: type/access reason; the cooked node names the read access
+  of its counts, and on every backend (`python/tests/test_device_grid.py`)
   each axis runs its count once and zero counts dispatch nothing.
 
 ## 5. Entries, interfaces, and Resources

@@ -1,5 +1,6 @@
 """Device library: data-parallel building blocks as Modules over device storage, each built for a static capacity
-and deterministic on every backend. Composing Programs call them from `forward` like any child Module."""
+and deterministic on every backend. Composing Programs call them from `forward` like any child Module. The small-matrix
+helpers are device functions that kernels call."""
 
 from __future__ import annotations
 
@@ -25,9 +26,11 @@ from ._kernels import (
     workgroup_counts,
 )
 from ._kernels import LANES as _LANES
+from ._matrix import JACOBI_SWEEPS, polar3, project_psd3, svd3, symmetric_eigen3
 
 __all__ = [
     "BLOCK",
+    "JACOBI_SWEEPS",
     "Compact",
     "CountedRadixSort",
     "Distinct",
@@ -35,6 +38,10 @@ __all__ = [
     "RadixSort",
     "SegmentSum",
     "WorkgroupCounts",
+    "polar3",
+    "project_psd3",
+    "svd3",
+    "symmetric_eigen3",
 ]
 
 
@@ -160,16 +167,15 @@ class _RadixPasses(vd.Module):
         spare_values = vd.storage.zeros(dtype=vd.u32, shape=(self.capacity,))
         counts = vd.storage.zeros(dtype=vd.u32, shape=(DIGITS * self.blocks,))
         offsets = vd.storage.zeros(dtype=vd.u32, shape=(DIGITS * self.blocks,))
-        # A host-counted pass binds unread stand-ins for the device count and grid.
+        # A host-counted pass binds an unread stand-in for the device count.
         if self.counted:
             live = count
-            grid = self.groups(count)
+            launch = self.groups(count)
             host_count, extent, later_count = 0, 0, 0
         else:
             live = vd.storage.zeros(dtype=vd.u32, shape=(1,))
-            grid = vd.storage.zeros(dtype=vd.u32, shape=(3,))
+            launch = (self.blocks, 1, 1)
             host_count, extent, later_count = count, self.capacity, self.capacity
-        launch = grid if self.counted else (self.blocks, 1, 1)
         counted = self.counted_flag
         source_keys = keys
         source_values = values
@@ -182,7 +188,6 @@ class _RadixPasses(vd.Module):
                 source_keys,
                 counts,
                 live,
-                grid,
                 shift,
                 mask,
                 host_count,
@@ -199,7 +204,6 @@ class _RadixPasses(vd.Module):
                 target_values,
                 offsets,
                 live,
-                grid,
                 shift,
                 mask,
                 host_count,

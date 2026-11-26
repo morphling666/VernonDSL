@@ -3,7 +3,7 @@
 Status: implemented (`python/vernon_dsl/lib`, tests in `python/tests/test_device_library.py`).
 
 `vernon_dsl.lib` holds data-parallel building blocks written in the DSL: ordinary kernels composed by ordinary
-`vd.Module`s, with no compiler or runtime support of their own. A Program uses one as a child Module from `forward`,
+`vd.Module`s, with no compiler or runtime support of their own, and device functions on small matrices (below). A Program uses one as a child Module from `forward`,
 so its launches fuse and cook like the caller's own; Python mode and cooked Programs run the same code.
 
 | Module | Inputs | Result |
@@ -75,3 +75,37 @@ lanes still fill a GPU's SIMD width.
   bit for bit. On a GPU it leaves all but one lane idle.
 - **Distinct.** Each index increments a mark with `atomic_add`; an index whose mark was already set counts one
   collision.
+
+## Small matrices
+
+`vernon_dsl.lib` also holds device functions over 3x3 Tensor Values, which kernels import by name
+(`from vernon_dsl.lib import svd3`) and call. They are generic helpers: the element type of the argument, `f32` or
+`f64`, is the element type of every result, so a kernel specialized on a type-valued `REAL` uses them unchanged. Their
+loops are static, so every index is a constant and the values stay in registers.
+
+| Function | Result |
+|---|---|
+| `symmetric_eigen3(a)` | `(values, vectors)`: the eigenvalues ascending, the eigenvectors as the columns of a rotation (`det = +1`); reads `a`'s upper triangle |
+| `project_psd3(a)` | `V diag(max(lambda, 0)) V^T` for symmetric `a`, the nearest PSD matrix in the Frobenius norm; `a` itself when its smallest eigenvalue is not negative |
+| `svd3(a)` | `(u, sigma, v)` with `a = u diag(sigma) v^T`, `u` and `v` rotations, `sigma1 >= sigma2 >= abs(sigma3)`, and `sigma3 < 0` exactly when `det(a) < 0` |
+| `polar3(a)` | `(r, s)` with `a = r s`, `r = u v^T` a rotation and `s = v diag(sigma) v^T` symmetric, indefinite when `a` inverts |
+
+- **Eigensolve.** Cyclic Jacobi over the pairs (0, 1), (0, 2), (1, 2), `JACOBI_SWEEPS` (5) sweeps. A rotation
+  is Numerical Recipes': `theta = (a_qq - a_pp) / (2 a_pq)`, `t = sign(theta) / (|theta| + sqrt(theta^2 + 1))`,
+  or `t = a_pq / (a_qq - a_pp)` when `a_pq` is below `1e-8` of that difference, where theta would overflow. A pair
+  with `a_pq == 0` is skipped. A sorting network of three compare-swaps orders the eigenpairs; each swap negates one
+  of the two columns, so the eigenvectors stay a rotation.
+- **SVD.** The rotation-variant SVD of Irving, Teran and Fedkiw (2004): `v` holds the eigenvectors of `a^T a`
+  descending, its third column negated so `det v = +1`; with `b = a v`, `u1 = b1 / |b1|`, `u2` is `b2`
+  orthogonalized against `u1` (twice, so a `b2` of rounding noise still gives an orthogonal `u2`), `u3 = u1 x u2`,
+  and `sigma_i = u_i . b_i`. A `b1` or orthogonalized `b2` with no length left takes any unit vector orthogonal to
+  the earlier columns, so rank-deficient and zero inputs still return rotations. Before `u`, two sweeps of one-sided
+  Jacobi (`POLISH_SWEEPS`) orthogonalize `b`'s columns, rotating `v` with them, and a compare-swap network orders
+  them by length.
+- **Scaling.** `svd3` divides `a` by its largest entry's magnitude and multiplies `sigma` back, so `a^T a` neither
+  overflows nor underflows for inputs far from 1.
+- **Accuracy.** Reconstruction, orthonormality and `abs(sigma)` against LAPACK hold to about `2e-5` of `|a|` in
+  `f32` and `1e-12` in `f64`, including rank-deficient, repeated, inverted and badly scaled inputs.
+- **Derivatives.** Out of scope: no derivative through these functions is defined or tested, and at repeated
+  eigenvalues or singular values the decompositions have none. Energies built on them supply analytic gradients and
+  Hessians.

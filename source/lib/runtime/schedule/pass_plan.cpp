@@ -113,6 +113,36 @@ Made<void> checkReads(const std::string &name, const PlannedPass &pass) {
 }
 
 constexpr size_t kCachedPlans = 4;
+// A compute pass reading more host bytes than this through one argument is planned anew each call.
+constexpr size_t kKeyedHostBytes = 256;
+
+// Adds the words of `argument` and of the extents, strides and host bytes it points to; false when its host bytes
+// are too many to key. Without `pointers`, the argument's extent and stride pointers, which point into the call's
+// planning, are left out.
+bool addArgumentWords(std::vector<uint64_t> &key, VernonProgramArgument argument, bool pointers) {
+    if (argument.kind == VERNON_PROGRAM_TENSOR) {
+        const VernonTensorView &tensor = argument.tensor;
+        key.insert(key.end(), {tensor.rank, tensor.shape != nullptr, tensor.byte_strides != nullptr});
+        if (tensor.shape)
+            key.insert(key.end(), tensor.shape, tensor.shape + tensor.rank);
+        if (tensor.byte_strides)
+            for (uint32_t axis = 0; axis < tensor.rank; ++axis)
+                key.push_back(static_cast<uint64_t>(tensor.byte_strides[axis]));
+        if (tensor.storage == VERNON_TENSOR_HOST) {
+            if (tensor.byte_size > kKeyedHostBytes)
+                return false;
+            key.push_back(tensor.byte_size);
+            if (tensor.host_data)
+                addWords(key, tensor.host_data, tensor.byte_size);
+        }
+        if (!pointers) {
+            argument.tensor.shape = nullptr;
+            argument.tensor.byte_strides = nullptr;
+        }
+    }
+    addWords(key, &argument, sizeof(argument));
+    return true;
+}
 
 } // namespace
 
@@ -319,6 +349,7 @@ Made<const runtime::capi::InvocationSetFrame *> TableBindings::frame(VernonRunti
 PassCommandBuffer::PassCommandBuffer(std::vector<DispatchCommand> commands)
     : commands_(std::move(commands)), passCache_(std::make_unique<PassCache>()) {
     passCache_->commands.resize(commands_.size());
+    passCache_->compute.resize(commands_.size());
 }
 
 Made<void> checkPassCommands(const std::vector<DispatchCommand> &commands, const char *device) {
@@ -507,6 +538,16 @@ void addScopeKey(std::vector<uint64_t> &key, const runtime::GraphicsRenderScope 
                 static_cast<uint64_t>(depth.stencil_store_operation), depth.clear_stencil});
 }
 
+void addDispatchKey(std::vector<uint64_t> &key, const PlannedPass &pass) {
+    const bool empty = !pass.grid.x || !pass.grid.y || !pass.grid.z;
+    key.insert(key.end(), {1, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pass.executable)), empty ? 0u : 1u,
+                           pass.counts ? 1u : 0u});
+    if (!pass.counts)
+        return;
+    addReference(key, pass.counts->buffer);
+    key.push_back(pass.counts->offset);
+}
+
 void addCopyKey(std::vector<uint64_t> &key, const PlannedCopy &copy) {
     key.push_back(3);
     addReference(key, copy.source);
@@ -554,10 +595,10 @@ Made<void> PassPlanner::plan(const PassCommandBuffer &commands, const uint8_t *r
         }
         const auto &executable = static_cast<const PassExecutable &>(*command.executable);
         if (command.pass.compute) {
-            PlannedPass &pass = *planned.passes.emplace_back(&planned.fresh.emplace_back());
-            pass.command = &command;
-            if (auto made = planCompute(executable, command.pass, record, pass); made.isErr())
-                return made;
+            auto made = planCompute(executable, command.pass, record, cache, index, planned);
+            if (made.isErr())
+                return Made<void>{err(std::move(made).error())};
+            planned.passes.emplace_back(made.value())->command = &command;
             // A dispatch ends the scope before it: no pass after it fuses with a pass before it.
             interrupted = true;
             continue;
@@ -579,18 +620,67 @@ Made<void> PassPlanner::plan(const PassCommandBuffer &commands, const uint8_t *r
     return Made<void>{ok()};
 }
 
-Made<void> PassPlanner::planCompute(const PassExecutable &executable, const PassOffsets &offsets, const uint8_t *record,
-                                    PlannedPass &pass) {
-    const std::string name = "pass '" + executable.source().node->name + "': ";
+Made<std::optional<std::vector<uint64_t>>> PassPlanner::computeKey(const PassOffsets &offsets, const uint8_t *record) {
+    using Keyed = Made<std::optional<std::vector<uint64_t>>>;
+    std::vector<uint64_t> key;
+    for (size_t axis = 0; axis < 3; ++axis)
+        if (offsets.grid.argument[axis] != UINT64_MAX &&
+            !addArgumentWords(key, readRecord<VernonProgramArgument>(record, offsets.grid.argument[axis]), true))
+            return Keyed{ok(std::nullopt)};
+    for (size_t parameter = 0; parameter < offsets.parameters.size(); ++parameter) {
+        if (offsets.parameters[parameter] != UINT64_MAX) {
+            if (!addArgumentWords(key, readRecord<VernonProgramArgument>(record, offsets.parameters[parameter]), true))
+                return Keyed{ok(std::nullopt)};
+            continue;
+        }
+        // An internal buffer moves when a call outgrows it, and an attachment follows the RenderPass the record binds.
+        InternalShape shape;
+        auto argument = internals_.argument(offsets, parameter, record, shape);
+        if (argument.isErr())
+            return Keyed{err(std::move(argument).error())};
+        if (!addArgumentWords(key, argument.value(), false))
+            return Keyed{ok(std::nullopt)};
+    }
+    return Keyed{ok(std::move(key))};
+}
+
+Made<PlannedPass *> PassPlanner::planCompute(const PassExecutable &executable, const PassOffsets &offsets,
+                                             const uint8_t *record, PassCache &cache, size_t command,
+                                             PlannedPasses &planned) {
+    using Planned = Made<PlannedPass *>;
+    auto keyed = computeKey(offsets, record);
+    if (keyed.isErr())
+        return Planned{err("pass '" + executable.source().node->name + "': " + keyed.error())};
+    std::optional<std::vector<uint64_t>> key = std::move(keyed).value();
+    std::unique_ptr<CachedCompute> &cached = cache.compute[command];
+    if (key && cached && cached->key == *key)
+        return Planned{ok(&cached->pass)};
+    cached.reset();
+    PlannedPass *pass = key ? &(cached = std::make_unique<CachedCompute>())->pass : &planned.fresh.emplace_back();
+    if (auto made = planDispatch(executable, offsets, record, *pass); made.isErr()) {
+        cached.reset();
+        return Planned{err(std::move(made).error())};
+    }
+    if (key)
+        cached->key = std::move(*key);
+    return Planned{ok(pass)};
+}
+
+Made<void> PassPlanner::planDispatch(const PassExecutable &executable, const PassOffsets &offsets,
+                                     const uint8_t *record, PlannedPass &pass) {
+    const auto name = [&]() { return "pass '" + executable.source().node->name + "': "; };
     pass.executable = &executable;
     pass.compute = true;
-    pass.arguments.resize(offsets.parameters.size());
-    pass.views.resize(offsets.parameters.size());
-    pass.internalShapes.resize(offsets.parameters.size());
     const ComputeGrid &grid = offsets.grid;
+    if (grid.device != UINT32_MAX && grid.device + size_t{1} != offsets.parameters.size())
+        return Made<void>{err(name() + "its workgroup counts follow no Stage parameters")};
+    const size_t parameters = grid.device != UINT32_MAX ? grid.device : offsets.parameters.size();
+    pass.arguments.resize(parameters);
+    pass.views.resize(parameters);
+    pass.internalShapes.resize(parameters);
     auto counts = gridCounts(grid, record);
     if (counts.isErr())
-        return Made<void>{err(name + counts.error())};
+        return Made<void>{err(name() + counts.error())};
     pass.grid = {counts.value()[0], counts.value()[1], counts.value()[2]};
     const VernonStageExecutable &stage = *executable.source().resolved->stage;
     // A linearized grid follows the arguments and device counts are read only when the dispatch runs, so a view axis
@@ -602,31 +692,35 @@ Made<void> PassPlanner::planCompute(const PassExecutable &executable, const Pass
              {uint64_t{pass.grid.x}, uint64_t{pass.grid.y}, uint64_t{pass.grid.z}, uint64_t{stage.workgroupSize.x},
               uint64_t{stage.workgroupSize.y}, uint64_t{stage.workgroupSize.z}}) {
             if (!extent || invocations > std::numeric_limits<uint64_t>::max() / extent)
-                return Made<void>{err(name + "its invocation count overflows")};
+                return Made<void>{err(name() + "its invocation count overflows")};
             invocations *= extent;
         }
     }
     for (size_t parameter = 0; parameter < pass.arguments.size(); ++parameter) {
         auto argument = internals_.argument(offsets, parameter, record, pass.internalShapes[parameter]);
         if (argument.isErr())
-            return Made<void>{err(name + argument.error())};
+            return Made<void>{err(name() + argument.error())};
         pass.arguments[parameter] = argument.value();
         if (auto adapted = stageArgument(*runtime::capi::executableProgram(*executable.source().executable), stage,
                                          *executable.source().resolved, parameter, invocations,
                                          pass.arguments[parameter], pass.views[parameter]);
             adapted.isErr())
-            return Made<void>{err(name + adapted.error())};
+            return Made<void>{err(name() + adapted.error())};
     }
     if (grid.device != UINT32_MAX) {
-        const VernonProgramArgument &argument = pass.arguments[grid.device];
+        InternalShape shape;
+        auto read = internals_.argument(offsets, grid.device, record, shape);
+        if (read.isErr())
+            return Made<void>{err(name() + "its workgroup counts: " + read.error())};
+        const VernonProgramArgument &argument = read.value();
         const VernonTensorView &view = argument.tensor;
         if (argument.kind != VERNON_PROGRAM_TENSOR || view.storage != VERNON_TENSOR_DEVICE_RESOURCE)
-            return Made<void>{err(name + "its workgroup counts are not in a device buffer")};
+            return Made<void>{err(name() + "its workgroup counts are not in a device buffer")};
         const uint64_t offset = view.resource.offset + view.byte_offset;
         if (view.rank != 1 || (view.shape && view.shape[0] != 3) ||
             (view.byte_strides && view.byte_strides[0] != static_cast<int64_t>(sizeof(uint32_t))) ||
             offset % sizeof(uint32_t))
-            return Made<void>{err(name + "its workgroup counts are not three aligned, contiguous uint32_t")};
+            return Made<void>{err(name() + "its workgroup counts are not three aligned, contiguous uint32_t")};
         pass.counts = PlannedPass::IndirectCounts{view.resource, offset};
     }
     if (!grid.linearized)
@@ -639,13 +733,13 @@ Made<void> PassPlanner::planCompute(const PassExecutable &executable, const Pass
         for (uint32_t dimension = 0; dimension < argument.tensor.rank && count; ++dimension) {
             const uint64_t extent = argument.tensor.shape[dimension];
             if (extent && count > UINT32_MAX / extent)
-                return Made<void>{err(name + "its linearized grid exceeds the portable uint32 range")};
+                return Made<void>{err(name() + "its linearized grid exceeds the portable uint32 range")};
             count *= extent;
         }
         pass.grid = {static_cast<uint32_t>(count), 1, 1};
         return Made<void>{ok()};
     }
-    return Made<void>{err(name + "its linearized grid has no Tensor extent source")};
+    return Made<void>{err(name() + "its linearized grid has no Tensor extent source")};
 }
 
 Made<void> PassPlanner::planCopy(const DispatchCommand &command, const uint8_t *record, PlannedPass &pass) {

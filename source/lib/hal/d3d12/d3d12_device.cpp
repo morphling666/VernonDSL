@@ -751,7 +751,7 @@ class DirectX12Device;
 class Builder {
 public:
     Builder(DirectX12Device &device, Recording &recording, const PlannedPasses &planned,
-            const std::vector<std::optional<runtime::PlannedComputeLaunch>> &launches);
+            const ComputeLaunches &launches);
     Made<void> build(const std::vector<const InternalBuffers::Internal *> &internals);
 
 private:
@@ -811,7 +811,7 @@ private:
     dx::DeviceState &state_;
     Recording &recording_;
     const PlannedPasses &planned_;
-    const std::vector<std::optional<runtime::PlannedComputeLaunch>> &launches_;
+    const ComputeLaunches &launches_;
     std::map<std::vector<const void *>, uint32_t> instances_;
     // Sampler heap offsets by table contents: a sampler heap holds only 2048 descriptors, and draws whose sets differ
     // in resources mostly share their samplers.
@@ -1000,14 +1000,12 @@ private:
     static constexpr size_t kKeptTimings = 32;
 
     Made<std::unique_ptr<Recording>> build(const DirectX12CommandBuffer &commands, const PlannedPasses &planned,
-                                           const std::vector<std::optional<runtime::PlannedComputeLaunch>> &launches,
-                                           bool timed);
+                                           const ComputeLaunches &launches, bool timed);
     Made<void> planLaunch(const PlannedPass &pass, std::optional<runtime::PlannedComputeLaunch> &launch,
                           std::vector<uint64_t> &key);
     Made<Slot *> acquire(Recording &recording);
     Made<void> createSlot(Recording &recording, Slot &slot);
-    Made<void> fill(Recording &recording, Slot &slot, const PlannedPasses &planned,
-                    const std::vector<std::optional<runtime::PlannedComputeLaunch>> &launches);
+    Made<void> fill(Recording &recording, Slot &slot, const PlannedPasses &planned, const ComputeLaunches &launches);
     Made<void> recordCommands(Recording &recording, Slot &slot);
     Made<uint64_t> execute(const Recording &recording, Slot &slot);
 
@@ -1414,7 +1412,7 @@ Made<ID3D12PipelineState *> DirectX12Device::variant(StageObjects &stage, const 
 }
 
 Builder::Builder(DirectX12Device &device, Recording &recording, const PlannedPasses &planned,
-                 const std::vector<std::optional<runtime::PlannedComputeLaunch>> &launches)
+                 const ComputeLaunches &launches)
     : device_(device), state_(device.state()), recording_(recording), planned_(planned), launches_(launches) {}
 
 void Builder::debug(uint32_t kind, const std::string &label) {
@@ -1756,7 +1754,7 @@ Made<void> Builder::buildCompute(size_t at) {
         if (buffer.isErr())
             return Made<void>{err(name + "its workgroup counts: " + buffer.error())};
         use(buffers, buffer.value()->resource, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-        // The counts parameter is read-only, but another parameter of the dispatch may write the same buffer.
+        // The node writes no Value its counts are read from, but a parameter may write another range of the buffer.
         if (buffers[buffer.value()->resource] == D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
             return Made<void>{err(name + "its workgroup counts share a buffer the dispatch writes")};
         dispatch.source = buffer.value()->resource;
@@ -2249,9 +2247,9 @@ Made<void> Builder::buildScope(size_t begin, size_t end) {
     return Made<void>{ok()};
 }
 
-Made<std::unique_ptr<Recording>>
-DirectX12Device::build(const DirectX12CommandBuffer &commands, const PlannedPasses &planned,
-                       const std::vector<std::optional<runtime::PlannedComputeLaunch>> &launches, bool timed) {
+Made<std::unique_ptr<Recording>> DirectX12Device::build(const DirectX12CommandBuffer &commands,
+                                                        const PlannedPasses &planned, const ComputeLaunches &launches,
+                                                        bool timed) {
     auto recording = std::make_unique<Recording>();
     recording->retirer = retirer_;
     recording->timed = timed;
@@ -2269,7 +2267,7 @@ DirectX12Device::build(const DirectX12CommandBuffer &commands, const PlannedPass
 Made<void> DirectX12Device::planLaunch(const PlannedPass &pass, std::optional<runtime::PlannedComputeLaunch> &launch,
                                        std::vector<uint64_t> &key) {
     const bool empty = !pass.grid.x || !pass.grid.y || !pass.grid.z;
-    key.insert(key.end(), {1, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pass.executable)), empty ? 0u : 1u});
+    addDispatchKey(key, pass);
     if (empty)
         return Made<void>{ok()};
     const std::string name = "pass '" + pass.executable->source().node->name + "': ";
@@ -2503,7 +2501,7 @@ Made<Slot *> DirectX12Device::acquire(Recording &recording) {
 
 // Writes the bytes a call varies: the sites' inline values and the dispatches' group counts.
 Made<void> DirectX12Device::fill(Recording &recording, Slot &slot, const PlannedPasses &planned,
-                                 const std::vector<std::optional<runtime::PlannedComputeLaunch>> &launches) {
+                                 const ComputeLaunches &launches) {
     VernonRuntimeProviderBindingValue value{};
     std::vector<uint8_t> storage;
     std::string error;
@@ -2802,19 +2800,22 @@ Made<TimelinePoint> DirectX12Device::submit(const CommandBuffer &commands, const
     }
     if (made.isErr())
         return failure<TimelinePoint>(std::move(made).error());
-    std::vector<std::optional<runtime::PlannedComputeLaunch>> launches(planned.passes.size());
+    ComputeLaunches launches(planned.passes.size());
     std::vector<uint64_t> key;
     std::vector<uint64_t> plans;
     bool cacheable = true;
     for (size_t at = 0; at < planned.passes.size(); ++at) {
-        const PlannedPass &pass = *planned.passes[at];
+        PlannedPass &pass = *planned.passes[at];
         if (pass.copy) {
             addCopyKey(key, *pass.copy);
             continue;
         }
         if (pass.compute) {
-            if (auto launched = planLaunch(pass, launches[at], key); launched.isErr())
+            auto launched =
+                computeLaunch(pass, key, [&](auto &launch, auto &words) { return planLaunch(pass, launch, words); });
+            if (launched.isErr())
                 return failure<TimelinePoint>(std::move(launched).error());
+            launches[at] = launched.value();
             continue;
         }
         cacheable = cacheable && pass.plan != 0;

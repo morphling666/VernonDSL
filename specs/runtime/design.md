@@ -383,6 +383,33 @@ Backend inclusion at build time does not imply runtime availability. Runtime
 availability requires a loadable API, usable device/context, and all artifact
 requirements.
 
+### Build-time backend selection
+
+`cmake/VernonBackends.cmake` decides which backends a build includes, and a
+host engine that adds `VernonRuntime` reads the same decision rather than
+keeping its own platform rules. Three cache options choose:
+
+- `VERNON_RUNTIME_BACKENDS`: `ALL_AVAILABLE` (default) includes every backend
+  the platform and profile run, so a host picks its device at run time;
+  `SELECTED` includes only the chosen graphics backend and the compute backend,
+  a lean build that cooks fewer Program copies.
+- `VERNON_GRAPHICS_BACKEND`: the host's default graphics device. `AUTO` is
+  Metal on Apple, OpenGL ES on the web and Vulkan elsewhere, Windows included:
+  Vulkan's tooling and its one SPIR-V path across Windows and Linux outweigh
+  DirectX 12's edge on Windows, which stays selectable.
+- `VERNON_COMPUTE_BACKEND`: at most one compute backend (`AUTO` is CUDA where
+  the platform runs it). One slot keeps a host's device roles at three (host,
+  graphics, compute); ROCm would be another value of it, not another slot.
+
+The resolved `VERNON_ENABLE_*_RUNTIME` values are internal cache entries. A
+configure that still sets one as an option fails with the replacement, since
+silently ignoring it would build a different backend set than asked.
+
+The OpenGL HAL is always compiled, whatever the selection: it is woven into the
+HAL entry points, schedules, dispatch and Program loading, which separating
+would cost more than its code size saves. `SELECTED` therefore controls which
+Program copies a host cooks, not whether the OpenGL code links.
+
 The internal backend dispatch table separates its required core from optional
 capabilities. Required callbacks are ordinary function pointers and must be
 present for every included backend. A callback is wrapped in `Option` only when
@@ -414,6 +441,12 @@ polls (`cuEventQuery`) and waits on (`cuEventSynchronize`) and which covers
 every launch enqueued before it. An upload's pinned staging is reused once an
 event recorded after its copy completes. Each call makes the primary context
 current on the calling thread, so a CUDA device accepts calls from any thread.
+
+Known gap: a host Tensor bound to a buffer slot a kernel reads is not rejected
+at the argument boundary; the kernel dereferences the host address and the
+stream fails with `CUDA_ERROR_ILLEGAL_ADDRESS`. Rejecting it needs the linked
+schedule to mark which buffer slots a kernel reads, because a `TensorView`
+parameter no kernel reads accepts a host Tensor.
 
 ### Vulkan
 

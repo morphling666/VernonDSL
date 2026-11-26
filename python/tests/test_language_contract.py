@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import os
 import tempfile
 import unittest
 from collections import Counter
@@ -323,11 +324,11 @@ class LanguageVersionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "specialization.py"
             path.write_text(source, encoding="utf-8")
-            first = Compiler().compile_request(FrontendCompileRequest(path, "main"))
-            second = Compiler().compile_request(FrontendCompileRequest(path, "main"))
+            first = Compiler().analyze_request(FrontendCompileRequest(path, "main"))
+            second = Compiler().analyze_request(FrontendCompileRequest(path, "main"))
         expected = [["identity", ["f64"], []]]
-        self.assertEqual(first.semantic_inputs["helper_specializations"], expected)
-        self.assertEqual(second.semantic_inputs["helper_specializations"], expected)
+        self.assertEqual(first.result.semantic_inputs["helper_specializations"], expected)
+        self.assertEqual(second.result.semantic_inputs["helper_specializations"], expected)
         self.assertEqual(dump_typed_model(first.typed_functions), dump_typed_model(second.typed_functions))
 
     def test_frontend_cache_hits_and_invalidates_transitive_dependencies(self) -> None:
@@ -363,6 +364,46 @@ class LanguageVersionTests(unittest.TestCase):
         self.assertIsNot(first, third)
         self.assertNotEqual(first.dependencies, third.dependencies)
         self.assertNotEqual(first.mlir, third.mlir)
+
+    def test_a_later_process_reuses_a_stored_frontend_result_until_a_dependency_changes(self) -> None:
+        Compiler.clear_cache()
+        self.addCleanup(Compiler.clear_cache)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache = mock.patch.dict(os.environ, {"VERNON_DSL_COMPILE_CACHE": str(root / "cache")})
+            cache.start()
+            self.addCleanup(cache.stop)
+            helper = root / "helper.py"
+            shader = root / "shader.py"
+            helper.write_text(
+                "from vernon_dsl import *\n@func\ndef scale(value: f32) -> f32:\n    return value * 2.0\n",
+                encoding="utf-8",
+            )
+            shader.write_text(
+                "from vernon_dsl import *\n"
+                "from helper import scale\n"
+                "@fragment\n"
+                "def main(value: f32) -> f32:\n"
+                "    return scale(value)\n",
+                encoding="utf-8",
+            )
+            request = FrontendCompileRequest(shader, "main")
+            first = Compiler().compile_request(request)
+
+            Compiler.clear_cache()
+            with mock.patch.object(Compiler, "compile_module", side_effect=AssertionError("recompiled")):
+                stored = Compiler().compile_request(request)
+            self.assertIsNot(stored, first)
+            self.assertEqual(stored.mlir, first.mlir)
+            self.assertEqual(stored.semantic_inputs, first.semantic_inputs)
+
+            helper.write_text(
+                "from vernon_dsl import *\n@func\ndef scale(value: f32) -> f32:\n    return value * 3.0\n",
+                encoding="utf-8",
+            )
+            Compiler.clear_cache()
+            changed = Compiler().compile_request(request)
+        self.assertNotEqual(changed.mlir, first.mlir)
 
     def test_failed_frontend_requests_reproduce_current_diagnostics(self) -> None:
         Compiler.clear_cache()
@@ -457,7 +498,7 @@ class LanguageVersionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "typed_model.py"
             path.write_text(source, encoding="utf-8")
-            result = Compiler().compile_request(FrontendCompileRequest(path, "main"))
+            result = Compiler().analyze_request(FrontendCompileRequest(path, "main"))
         function = next(function for function in result.typed_functions if function.symbol == "main")
         branch = function.body[1]
         self.assertEqual([(merge.name, merge.type.mlir) for merge in branch.branch_merges], [("result", "f32")])
@@ -485,8 +526,8 @@ class LanguageVersionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "structured_effects.py"
             path.write_text(source, encoding="utf-8")
-            first = Compiler().compile_request(FrontendCompileRequest(path, "main"))
-            second = Compiler().compile_request(FrontendCompileRequest(path, "main"))
+            first = Compiler().analyze_request(FrontendCompileRequest(path, "main"))
+            second = Compiler().analyze_request(FrontendCompileRequest(path, "main"))
 
         function = next(function for function in first.typed_functions if function.symbol == "main")
         gid = next(parameter for parameter in function.parameters if parameter.name == "gid")
@@ -544,14 +585,15 @@ class LanguageVersionTests(unittest.TestCase):
             ),
         )
         self.assertEqual(dump_typed_model(first.typed_functions), dump_typed_model(second.typed_functions))
-        self.assertEqual(first.semantic_inputs["entry_effects"], second.semantic_inputs["entry_effects"])
+        self.assertEqual(first.result.semantic_inputs["entry_effects"], second.result.semantic_inputs["entry_effects"])
         self.assertEqual(
-            first.semantic_inputs["entry_effects"],
+            first.result.semantic_inputs["entry_effects"],
             [typed_effect_data(effect) for effect in function.effects],
         )
-        self.assertNotIn("allocation", str(first.semantic_inputs["entry_effects"]))
-        self.assertNotIn("transfer", str(first.semantic_inputs["entry_effects"]))
-        self.assertIn("vernon.storage_effects = [", first.mlir)
+        self.assertEqual(first.result.entry.effects, function.effects)
+        self.assertNotIn("allocation", str(first.result.semantic_inputs["entry_effects"]))
+        self.assertNotIn("transfer", str(first.result.semantic_inputs["entry_effects"]))
+        self.assertIn("vernon.storage_effects = [", first.result.mlir)
         self.assertEqual(
             typed_model_data(first.typed_functions)[0]["body"][0]["effects"],
             [
@@ -577,10 +619,10 @@ class LanguageVersionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             value_path = Path(directory) / "value_effect.py"
             value_path.write_text(value_source, encoding="utf-8")
-            value_result = Compiler().compile_request(FrontendCompileRequest(value_path, "main"))
+            value_result = Compiler().analyze_request(FrontendCompileRequest(value_path, "main"))
             resource_path = Path(directory) / "resource_effect.py"
             resource_path.write_text(resource_source, encoding="utf-8")
-            resource_result = Compiler().compile_request(FrontendCompileRequest(resource_path, "main"))
+            resource_result = Compiler().analyze_request(FrontendCompileRequest(resource_path, "main"))
 
         value_statement = value_result.typed_functions[0].body[0]
         resource_statement = resource_result.typed_functions[0].body[0]
@@ -618,15 +660,14 @@ class LanguageVersionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "resource_helper.py"
             path.write_text(source, encoding="utf-8")
-            result = Compiler().compile_request(FrontendCompileRequest(path, "main"))
+            analysis = Compiler().analyze_request(FrontendCompileRequest(path, "main"))
 
-        helper = next(function for function in result.typed_functions if function.qualified_name == "sample")
-        entry = next(function for function in result.typed_functions if function.symbol == "main")
+        helper = next(function for function in analysis.typed_functions if function.qualified_name == "sample")
         effect = ResourceEffect("texture_sample", "image", frozenset({"fragment"}), False, "explicit")
         self.assertEqual(helper.effects, (effect,))
-        self.assertEqual(entry.effects, (effect,))
-        self.assertIn('name = "texture_sample"', result.mlir)
-        self.assertIn("func.call @sample(", result.mlir)
+        self.assertEqual(analysis.result.entry.effects, (effect,))
+        self.assertIn('name = "texture_sample"', analysis.result.mlir)
+        self.assertIn("func.call @sample(", analysis.result.mlir)
 
         with self.assertRaisesRegex(CompileError, "texture_sample.*fragment shaders"):
             compile_source(
@@ -730,7 +771,7 @@ class LanguageVersionTests(unittest.TestCase):
         self.assertEqual(result.mlir.count('"vernon.atomic"'), 3)
         self.assertEqual(result.mlir.count('atomic_kind = "add"'), 3)
         self.assertIn("vernon.workgroup_size = array<i32: 4, 1, 1>", result.mlir)
-        atomic_effects = [effect for effect in result.typed_functions[0].effects if isinstance(effect, AtomicEffect)]
+        atomic_effects = [effect for effect in result.entry.effects if isinstance(effect, AtomicEffect)]
         self.assertEqual(
             Counter((effect.owner.kind, effect.operation, effect.scope) for effect in atomic_effects),
             Counter(
@@ -740,7 +781,7 @@ class LanguageVersionTests(unittest.TestCase):
                 }
             ),
         )
-        barriers = [effect for effect in result.typed_functions[0].effects if isinstance(effect, BarrierEffect)]
+        barriers = [effect for effect in result.entry.effects if isinstance(effect, BarrierEffect)]
         self.assertEqual(result.mlir.count('"vernon.barrier"'), 2)
         self.assertEqual(
             barriers,
@@ -778,12 +819,12 @@ class LanguageVersionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             helper_path = Path(directory) / "helper.py"
             helper_path.write_text(helper_case.source, encoding="utf-8")
-            helper_result = Compiler().compile_request(FrontendCompileRequest(helper_path, "main"))
+            helper_result = Compiler().analyze_request(FrontendCompileRequest(helper_path, "main"))
             unreachable_path = Path(directory) / "unreachable.py"
             unreachable_path.write_text(unreachable_case.source, encoding="utf-8")
-            unreachable_result = Compiler().compile_request(FrontendCompileRequest(unreachable_path, "main"))
+            unreachable_result = Compiler().analyze_request(FrontendCompileRequest(unreachable_path, "main"))
 
-        assert_verified_ir(self, helper_result.mlir, helper_case)
+        assert_verified_ir(self, helper_result.result.mlir, helper_case)
         functions = {function.qualified_name: function for function in helper_result.typed_functions}
         self.assertIn(FragmentDiscardEffect(), functions["drop"].effects)
         self.assertIn(FragmentDiscardEffect(), functions["main"].effects)
@@ -796,7 +837,7 @@ class LanguageVersionTests(unittest.TestCase):
         )
         self.assertEqual(branch.termination, Termination.FALLTHROUGH)
         with contract_oracle(unreachable_case):
-            self.assertNotIn("7.0", unreachable_result.mlir)
+            self.assertNotIn("7.0", unreachable_result.result.mlir)
 
     @covers_case("LANG-WORKGROUP-001/rank-zero", layers="FI")
     def test_rank_zero_workgroup_storage_models_one_scalar(self) -> None:
@@ -860,7 +901,7 @@ class LanguageVersionTests(unittest.TestCase):
         for atomic_kind in ("add", "min", "max", "exchange", "umin", "umax"):
             with self.subTest(atomic_kind=atomic_kind):
                 self.assertEqual(result.mlir.count(f'atomic_kind = "{atomic_kind}"'), 1)
-        atomic_effects = [effect for effect in result.typed_functions[0].effects if isinstance(effect, AtomicEffect)]
+        atomic_effects = [effect for effect in result.entry.effects if isinstance(effect, AtomicEffect)]
         self.assertTrue(all(effect.owner.kind is StorageOwnerKind.PARAMETER for effect in atomic_effects))
         self.assertEqual(
             Counter((effect.operation, effect.scope) for effect in atomic_effects),
@@ -1011,7 +1052,7 @@ class LanguageVersionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "short_circuit.py"
             path.write_text(source, encoding="utf-8")
-            result = Compiler().compile_request(FrontendCompileRequest(path, "main"))
+            result = Compiler().analyze_request(FrontendCompileRequest(path, "main"))
         main = next(function for function in result.typed_functions if function.symbol == "main")
         boolean_expression = next(
             expression for expression in main.body[0].expressions if expression.operation == "and"
@@ -1084,7 +1125,7 @@ class LanguageVersionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "conditional_expression.py"
             path.write_text(source, encoding="utf-8")
-            result = Compiler().compile_request(FrontendCompileRequest(path, "main"))
+            result = Compiler().analyze_request(FrontendCompileRequest(path, "main"))
         main = next(function for function in result.typed_functions if function.symbol == "main")
         conditional = next(
             expression for expression in main.body[0].expressions if expression.operation == "conditional"
@@ -1095,7 +1136,7 @@ class LanguageVersionTests(unittest.TestCase):
             [("read", "left"), ("read", "right"), ("write", "output")],
         )
         self.assertEqual(
-            result.semantic_inputs["entry_effects"],
+            result.result.semantic_inputs["entry_effects"],
             [typed_effect_data(effect) for effect in main.effects],
         )
 
@@ -1134,7 +1175,7 @@ class LanguageVersionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "loop_control.py"
             path.write_text(source, encoding="utf-8")
-            result = Compiler().compile_request(FrontendCompileRequest(path, "main"))
+            result = Compiler().analyze_request(FrontendCompileRequest(path, "main"))
         function = next(function for function in result.typed_functions if function.qualified_name == "sum_odds")
         loop = function.body[2]
         exits = [

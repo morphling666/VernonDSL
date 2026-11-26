@@ -56,7 +56,8 @@ struct KeepGpuModulesPass : public mlir::PassWrapper<KeepGpuModulesPass, mlir::O
 // and runs an always-inlined copy of its body. A parameter lies at the next offset its ABI alignment allows after the
 // one before, which is how the runtime packs a launch's arguments into its record (specs/runtime/
 // architecture_v2.md section 16.1), so a CUDA graph launches it with one pointer that never changes. The runtime
-// checks that layout against the direct entry's PTX parameters before it uses the twin.
+// checks that layout against the direct entry's PTX parameters before it uses the twin. A second twin,
+// `<name>__vernon_counted`, runs a dispatch whose workgroup counts the device wrote (countedEntry).
 struct IndirectKernelEntriesPass
     : public mlir::PassWrapper<IndirectKernelEntriesPass, mlir::OperationPass<mlir::gpu::GPUModuleOp>> {
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(IndirectKernelEntriesPass)
@@ -103,35 +104,142 @@ struct IndirectKernelEntriesPass
             }
             body.setFunctionType(
                 mlir::LLVM::LLVMFunctionType::get(body.getFunctionType().getReturnType(), bodyParameters));
+            auto voidType = mlir::LLVM::LLVMVoidType::get(module.getContext());
+            const auto loadParameters = [&](mlir::Value record) {
+                llvm::SmallVector<mlir::Value> arguments;
+                uint64_t end = 0;
+                for (mlir::Type parameter : bodyParameters) {
+                    llvm::Type *translated = types.translateType(parameter);
+                    const uint64_t alignment = nvptx.getABITypeAlign(translated).value();
+                    const uint64_t offset = llvm::alignTo(end, alignment);
+                    end = offset + nvptx.getTypeAllocSize(translated).getFixedValue();
+                    auto address =
+                        mlir::LLVM::GEPOp::create(builder, location, pointer, builder.getI8Type(), record,
+                                                  llvm::ArrayRef<mlir::LLVM::GEPArg>{static_cast<int32_t>(offset)},
+                                                  mlir::LLVM::GEPNoWrapFlags::inbounds);
+                    arguments.push_back(mlir::LLVM::LoadOp::create(builder, location, parameter, address, alignment,
+                                                                   /*isVolatile=*/false, /*isNonTemporal=*/false,
+                                                                   /*isInvariant=*/true));
+                }
+                return arguments;
+            };
+            const auto createEntry = [&](llvm::StringRef suffix, llvm::ArrayRef<mlir::Type> parameters) {
+                auto entry = mlir::LLVM::LLVMFuncOp::create(builder, location, (kernel.getSymName() + suffix).str(),
+                                                            mlir::LLVM::LLVMFunctionType::get(voidType, parameters));
+                for (const mlir::NamedAttribute &attribute : kernel->getDiscardableAttrs())
+                    entry->setAttr(attribute.getName(), attribute.getValue());
+                for (unsigned index = 0; index < parameters.size(); ++index) {
+                    entry.setArgAttr(index, mlir::LLVM::LLVMDialect::getNoAliasAttrName(), builder.getUnitAttr());
+                    entry.setArgAttr(index, mlir::LLVM::LLVMDialect::getReadonlyAttrName(), builder.getUnitAttr());
+                }
+                return entry;
+            };
+
             builder.setInsertionPointAfter(body);
-            auto type =
-                mlir::LLVM::LLVMFunctionType::get(mlir::LLVM::LLVMVoidType::get(module.getContext()), {pointer});
-            auto entry = mlir::LLVM::LLVMFuncOp::create(builder, location,
-                                                        (kernel.getSymName() + "__vernon_indirect").str(), type);
-            for (const mlir::NamedAttribute &attribute : kernel->getDiscardableAttrs())
-                entry->setAttr(attribute.getName(), attribute.getValue());
-            entry.setArgAttr(0, mlir::LLVM::LLVMDialect::getNoAliasAttrName(), builder.getUnitAttr());
-            entry.setArgAttr(0, mlir::LLVM::LLVMDialect::getReadonlyAttrName(), builder.getUnitAttr());
-            mlir::Block *block = entry.addEntryBlock(builder);
-            builder.setInsertionPointToStart(block);
-            llvm::SmallVector<mlir::Value> arguments;
-            uint64_t end = 0;
-            for (mlir::Type parameter : bodyParameters) {
-                llvm::Type *translated = types.translateType(parameter);
-                const uint64_t alignment = nvptx.getABITypeAlign(translated).value();
-                const uint64_t offset = llvm::alignTo(end, alignment);
-                end = offset + nvptx.getTypeAllocSize(translated).getFixedValue();
-                auto address =
-                    mlir::LLVM::GEPOp::create(builder, location, pointer, builder.getI8Type(), block->getArgument(0),
-                                              llvm::ArrayRef<mlir::LLVM::GEPArg>{static_cast<int32_t>(offset)},
-                                              mlir::LLVM::GEPNoWrapFlags::inbounds);
-                arguments.push_back(mlir::LLVM::LoadOp::create(builder, location, parameter, address, alignment,
-                                                               /*isVolatile=*/false, /*isNonTemporal=*/false,
-                                                               /*isInvariant=*/true));
-            }
-            mlir::LLVM::CallOp::create(builder, location, body, arguments);
+            auto entry = createEntry("__vernon_indirect", {pointer});
+            builder.setInsertionPointToStart(entry.addEntryBlock(builder));
+            mlir::LLVM::CallOp::create(builder, location, body, loadParameters(entry.getArgument(0)));
             mlir::LLVM::ReturnOp::create(builder, location, mlir::ValueRange{});
+
+            builder.setInsertionPointAfter(entry);
+            countedEntry(builder, kernel, body, pointer, createEntry("__vernon_counted", {pointer, pointer}),
+                         loadParameters);
         }
+    }
+
+    // `<name>__vernon_counted(ptr record, ptr counts)` runs the workgroups of three device-written uint32 counts on
+    // whatever grid it is launched with: block b runs the workgroups b, b + gridDim.x, ... of their row-major order
+    // (x fastest), each by a body copy that reads its workgroup id and count as parameters instead of %ctaid and
+    // %nctaid, so a CUDA graph node of a fixed grid serves any count. The loop's bounds are uniform over the block,
+    // which keeps the body's barriers reached by all of its threads; a barrier ends each workgroup so the next one's
+    // workgroup storage writes follow the last one's reads. It is the non-aligned barrier, as threads that returned
+    // early from the body reach it apart from the others.
+    template <typename LoadParameters>
+    static void countedEntry(mlir::OpBuilder &builder, mlir::LLVM::LLVMFuncOp kernel, mlir::LLVM::LLVMFuncOp body,
+                             mlir::Type pointer, mlir::LLVM::LLVMFuncOp entry, const LoadParameters &loadParameters) {
+        const mlir::Location location = kernel.getLoc();
+        mlir::Type i32 = builder.getI32Type();
+        mlir::Type i64 = builder.getI64Type();
+
+        builder.setInsertionPoint(entry);
+        auto counted = mlir::cast<mlir::LLVM::LLVMFuncOp>(builder.clone(*body));
+        counted.setSymName((kernel.getSymName() + "__vernon_counted_body").str());
+        mlir::Block &countedStart = counted.getBody().front();
+        llvm::SmallVector<mlir::Value> ids;
+        for (int index = 0; index < 6; ++index)
+            ids.push_back(countedStart.addArgument(i32, location));
+        llvm::SmallVector<mlir::Type> countedParameters(counted.getFunctionType().getParams());
+        countedParameters.append(6, i32);
+        counted.setFunctionType(
+            mlir::LLVM::LLVMFunctionType::get(counted.getFunctionType().getReturnType(), countedParameters));
+        llvm::SmallVector<std::pair<mlir::Operation *, mlir::Value>> reads;
+        counted.walk([&](mlir::Operation *operation) {
+            if (mlir::isa<mlir::NVVM::BlockIdXOp>(operation))
+                reads.emplace_back(operation, ids[0]);
+            else if (mlir::isa<mlir::NVVM::BlockIdYOp>(operation))
+                reads.emplace_back(operation, ids[1]);
+            else if (mlir::isa<mlir::NVVM::BlockIdZOp>(operation))
+                reads.emplace_back(operation, ids[2]);
+            else if (mlir::isa<mlir::NVVM::GridDimXOp>(operation))
+                reads.emplace_back(operation, ids[3]);
+            else if (mlir::isa<mlir::NVVM::GridDimYOp>(operation))
+                reads.emplace_back(operation, ids[4]);
+            else if (mlir::isa<mlir::NVVM::GridDimZOp>(operation))
+                reads.emplace_back(operation, ids[5]);
+        });
+        for (auto [operation, value] : reads) {
+            operation->getResult(0).replaceAllUsesWith(value);
+            operation->erase();
+        }
+
+        mlir::Block *start = entry.addEntryBlock(builder);
+        mlir::Block *header = builder.createBlock(&entry.getBody(), entry.getBody().end(), {i64}, {location});
+        mlir::Block *iterate = builder.createBlock(&entry.getBody(), entry.getBody().end());
+        mlir::Block *done = builder.createBlock(&entry.getBody(), entry.getBody().end());
+
+        builder.setInsertionPointToStart(start);
+        llvm::SmallVector<mlir::Value> arguments = loadParameters(entry.getArgument(0));
+        llvm::SmallVector<mlir::Value> counts;
+        llvm::SmallVector<mlir::Value> wide;
+        for (int32_t axis = 0; axis < 3; ++axis) {
+            auto address = mlir::LLVM::GEPOp::create(builder, location, pointer, i32, entry.getArgument(1),
+                                                     llvm::ArrayRef<mlir::LLVM::GEPArg>{axis},
+                                                     mlir::LLVM::GEPNoWrapFlags::inbounds);
+            counts.push_back(mlir::LLVM::LoadOp::create(builder, location, i32, address, 4));
+            wide.push_back(mlir::LLVM::ZExtOp::create(builder, location, i64, counts.back()));
+        }
+        mlir::Value plane = mlir::LLVM::MulOp::create(builder, location, wide[0], wide[1]);
+        mlir::Value total = mlir::LLVM::MulOp::create(builder, location, plane, wide[2]);
+        mlir::Value first =
+            mlir::LLVM::ZExtOp::create(builder, location, i64, mlir::NVVM::BlockIdXOp::create(builder, location, i32));
+        mlir::Value step =
+            mlir::LLVM::ZExtOp::create(builder, location, i64, mlir::NVVM::GridDimXOp::create(builder, location, i32));
+        mlir::LLVM::BrOp::create(builder, location, mlir::ValueRange{first}, header);
+
+        builder.setInsertionPointToStart(header);
+        mlir::Value linear = header->getArgument(0);
+        mlir::Value more = mlir::LLVM::ICmpOp::create(builder, location, mlir::LLVM::ICmpPredicate::ult, linear, total);
+        mlir::LLVM::CondBrOp::create(builder, location, more, iterate, done);
+
+        builder.setInsertionPointToStart(iterate);
+        mlir::Value rest = mlir::LLVM::UDivOp::create(builder, location, linear, wide[0]);
+        llvm::SmallVector<mlir::Value> bodyArguments(arguments);
+        bodyArguments.push_back(mlir::LLVM::TruncOp::create(
+            builder, location, i32, mlir::LLVM::URemOp::create(builder, location, linear, wide[0])));
+        bodyArguments.push_back(mlir::LLVM::TruncOp::create(
+            builder, location, i32, mlir::LLVM::URemOp::create(builder, location, rest, wide[1])));
+        bodyArguments.push_back(mlir::LLVM::TruncOp::create(
+            builder, location, i32, mlir::LLVM::UDivOp::create(builder, location, rest, wide[1])));
+        bodyArguments.append(counts.begin(), counts.end());
+        mlir::LLVM::CallOp::create(builder, location, counted, bodyArguments);
+        mlir::Value barrier = mlir::LLVM::ConstantOp::create(builder, location, i32, builder.getI32IntegerAttr(0));
+        mlir::LLVM::CallIntrinsicOp::create(builder, location, builder.getStringAttr("llvm.nvvm.barrier.cta.sync.all"),
+                                            mlir::ValueRange{barrier});
+        mlir::Value next = mlir::LLVM::AddOp::create(builder, location, linear, step);
+        mlir::LLVM::BrOp::create(builder, location, mlir::ValueRange{next}, header);
+
+        builder.setInsertionPointToStart(done);
+        mlir::LLVM::ReturnOp::create(builder, location, mlir::ValueRange{});
     }
 };
 

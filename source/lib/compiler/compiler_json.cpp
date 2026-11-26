@@ -51,11 +51,20 @@ llvm::json::Object copyJsonObject(const llvm::json::Object &source) {
     return result;
 }
 
-const llvm::json::Object *findJsonObjectByIntegerId(const llvm::json::Array &objects, int64_t id) {
-    for (const llvm::json::Value &value : objects)
-        if (const llvm::json::Object *object = value.getAsObject(); object && object->getInteger("id") == id)
-            return object;
-    return nullptr;
+const llvm::json::Object *programValueById(const llvm::json::Array &values, int64_t id) {
+    if (id < 0 || static_cast<size_t>(id) >= values.size())
+        return nullptr;
+    const llvm::json::Object *value = values[static_cast<size_t>(id)].getAsObject();
+    return value && value->getInteger("id") == id ? value : nullptr;
+}
+
+bool validateProgramValueIds(const llvm::json::Array &values, std::string &error) {
+    for (size_t index = 0; index < values.size(); ++index)
+        if (!programValueById(values, static_cast<int64_t>(index))) {
+            error = "Program value at index " + std::to_string(index) + " does not have id " + std::to_string(index);
+            return false;
+        }
+    return true;
 }
 
 std::string canonicalJsonSha256(const llvm::json::Value &value) {

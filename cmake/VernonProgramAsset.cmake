@@ -10,17 +10,29 @@ include_guard(GLOBAL)
 # cooker itself changes.
 #
 # vernon_add_program_asset(<name> SOURCE <file.py:declaration> TARGET <cooker target> OUTPUT_DIRECTORY <dir>
-# [COOK_OPTIONS <cooker arguments>...] [PYTHON_PATH <dirs>...] [DEPENDS <files>...] [MANIFEST_VARIABLE <variable>]
-# [HEADER_VARIABLE <variable>])
+# [COOK_OPTIONS <cooker arguments>...] [PYTHON_PATH <dirs>...] [DEPENDS <files>...] [AFTER <assets>...]
+# [MANIFEST_VARIABLE <variable>] [HEADER_VARIABLE <variable>])
 #
 # Cooks into OUTPUT_DIRECTORY, which then holds <directory name>.program.json and its artifacts, and creates the
 # INTERFACE library <name>. Linking <name> orders the consumer after the cook; for a CPU Program it also links the
 # cooked objects, which register their entries from static constructors.
 #
+# The cook re-runs when a Python source it imported or compiled changes, which the cooker reports in a depfile, or when
+# a file in DEPENDS changes. List there the data files the declaration reads. AFTER cooks once the named assets have:
+# cooks of one declaration for several targets compile the same frontend requests, and a later cook loads them from the
+# compile cache the first one filled instead of compiling them beside it.
+#
 # A Host module asset (vd.program_asset(program=<imported @vd.host module>)) cooks for TARGET cpu. Its object registers
 # the module's reflection table under the asset id, and OUTPUT_DIRECTORY also holds <directory name>.h, which CPU
 # assets' consumers can include: <name> adds OUTPUT_DIRECTORY and the directory of vernon_host/reflect.h to their
 # include path. HEADER_VARIABLE receives the header's path.
+#
+# VERNON_PROGRAM_COOK_PROFILE_DIRECTORY, when set, makes every cook write <name>.profile.json there: its wall time by
+# phase and by stage, with each stage's cache outcome (program_asset_cli --profile).
+#
+# VERNON_PROGRAM_COOK_JOBS, when set, bounds how many stages each cook compiles at once (VERNON_DSL_COMPILE_JOBS);
+# unset, a cook uses one per hardware thread. A build running N cooks side by side keeps the CPU to itself at about the
+# hardware threads / N.
 
 if(EMSCRIPTEN AND NOT DEFINED CMAKE_LINK_LIBRARY_USING_WHOLE_ARCHIVE)
     set(CMAKE_LINK_LIBRARY_USING_WHOLE_ARCHIVE
@@ -109,8 +121,11 @@ function(vernon_add_program_asset name)
         ASSET
         ""
         "SOURCE;TARGET;OUTPUT_DIRECTORY;MANIFEST_VARIABLE;HEADER_VARIABLE"
-        "COOK_OPTIONS;PYTHON_PATH;DEPENDS"
+        "COOK_OPTIONS;PYTHON_PATH;DEPENDS;AFTER"
         ${ARGN})
+    if(CMAKE_VERSION VERSION_LESS 3.21)
+        message(FATAL_ERROR "vernon_add_program_asset(${name}) requires CMake 3.21 for depfiles on every generator")
+    endif()
     if(ASSET_UNPARSED_ARGUMENTS
        OR NOT ASSET_SOURCE
        OR NOT ASSET_TARGET
@@ -163,7 +178,16 @@ function(vernon_add_program_asset name)
         set(environment "--unset=PYTHONPATH")
     endif()
 
+    set(jobs_environment)
+    if(VERNON_PROGRAM_COOK_JOBS)
+        set(jobs_environment "VERNON_DSL_COMPILE_JOBS=${VERNON_PROGRAM_COOK_JOBS}")
+    endif()
+
     set(outputs "${manifest}")
+    set(profile_option)
+    if(VERNON_PROGRAM_COOK_PROFILE_DIRECTORY)
+        set(profile_option --profile "${VERNON_PROGRAM_COOK_PROFILE_DIRECTORY}/${name}.profile.json")
+    endif()
     set(archive_command)
     if(ASSET_TARGET STREQUAL "cpu")
         set(archive
@@ -179,19 +203,28 @@ function(vernon_add_program_asset name)
                             "-DARCHIVER=${CMAKE_AR}" "-DARCHIVER_FLAVOR=${archiver_flavor}" -P "${archive_script}")
     endif()
 
+    set(depfile "${CMAKE_CURRENT_BINARY_DIR}/${name}.program.d")
+    cmake_policy(PUSH)
+    cmake_policy(SET CMP0116 NEW)
     add_custom_command(
         OUTPUT ${outputs}
         COMMAND "${CMAKE_COMMAND}" -E rm -rf "${output_directory}"
         COMMAND
-            "${CMAKE_COMMAND}" -E env "${environment}" "${python}" -m vernon_dsl.program_asset_cli "${source_reference}"
-            --target "${ASSET_TARGET}" ${ASSET_COOK_OPTIONS} --output "${output_directory}" ${archive_command}
+            "${CMAKE_COMMAND}" -E env "${environment}" ${jobs_environment} "${python}" -m vernon_dsl.program_asset_cli
+            "${source_reference}" --target "${ASSET_TARGET}" ${ASSET_COOK_OPTIONS} --output "${output_directory}"
+            --depfile "${depfile}" ${profile_option} ${archive_command}
         DEPENDS "${source_file}"
                 ${ASSET_DEPENDS}
                 ${cooker_dependencies}
                 "${archive_script}"
+        DEPFILE "${depfile}"
         COMMENT "Cooking ${ASSET_TARGET} Program ${ASSET_SOURCE}"
         VERBATIM)
+    cmake_policy(POP)
     add_custom_target(${name}-cook DEPENDS ${outputs})
+    foreach(earlier IN LISTS ASSET_AFTER)
+        add_dependencies(${name}-cook ${earlier}-cook)
+    endforeach()
     add_library(${name} INTERFACE)
     add_dependencies(${name} ${name}-cook)
     if(ASSET_TARGET STREQUAL "cpu")

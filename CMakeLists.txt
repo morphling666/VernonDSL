@@ -5,10 +5,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS" OR CMAKE_OSX_SYSROOT MATCHES "(^|/)(iphoneos
     message(FATAL_ERROR "The top-level VernonDSL project does not support iOS cross-builds. "
                         "Build the packaged standalone Runtime source project instead.")
 endif()
-if(APPLE)
-    option(VERNON_ENABLE_METAL_RUNTIME "Enable the Metal backend" ON)
-endif()
-if(APPLE AND VERNON_ENABLE_METAL_RUNTIME)
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/VernonBackends.cmake")
+vernon_backends_metal_requested(OFF _vernon_metal_requested)
+if(APPLE AND _vernon_metal_requested)
     project(
         VernonDSL
         VERSION ${VERNON_PROJECT_VERSION}

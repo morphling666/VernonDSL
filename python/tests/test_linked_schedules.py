@@ -346,6 +346,16 @@ class _GraphicsLinkedScheduleTests:
         self.assertTrue(out._control.coherence.device_dirty)
         np.testing.assert_allclose(out.to_numpy(), 3.0 * xs + ys, rtol=1e-6)
 
+    def test_a_reused_pass_plan_follows_each_calls_scalars_grid_and_buffers(self) -> None:
+        xs, ys, x, y = self._inputs(64)
+        outs = [vd.storage.zeros(dtype=vd.f32, shape=(64,)) for _ in range(2)]
+        expected = [np.zeros(64, dtype=np.float32) for _ in range(2)]
+        for a, count, target in ((2.0, 64, 0), (2.0, 64, 0), (3.0, 64, 1), (3.0, 16, 0), (2.0, 64, 1), (2.0, 64, 1)):
+            scaled_sum32(x, y, outs[target], a, count, grid=((count + 7) // 8, 1, 1))
+            expected[target][:count] = a * xs[:count] + ys[:count]
+        for out, values in zip(outs, expected, strict=True):
+            np.testing.assert_allclose(out.to_numpy(), values, rtol=1e-6)
+
     def test_a_link_does_not_outlive_its_session(self) -> None:
         _, _, x, y = self._inputs(16)
         out = vd.storage.zeros(dtype=vd.f32, shape=(16,))
@@ -413,6 +423,30 @@ class FanOut(vd.Module):
         scale(source, twice, 2.0, grid=(128, 1, 1))
         scale(source, thrice, 3.0, grid=(128, 1, 1))
         return Scaled(twice, thrice)
+
+
+class UnreadTable(vd.Module):
+    """A Tensor parameter no kernel reads, as a caller's layout leaves for a feature this Program does not trace."""
+
+    def forward(
+        self,
+        source: vd.TensorView[vd.f32, (vd.dyn,), vd.read],
+        table: vd.TensorView[vd.i32, (vd.dyn, 10), vd.read],
+    ) -> vd.TensorStorage:
+        output = vd.storage.empty_like(source)
+        scale(source, output, 2.0, grid=(128, 1, 1))
+        return output
+
+
+def check_unread_table(case: unittest.TestCase) -> None:
+    module = UnreadTable()
+    data = np.arange(100, dtype=np.float32)
+    source = vd.storage.from_numpy(data)
+    tables = [vd.storage.from_numpy(np.ones((rows, 10), dtype=np.int32)) for rows in (1, 4)]
+    with linked_calls() as calls:
+        for table in tables:
+            np.testing.assert_array_equal(module(source, table).to_numpy(), data * 2.0)
+    case.assertEqual(calls, [True, True])
 
 
 class FixedSum(vd.Module):
@@ -753,6 +787,9 @@ class LinkedModuleTests(unittest.TestCase):
                 np.testing.assert_array_equal(outputs.thrice.to_numpy(), data * 3.0)
         self.assertEqual(calls, [True, True])
 
+    def test_a_tensor_parameter_no_kernel_reads_links(self) -> None:
+        check_unread_table(self)
+
     def test_a_static_output_allocation_links_and_is_zeroed_per_call(self) -> None:
         module = FixedSum()
         data = np.arange(16, dtype=np.float32)
@@ -888,6 +925,9 @@ class CudaLinkedModuleTests(unittest.TestCase):
                 self.assertTrue(output._control.coherence.device_dirty or factor == 1.0)
                 np.testing.assert_array_equal(output.to_numpy(), data * 2.0 * factor)
         self.assertEqual(calls, [True] * 3)
+
+    def test_a_tensor_parameter_no_kernel_reads_links_on_the_device(self) -> None:
+        check_unread_table(self)
 
     def test_a_vjp_pulls_back_on_the_device(self) -> None:
         transformed = vd.ad.vjp(ScaledChain(), wrt=("source",), outputs=None)

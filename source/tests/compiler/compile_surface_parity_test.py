@@ -338,14 +338,14 @@ class CompileSurfaceParityTests(unittest.TestCase):
 
                 compile_calls = 0
 
+                def compile_program_results(modules: list[tuple[str, str]], *args: object) -> object:
+                    nonlocal compile_calls
+                    compile_calls += len(modules)
+                    return native._compile_program_results(modules, *args)
+
                 class TrackingCompiler:
                     def __init__(self) -> None:
                         self.compiler = native.Compiler()
-
-                    def compile_program_result(self, *args: object, **kwargs: object) -> object:
-                        nonlocal compile_calls
-                        compile_calls += 1
-                        return self.compiler.compile_program_result(*args, **kwargs)
 
                     def plan_program_result(self, *args: object, **kwargs: object) -> object:
                         return self.compiler.plan_program_result(*args, **kwargs)
@@ -359,6 +359,7 @@ class CompileSurfaceParityTests(unittest.TestCase):
                 proxy = SimpleNamespace(
                     Target=native.Target,
                     Compiler=TrackingCompiler,
+                    _compile_program_results=compile_program_results,
                     Runtime=mock.Mock(side_effect=AssertionError("offline cooking created a runtime context")),
                 )
                 cooked_dir = root / "cooked"
@@ -377,7 +378,7 @@ class CompileSurfaceParityTests(unittest.TestCase):
                 with (
                     mock.patch.object(compile_orchestration_module, "_native_module", return_value=proxy),
                     mock.patch("subprocess.run", side_effect=AssertionError("offline cooking spawned a subprocess")),
-                    mock.patch.dict(os.environ, {"VERNON_DSL_STAGE_CACHE": "off"}),
+                    mock.patch.dict(os.environ, {"VERNON_DSL_COMPILE_CACHE": "off"}),
                 ):
                     manifest_path = cook_program_asset(
                         program_asset=f"{FIXTURE}:triangle_asset",

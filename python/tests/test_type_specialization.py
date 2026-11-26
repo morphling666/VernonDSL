@@ -204,7 +204,10 @@ class TypeSpecializationCompilerTests(unittest.TestCase):
         glossy = FrontendCompileRequest(self.template, "main", (_type("MATERIAL", "glossy:Glossy"),))
         matte_result = Compiler().compile_request(matte)
         glossy_result = Compiler().compile_request(glossy)
-        self.assertNotEqual(ast.dump(matte_result.specialized_module), ast.dump(glossy_result.specialized_module))
+        self.assertNotEqual(
+            ast.dump(Compiler().analyze_request(matte).specialized_module),
+            ast.dump(Compiler().analyze_request(glossy).specialized_module),
+        )
         self.assertTrue(any(name.endswith("matte.py") for name, _ in matte_result.dependencies))
         self.assertFalse(any(name.endswith("matte.py") for name, _ in glossy_result.dependencies))
 

@@ -25,7 +25,6 @@ from ._runtime.tensor import (
 )
 from .operation_graph import (
     AttachmentProjection,
-    DeviceGrid,
     GraphAttachmentOutput,
     GraphBuffer,
     GraphControlInput,
@@ -286,8 +285,10 @@ class CapturedKernelCall:
     name: str
     kernel: Any
     arguments: tuple[Any, ...]
-    grid: tuple[Any, Any, Any] | DeviceGrid
+    grid: tuple[Any, Any, Any]
     specializations: tuple[SpecializationAssignment, ...]
+    # The buffer passed as `grid=`, whose three u32 the dispatch reads on the device in place of its unit `grid`.
+    counts: Any = None
 
 
 @dataclass(frozen=True)
@@ -358,18 +359,20 @@ class ProgramCapture:
         self,
         kernel: Any,
         arguments: tuple[Any, ...],
-        grid: tuple[Any, Any, Any] | DeviceGrid | None,
+        grid: tuple[Any, Any, Any] | None,
         specializations: tuple[SpecializationAssignment, ...],
+        counts: Any = None,
     ) -> None:
         dispatch_grid = grid or (1, 1, 1)
-        if not isinstance(dispatch_grid, DeviceGrid):
-            if len(dispatch_grid) != 3:
-                raise ValueError("grid must contain three components")
-            for value in dispatch_grid:
-                if isinstance(value, GraphValueInput):
-                    continue
-                if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-                    raise ValueError("grid components must be positive integers or invocation Values")
+        if len(dispatch_grid) != 3:
+            raise ValueError("grid must contain three components")
+        for value in dispatch_grid:
+            if isinstance(value, GraphValueInput):
+                continue
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError("grid components must be positive integers or invocation Values")
+        if counts is not None and tuple(dispatch_grid) != (1, 1, 1):
+            raise ValueError("a dispatch that reads its workgroup counts on the device has the unit grid")
         base = ".".join((*self._scopes, kernel.__name__))
         ordinal = self._name_counts.get(base, 0)
         self._name_counts[base] = ordinal + 1
@@ -381,6 +384,7 @@ class ProgramCapture:
                 arguments,
                 dispatch_grid,
                 tuple(specializations),
+                counts,
             )
         )
 
@@ -449,8 +453,9 @@ class KernelCallTemplate:
     kernel: Any
     parameter_names: tuple[str, ...]
     parameters: tuple[KernelParameter, ...]
-    grid: tuple[Any, Any, Any] | DeviceGrid
+    grid: tuple[Any, Any, Any]
     specializations: tuple[SpecializationAssignment, ...]
+    device_counts: bool = False
 
 
 @dataclass(frozen=True)
@@ -520,11 +525,8 @@ class ProgramTemplate:
             parameter_names = captured.kernel._parameter_names(lowered)
             if len(parameter_names) != len(captured.arguments):
                 raise TypeError(f"{captured.kernel.__name__} expects {len(parameter_names)} launch arguments")
-            entry = next(
-                (function for function in frontend.typed_functions if function.source.name == captured.kernel._entry),
-                None,
-            )
-            if entry is None or entry.storage_activity is None:
+            entry = frontend.entry
+            if entry.storage_activity is None:
                 raise RuntimeError(f"compiled kernel {captured.kernel.__name__!r} has no typed storage activity")
             parameters: list[KernelParameter] = []
             for parameter in entry.parameters:
@@ -547,6 +549,7 @@ class ProgramTemplate:
                     tuple(parameters),
                     captured.grid,
                     captured.specializations,
+                    captured.counts is not None,
                 )
             )
         return cls(tuple(calls))
@@ -641,6 +644,7 @@ class ProgramTemplate:
             if (
                 template.kernel is not captured.kernel
                 or template.grid != captured.grid
+                or template.device_counts != (captured.counts is not None)
                 or template.specializations != captured.specializations
             ):
                 raise RuntimeError("Module kernel sequence changed for an existing Program specialization")
@@ -657,6 +661,7 @@ class ProgramTemplate:
                 parameters=template.parameters,
                 grid=template.grid,
                 specializations=template.specializations,
+                counts=None if captured.counts is None else resolve_resource_reference(captured.counts),
             )
             operation_bindings[operation.id] = captured.arguments
         graph.set_outputs(
@@ -883,7 +888,7 @@ def _reflect_module_parameter_types(module: Any) -> dict[str, Any]:
     from .frontend.model import SemanticCategory
     from .frontend.runtime_types import storage_access
     from .module import Module
-    from .types import TypeExpr, dyn, read_write
+    from .types import TypeExpr, dyn, read, read_write, u32
 
     cache: dict[int, dict[str, TypeExpr]] = {}
     active: set[int] = set()
@@ -1092,6 +1097,10 @@ def _reflect_module_parameter_types(module: Any) -> dict[str, Any]:
                         merge(constraints, expression.id, candidate, owner)
                     elif leaf.startswith(target_name + "."):
                         merge(constraints, expression.id + leaf[len(target_name) :], candidate, owner)
+            if getattr(target, "_function", None) is not None:
+                grid = next((keyword.value for keyword in call.keywords if keyword.arg == "grid"), None)
+                if isinstance(grid, ast.Name) and grid.id in parameters:
+                    merge(constraints, grid.id, TypeExpr("TensorView", (u32, (3,), read)), owner)
         active.remove(identity)
         cache[identity] = constraints
         return constraints

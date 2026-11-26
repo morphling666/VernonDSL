@@ -37,6 +37,7 @@ constexpr Result kSuccess = 0;
 constexpr Result kErrorOutOfMemory = 2;
 constexpr Result kNotReady = 600;
 constexpr unsigned kEventDisableTiming = 0x2;
+constexpr int kAttributeMultiprocessorCount = 16;
 
 // The CUDA Driver API entry points, loaded from the driver library on first use.
 struct Driver {
@@ -78,6 +79,7 @@ struct Driver {
     using GraphExecDestroy = Result (*)(GraphExec);
     using GraphLaunch = Result (*)(GraphExec, Stream);
     using GraphExecKernelNodeSetParams = Result (*)(GraphExec, GraphNode, const KernelNodeParams *);
+    using OccupancyMaxActiveBlocksPerMultiprocessor = Result (*)(int *, Function, int, size_t);
     bool load();
     // Graph entry points are optional; without them launches go to the stream one by one.
     bool hasGraphs() const {
@@ -127,6 +129,7 @@ struct Driver {
     GraphExecDestroy graphExecDestroy{};
     GraphLaunch graphLaunch{};
     GraphExecKernelNodeSetParams graphExecKernelNodeSetParams{};
+    OccupancyMaxActiveBlocksPerMultiprocessor occupancyMaxActiveBlocksPerMultiprocessor{};
 };
 
 Driver &driver();

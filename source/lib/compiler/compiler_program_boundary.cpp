@@ -70,8 +70,7 @@ bool appendProgramBoundaries(const llvm::json::Object &signature, llvm::StringRe
         const llvm::json::Object *binding = bindingValue.getAsObject();
         const std::optional<llvm::StringRef> path = binding ? binding->getString("path") : std::nullopt;
         const std::optional<int64_t> valueId = binding ? binding->getInteger("value") : std::nullopt;
-        const llvm::json::Object *value =
-            valueId && *valueId >= 0 ? findJsonObjectByIntegerId(values, *valueId) : nullptr;
+        const llvm::json::Object *value = valueId && *valueId >= 0 ? programValueById(values, *valueId) : nullptr;
         const std::optional<llvm::StringRef> logicalType = value ? value->getString("type") : std::nullopt;
         if (!path || path->empty() || !valueId || !value || !logicalType || logicalType->empty()) {
             error = "canonical ProgramABI received an invalid public signature binding";

@@ -223,8 +223,10 @@ Vulkan is discovered when the Runtime creates a device. Vernon tries
 `VERNON_VULKAN_LOADER`, a loader under `VULKAN_SDK`, and the platform loader
 name.
 
-`VERNON_ENABLE_VULKAN_RUNTIME` controls whether Vulkan support is included in
-the build. It does not indicate that a loader, ICD, or usable device is present
+Builds include every backend the platform runs (`VERNON_RUNTIME_BACKENDS=ALL_AVAILABLE`);
+`-DVERNON_RUNTIME_BACKENDS=SELECTED -DVERNON_GRAPHICS_BACKEND=<VULKAN|DIRECTX12|METAL|OPENGL|OPENGLES>`
+includes one graphics backend, and `-DVERNON_COMPUTE_BACKEND=NONE` drops CUDA.
+Including Vulkan does not indicate that a loader, ICD, or usable device is present
 on the machine running Vernon. Device creation reports the attempted loader
 locations and Vulkan initialization error when runtime discovery fails.
 

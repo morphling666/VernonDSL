@@ -543,7 +543,7 @@ class MetalDevice;
 class Builder {
 public:
     Builder(MetalDevice &device, Recording &recording, const PlannedPasses &planned,
-            const std::vector<std::optional<runtime::PlannedComputeLaunch>> &launches);
+            const ComputeLaunches &launches);
     Made<void> build(const std::vector<const InternalBuffers::Internal *> &internals);
 
 private:
@@ -594,7 +594,7 @@ private:
     metal::DeviceState &state_;
     Recording &recording_;
     const PlannedPasses &planned_;
-    const std::vector<std::optional<runtime::PlannedComputeLaunch>> &launches_;
+    const ComputeLaunches &launches_;
     std::map<std::vector<const void *>, uint32_t> instances_;
     ResolvedCache resolved_;
     std::unordered_map<const VernonStageExecutable *, StageObjects *> stages_;
@@ -697,16 +697,16 @@ private:
     };
 
     Made<std::unique_ptr<Recording>> build(const MetalCommandBuffer &commands, const PlannedPasses &planned,
-                                           const std::vector<std::optional<runtime::PlannedComputeLaunch>> &launches);
+                                           const ComputeLaunches &launches);
     Made<void> planLaunch(const PlannedPass &pass, std::optional<runtime::PlannedComputeLaunch> &launch,
                           std::vector<uint64_t> &key);
     Made<Slot *> acquire(Recording &recording);
     Made<void> createSlot(Recording &recording, Slot &slot);
     Made<void> fill(Recording &recording, Slot &slot, const PlannedPasses &planned,
-                    const std::vector<std::optional<runtime::PlannedComputeLaunch>> &launches);
+                    const ComputeLaunches &launches);
     void writeArguments(Recording &recording, Slot &slot);
     Made<void> encode(const Recording &recording, Slot &slot, id<MTLCommandBuffer> commands,
-                      const std::vector<std::optional<runtime::PlannedComputeLaunch>> &launches);
+                      const ComputeLaunches &launches);
 
     // Retires the submissions that completed, oldest first.
     void retireCompleted() {
@@ -1063,7 +1063,7 @@ Made<const StageObjects::Variant *> MetalDevice::variant(StageObjects &stage, co
 }
 
 Builder::Builder(MetalDevice &device, Recording &recording, const PlannedPasses &planned,
-                 const std::vector<std::optional<runtime::PlannedComputeLaunch>> &launches)
+                 const ComputeLaunches &launches)
     : device_(device), state_(device.state()), recording_(recording), planned_(planned), launches_(launches) {}
 
 void Builder::debug(uint32_t kind, const std::string &label) {
@@ -1731,7 +1731,7 @@ Made<void> Builder::buildScope(size_t begin, size_t end) {
 
 Made<std::unique_ptr<Recording>>
 MetalDevice::build(const MetalCommandBuffer &commands, const PlannedPasses &planned,
-                   const std::vector<std::optional<runtime::PlannedComputeLaunch>> &launches) {
+                   const ComputeLaunches &launches) {
     auto recording = std::make_unique<Recording>();
     recording->pool = pool_;
     auto used = internals_.used(commands.commands());
@@ -1748,7 +1748,7 @@ MetalDevice::build(const MetalCommandBuffer &commands, const PlannedPasses &plan
 Made<void> MetalDevice::planLaunch(const PlannedPass &pass, std::optional<runtime::PlannedComputeLaunch> &launch,
                                    std::vector<uint64_t> &key) {
     const bool empty = !pass.grid.x || !pass.grid.y || !pass.grid.z;
-    key.insert(key.end(), {1, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pass.executable)), empty ? 0u : 1u});
+    addDispatchKey(key, pass);
     if (empty)
         return Made<void>{ok()};
     const std::string name = "pass '" + pass.executable->source().node->name + "': ";
@@ -1877,7 +1877,7 @@ void MetalDevice::writeArguments(Recording &recording, Slot &slot) {
 
 // Writes the bytes a call varies: the sites' inline values and the push constants.
 Made<void> MetalDevice::fill(Recording &recording, Slot &slot, const PlannedPasses &planned,
-                             const std::vector<std::optional<runtime::PlannedComputeLaunch>> &launches) {
+                             const ComputeLaunches &launches) {
     VernonRuntimeProviderBindingValue value{};
     std::vector<uint8_t> storage;
     std::string error;
@@ -1987,7 +1987,7 @@ void useResources(id<MTLRenderCommandEncoder> encoder, const Use *uses, size_t c
 
 // Encodes the recording's commands for one call, with its group counts and host draw streams.
 Made<void> MetalDevice::encode(const Recording &recording, Slot &slot, id<MTLCommandBuffer> commands,
-                               const std::vector<std::optional<runtime::PlannedComputeLaunch>> &launches) {
+                               const ComputeLaunches &launches) {
     Encoders encoders(commands);
     id<MTLBuffer> arena = slot.arena;
     for (const Command &op : recording.commands) {
@@ -2187,19 +2187,23 @@ Made<TimelinePoint> MetalDevice::submit(const CommandBuffer &commands, const uin
     }
     if (made.isErr())
         return failure<TimelinePoint>(std::move(made).error());
-    std::vector<std::optional<runtime::PlannedComputeLaunch>> launches(planned.passes.size());
+    ComputeLaunches launches(planned.passes.size());
     std::vector<uint64_t> key;
     std::vector<uint64_t> plans;
     bool cacheable = true;
     for (size_t at = 0; at < planned.passes.size(); ++at) {
-        const PlannedPass &pass = *planned.passes[at];
+        PlannedPass &pass = *planned.passes[at];
         if (pass.copy) {
             addCopyKey(key, *pass.copy);
             continue;
         }
         if (pass.compute) {
-            if (auto launched = planLaunch(pass, launches[at], key); launched.isErr())
+            auto launched = computeLaunch(pass, key, [&](auto &launch, auto &words) {
+                return planLaunch(pass, launch, words);
+            });
+            if (launched.isErr())
                 return failure<TimelinePoint>(std::move(launched).error());
+            launches[at] = launched.value();
             continue;
         }
         cacheable = cacheable && pass.plan != 0;

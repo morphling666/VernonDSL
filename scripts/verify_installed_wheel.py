@@ -60,10 +60,9 @@ def _verify_runtime_source_build(source: Path, root: Path) -> None:
         "-DBUILD_TESTING=OFF",
         "-DVERNON_RUNTIME_PROFILE=desktop",
         "-DVERNON_RUNTIME_LIBRARY_TYPE=STATIC",
-        "-DVERNON_ENABLE_CUDA_RUNTIME=OFF",
-        f"-DVERNON_ENABLE_VULKAN_RUNTIME={'ON' if system == 'Linux' else 'OFF'}",
-        f"-DVERNON_ENABLE_DIRECTX12_RUNTIME={'ON' if system == 'Windows' else 'OFF'}",
-        f"-DVERNON_ENABLE_METAL_RUNTIME={'ON' if system == 'Darwin' else 'OFF'}",
+        "-DVERNON_RUNTIME_BACKENDS=SELECTED",
+        "-DVERNON_COMPUTE_BACKEND=NONE",
+        "-DVERNON_GRAPHICS_BACKEND=" + {"Linux": "VULKAN", "Windows": "DIRECTX12", "Darwin": "METAL"}[system],
     ]
     packaged_dxc = source.parent / ("dxc.exe" if system == "Windows" else "dxc")
     if packaged_dxc.is_file():

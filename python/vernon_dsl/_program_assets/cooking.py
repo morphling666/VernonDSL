@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from ..bundle import OpenGLTargetOptions, ProgramCompileError, TargetOptions, make_target_options
+from . import cook_profile
 from .artifact_io import write_bundle_artifacts
 from .capture import CapturedProgram, capture_program
 from .compile_orchestration import compile_captured_program
@@ -34,14 +35,17 @@ def cook_program_asset(
         declaration = program_asset
     else:
         source, descriptor_name = program_asset_reference(program_asset)
-        declaration = load_program_asset_declaration(source, descriptor_name)
+        with cook_profile.phase("import"):
+            declaration = load_program_asset_declaration(source, descriptor_name)
     if isinstance(target, str):
         target = make_target_options(target)
     if declaration.is_host:
         from .host_cooking import cook_host_asset
 
-        return cook_host_asset(declaration, Path(output).resolve(), target or make_target_options("cpu"))
-    captured = capture_program(declaration)
+        with cook_profile.phase("host_cook"):
+            return cook_host_asset(declaration, Path(output).resolve(), target or make_target_options("cpu"))
+    with cook_profile.phase("capture"):
+        captured = capture_program(declaration)
     if target is None:
         target = OpenGLTargetOptions()
 

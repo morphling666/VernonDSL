@@ -21,6 +21,7 @@
 #include <string.h>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 TEST(CompilerBackendTestMatrix, EnumeratesCanonicalCompilerRuntimePairs) {
@@ -410,6 +411,18 @@ module {
     EXPECT_EQ(vernonCompileResultGetStatus(mismatched), VERNON_STATUS_VERIFICATION_ERROR);
     EXPECT_TRUE(view_contains(vernonCompileResultGetDiagnostics(mismatched), "does not match"));
     vernonCompileResultDestroy(mismatched);
+
+    nlohmann::json reorderedPlan = reflection;
+    nlohmann::json &planValues = reorderedPlan.at("program_plan").at("values");
+    ASSERT_GE(planValues.size(), 2u);
+    std::swap(planValues.at(0), planValues.at(1));
+    const std::string reorderedBytes = reorderedPlan.dump();
+    VernonCompileResult *reordered =
+        vernonCompilerFinalizeProgram(compiler, reorderedBytes.data(), reorderedBytes.size(), &kernel, 1);
+    ASSERT_NE(reordered, nullptr);
+    EXPECT_EQ(vernonCompileResultGetStatus(reordered), VERNON_STATUS_INVALID_ARGUMENT);
+    EXPECT_TRUE(view_contains(vernonCompileResultGetDiagnostics(reordered), "does not have id 0"));
+    vernonCompileResultDestroy(reordered);
 
     vernonCompileResultDestroy(finalized);
     vernonCompileResultDestroy(compiled);

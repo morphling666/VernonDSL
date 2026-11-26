@@ -2,36 +2,45 @@
 
 Native stage compilation is a pure function of the stage's MLIR, entry, target options and graphics binding layout,
 so every Program shares the stages it has in common with the Programs compiled before it: from memory in this
-process, else from a directory that holds, per native build, what each stage compiled to. A Module instance's
-Program cache only covers its own calls.
-
-`VERNON_DSL_STAGE_CACHE` names the directory, or turns the directory off with `0`, `off`, `false` or `no`.
+process, else from the `stages` compile cache directory (`_compile_cache`), which holds, per native build, what each
+stage compiled to. A Module instance's Program cache only covers its own calls. The stages none of those hold are
+compiled in one native batch, `VERNON_DSL_COMPILE_JOBS` at once (default: one per hardware thread).
 """
 
 from __future__ import annotations
 
-import functools
 import hashlib
 import json
 import os
-import shutil
-import sys
 import threading
+import time
 from collections import OrderedDict
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, TypeVar
 
-from .._versions import COMPILER_CONTRACT_VERSION, PROGRAM_VERSION
-from ..bundle import CpuTargetOptions, TargetOptions, canonical_json
+from .. import _compile_cache
+from ..bundle import CpuTargetOptions, ProgramCompileError, TargetOptions, canonical_json
+from . import cook_profile
 
 _MEMORY_LIMIT = 1024
 _MAGIC = b"VDSLSTAGE1\n"
-_OFF = frozenset({"0", "off", "false", "no"})
-_NATIVE_SUFFIXES = frozenset({".pyd", ".dll", ".so", ".dylib"})
 
 _memory: OrderedDict[str, Any] = OrderedDict()
 _lock = threading.Lock()
-_pruned: set[Path] = set()
+
+T = TypeVar("T")
+
+
+@dataclass(frozen=True)
+class StageCompile:
+    """One stage to compile, under the key `stage_key` gives it."""
+
+    key: str
+    entry: str
+    mlir: str
+    graphics_binding_layout: str = ""
 
 
 def stage_key(entry: str, target: TargetOptions, mlir: str, graphics_binding_layout: str) -> str:
@@ -57,14 +66,78 @@ def _host_cpu(target: CpuTargetOptions) -> dict[str, str]:
     return host
 
 
-def cached_stage(key: str, build: Callable[[], Any]) -> Any:
-    """The value `build` made for `key` in this process, else what it makes now."""
+def compiled_stages(
+    stages: Sequence[StageCompile],
+    *,
+    compiler: Any,
+    native: Any,
+    native_target: Any,
+    options: Mapping[str, Any],
+    build: Callable[[StageCompile, Any], T],
+) -> list[T]:
+    """What `build` makes of each stage's native result, in order. A result comes from this process's memory, else
+    from the directory, else from compiling it; the stages left to compile are compiled together."""
+    values: dict[str, T] = {}
     with _lock:
-        value = _memory.get(key)
-        if value is not None:
-            _memory.move_to_end(key)
-            return value
-    value = build()
+        for stage in stages:
+            value = _memory.get(stage.key)
+            if value is not None:
+                _memory.move_to_end(stage.key)
+                values[stage.key] = value
+    directory = _compile_cache.build_directory("stages", _compile_cache.native_build())
+    missing: dict[str, StageCompile] = {}
+    for stage in stages:
+        if stage.key in values:
+            cook_profile.record_stage(stage.entry, "memory", 0.0)
+            continue
+        if stage.key in missing:
+            cook_profile.record_stage(stage.entry, "memory", 0.0)
+            continue
+        start = time.perf_counter()
+        loaded = None if directory is None else _load(compiler, native_target, directory / stage.key[:2] / stage.key)
+        if loaded is None:
+            missing[stage.key] = stage
+            continue
+        values[stage.key] = _remember(stage.key, build(stage, loaded))
+        cook_profile.record_stage(stage.entry, "disk", time.perf_counter() - start)
+    batch = list(missing.values())
+    results = (
+        native._compile_program_results(
+            [(stage.mlir, stage.graphics_binding_layout) for stage in batch],
+            native_target,
+            dict(options),
+            compile_jobs(),
+        )
+        if batch
+        else []
+    )
+    for stage, result in zip(batch, results, strict=True):
+        cook_profile.record_stage(stage.entry, "miss", float(result.seconds))
+        if directory is not None and bool(result.ok):
+            _write(
+                directory / stage.key[:2] / stage.key,
+                str(result.reflection),
+                [(str(name), bytes(data)) for name, data in result.artifacts],
+            )
+        values[stage.key] = _remember(stage.key, build(stage, result))
+    return [values[stage.key] for stage in stages]
+
+
+def compile_jobs() -> int:
+    """How many stages a batch compiles at once; 0 leaves it to the native compiler, one per hardware thread."""
+    value = os.environ.get("VERNON_DSL_COMPILE_JOBS", "").strip()
+    if not value:
+        return 0
+    try:
+        jobs = int(value)
+    except ValueError:
+        jobs = 0
+    if jobs <= 0:
+        raise ProgramCompileError(f"VERNON_DSL_COMPILE_JOBS must be a positive integer, not {value!r}")
+    return jobs
+
+
+def _remember(key: str, value: T) -> T:
     with _lock:
         _memory[key] = value
         while len(_memory) > _MEMORY_LIMIT:
@@ -77,90 +150,22 @@ def clear_memory() -> None:
         _memory.clear()
 
 
-def compile_or_load(compiler: Any, native_target: Any, key: str, compile_result: Callable[[], Any]) -> Any:
-    """The native result of the stage `key`: loaded from the directory when an earlier compile stored it, else
-    compiled by `compile_result` and stored."""
-    directory = _directory()
-    path = None if directory is None else directory / key[:2] / key
-    if path is not None:
-        stored = _read(path)
-        if stored is not None:
-            reflection, artifacts = stored
-            loaded = compiler.load_compiled_result(native_target, reflection, artifacts)
-            if bool(loaded.ok):
-                return loaded
-    result = compile_result()
-    if path is not None and bool(result.ok):
-        _write(path, str(result.reflection), [(str(name), bytes(data)) for name, data in result.artifacts])
-    return result
-
-
-def _directory() -> Path | None:
-    configured = os.environ.get("VERNON_DSL_STAGE_CACHE")
-    if configured is not None and configured.strip().lower() in _OFF:
+def _load(compiler: Any, native_target: Any, path: Path) -> Any | None:
+    stored = _read(path)
+    if stored is None:
         return None
-    root = Path(configured) if configured else _default_root()
-    package, identity = _native_build()
-    directory = root / identity
-    if directory not in _pruned:
-        _pruned.add(directory)
-        _prune(root, directory, package)
-    return directory
-
-
-def _default_root() -> Path:
-    if sys.platform == "win32":
-        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-    elif sys.platform == "darwin":
-        base = Path.home() / "Library" / "Caches"
-    else:
-        base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-    return base / "vernon_dsl" / "stages"
-
-
-@functools.lru_cache(maxsize=1)
-def _native_build() -> tuple[str, str]:
-    """The package directory and an identity of its native libraries, which a rebuild changes."""
-    package = Path(__file__).resolve().parent.parent
-    files = []
-    for path in sorted(package.iterdir()):
-        if path.is_file() and _NATIVE_SUFFIXES.intersection(path.suffixes):
-            status = path.stat()
-            files.append([path.name, status.st_size, status.st_mtime_ns])
-    identity = canonical_json(
-        {"compiler_contract": COMPILER_CONTRACT_VERSION, "program": PROGRAM_VERSION, "native": files}
-    )
-    return str(package), hashlib.sha256(identity.encode()).hexdigest()[:32]
-
-
-def _prune(root: Path, current: Path, package: str) -> None:
-    """Records `current` as the build of `package` and removes the directories of its earlier builds."""
-    try:
-        current.mkdir(parents=True, exist_ok=True)
-        (current / "build.json").write_text(json.dumps({"package": package}))
-        siblings = [path for path in root.iterdir() if path.is_dir() and path != current]
-    except OSError:
-        return
-    for sibling in siblings:
-        try:
-            owner = json.loads((sibling / "build.json").read_text()).get("package")
-        except (OSError, ValueError, AttributeError):
-            continue
-        if owner == package:
-            shutil.rmtree(sibling, ignore_errors=True)
+    reflection, artifacts = stored
+    loaded = compiler.load_compiled_result(native_target, reflection, artifacts)
+    return loaded if bool(loaded.ok) else None
 
 
 def _read(path: Path) -> tuple[str, list[tuple[str, bytes]]] | None:
-    try:
-        data = path.read_bytes()
-    except OSError:
+    data = _compile_cache.read_entry(path, _MAGIC)
+    if data is None:
         return None
     try:
-        if not data.startswith(_MAGIC):
-            return None
-        offset = len(_MAGIC)
-        header_size = int.from_bytes(data[offset : offset + 8], "little")
-        offset += 8
+        header_size = int.from_bytes(data[:8], "little")
+        offset = 8
         header = json.loads(data[offset : offset + header_size])
         offset += header_size
         artifacts = []
@@ -177,21 +182,6 @@ def _read(path: Path) -> tuple[str, list[tuple[str, bytes]]] | None:
 def _write(path: Path, reflection: str, artifacts: list[tuple[str, bytes]]) -> None:
     header = json.dumps({"reflection": reflection, "artifacts": [[name, len(data)] for name, data in artifacts]})
     encoded = header.encode()
-    # Another process may store the same stage at once; each writes its own file and the last rename wins.
-    temporary = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    try:
-        # A newer build's process may have pruned this build's directory; recreating it without `build.json` would
-        # leave a directory no prune removes.
-        path.parent.mkdir(exist_ok=True)
-        with temporary.open("wb") as file:
-            file.write(_MAGIC)
-            file.write(len(encoded).to_bytes(8, "little"))
-            file.write(encoded)
-            for _, data in artifacts:
-                file.write(data)
-        os.replace(temporary, path)
-    except OSError:
-        try:
-            temporary.unlink()
-        except OSError:
-            pass
+    _compile_cache.write_entry(
+        path, _MAGIC, [len(encoded).to_bytes(8, "little"), encoded, *(data for _, data in artifacts)]
+    )

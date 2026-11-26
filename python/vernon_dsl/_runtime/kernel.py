@@ -22,8 +22,7 @@ from ..compiler import Compiler, FrontendCompileRequest, FrontendCompileResult
 from ..frontend.model import ConcreteType
 from ..frontend.runtime_types import resolved_annotations, resolved_leaf_annotations
 from ..host_values import pack_host_value
-from ..language.ast_utils import clone_tree
-from ..operation_graph import DeviceGrid
+from ..source_files import parsed_source
 from ..types import Specialization, SpecializationAssignment, TypeExpr, _Scalar, i32, specialization_key, u32
 from .session import (
     _active_invocation,
@@ -52,8 +51,6 @@ class _LoweredKernel:
     """Source + annotations compiled to MLIR. No target, no runtime tensors."""
 
     frontend: FrontendCompileResult
-    function: ast.FunctionDef
-    source: ast.FunctionDef
     builtins: tuple[str, ...]
 
 
@@ -229,20 +226,6 @@ class Kernel:
             annotation = annotation.slice.elts[0] if isinstance(annotation.slice, ast.Tuple) else annotation.slice
         return isinstance(annotation, ast.Subscript) and cls._annotation_name(annotation.value) == "Tensor"
 
-    @staticmethod
-    def _typed_entry(lowered: _LoweredKernel) -> Any:
-        entry = next(
-            (
-                function
-                for function in lowered.frontend.typed_functions
-                if function.source.name == lowered.function.name
-            ),
-            None,
-        )
-        if entry is None:
-            raise RuntimeError("compiled kernel has no typed entry function")
-        return entry
-
     @classmethod
     def _parameter_names(cls, lowered: _LoweredKernel) -> tuple[str, ...]:
         """Launch parameters of the specialized entry, with each params parameter expanded to its dotted leaves.
@@ -250,16 +233,12 @@ class Kernel:
         `When` parameters disabled by the key are absent.
         """
         return tuple(
-            parameter.name
-            for parameter in cls._typed_entry(lowered).parameters
-            if parameter.name not in lowered.builtins
+            parameter.name for parameter in lowered.frontend.entry.parameters if parameter.name not in lowered.builtins
         )
 
     def _launch_leaves(self, lowered: _LoweredKernel, arguments: tuple[Any, ...]) -> list[tuple[str, Any]]:
         """Pairs positional source arguments with the entry's launch parameters, expanding params."""
-        source_parameters = [
-            argument.arg for argument in lowered.function.args.args if argument.arg not in lowered.builtins
-        ]
+        source_parameters = [name for name in lowered.frontend.entry.arguments if name not in lowered.builtins]
         if len(arguments) != len(source_parameters):
             raise TypeError(f"{self._entry} expects {len(source_parameters)} launch arguments")
         annotations = resolved_annotations(self._function, lowered.frontend.request.specializations)
@@ -269,33 +248,43 @@ class Kernel:
             for leaf, _, leaf_value in params_leaf_items(name, annotations.get(name), value)
         ]
 
-    def _device_grid(self, lowered: _LoweredKernel, leaves: list[tuple[str, Any]], counts: Any) -> DeviceGrid:
-        """The device grid of a call passing `counts` as `grid=`. Every parameter they are bound to reads a u32 (3,)
-        TensorView, so the call writes no buffer its dispatch reads its counts from."""
-        typed = {parameter.name: parameter.type for parameter in self._typed_entry(lowered).parameters}
-        bound = [name for name, value in leaves if value is counts]
-        if not bound:
-            raise TypeError("a grid of device workgroup counts must be one of the kernel's arguments")
-        for name in bound:
-            view = typed[name]
-            element = view.arguments[0] if view.kind == "tensor_view" else None
-            if not (
+    def _check_device_counts(self, lowered: _LoweredKernel, leaves: list[tuple[str, Any]], counts: Any) -> None:
+        """Checks the `grid=` of a call whose dispatch reads its workgroup counts on the device: three u32 of a
+        buffer the call does not write, which its kernel need not take."""
+        if isinstance(counts, (TensorStorage, TensorView)):
+            three_u32 = counts.dtype == np.uint32 and tuple(counts.shape) == (3,)
+        else:
+            logical = counts.logical
+            element = logical.arguments[0] if logical is not None and logical.kind == "tensor_view" else None
+            three_u32 = (
                 isinstance(element, ConcreteType)
                 and element.kind == "scalar"
                 and element.name == "u32"
-                and tuple(view.arguments[1]) == (3,)  # type: ignore[arg-type]
-            ):
-                raise TypeError(f"device workgroup counts {name!r} must be a TensorView[u32, (3,), read]")
-            if view.arguments[2] != "read":
-                raise TypeError(f"device workgroup counts {name!r} are read-only for the call they size")
-        return DeviceGrid(bound[0])
+                and tuple(logical.arguments[1]) == (3,)  # type: ignore[union-attr]
+            )
+        if not three_u32:
+            raise TypeError("device workgroup counts must be three u32: a u32 (3,) TensorStorage or TensorView")
+
+        def root(value: Any) -> Any:
+            return value._owner if isinstance(value, TensorView) else value
+
+        access = {parameter.name: parameter.access.value for parameter in lowered.frontend.entry.parameters}
+        written = [
+            name
+            for name, value in leaves
+            if access.get(name) in {"write", "read_write"} and root(value) is root(counts)
+        ]
+        if written:
+            raise TypeError(
+                f"{self._entry} writes {written[0]!r}, the buffer its dispatch reads its device workgroup counts from"
+            )
 
     def _normalize_arguments(
         self,
         lowered: _LoweredKernel,
         arguments: tuple[Any, ...],
     ) -> tuple[list[str], tuple[Any, ...]]:
-        typed_parameters = {parameter.name: parameter for parameter in self._typed_entry(lowered).parameters}
+        typed_parameters = {parameter.name: parameter for parameter in lowered.frontend.entry.parameters}
         user_parameters: list[str] = []
         normalized: list[Any] = []
         for name, value in self._launch_leaves(lowered, arguments):
@@ -311,13 +300,7 @@ class Kernel:
         user_parameters: list[str],
         arguments: tuple[Any, ...],
     ) -> None:
-        entry = next(
-            (function for function in frontend.typed_functions if function.source.name == self._entry),
-            None,
-        )
-        if entry is None:
-            raise RuntimeError("compiled kernel has no typed entry function")
-        typed_parameters = {parameter.name: parameter for parameter in entry.parameters}
+        typed_parameters = {parameter.name: parameter for parameter in frontend.entry.parameters}
         access_compatibility = {
             "read": {"read", "read_write"},
             "write": {"write", "read_write"},
@@ -469,22 +452,18 @@ class Kernel:
         *,
         autodiff_planning_policy: str | None = None,
     ) -> _LoweredKernel:
-        source = self._file.read_text(encoding="utf-8")
-        tree = ast.parse(source, filename=str(self._file))
+        source = parsed_source(self._file)
         function = next(
-            (node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == self._entry),
+            (node for node in source.tree.body if isinstance(node, ast.FunctionDef) and node.name == self._entry),
             None,
         )
         if function is None:
             raise RuntimeError("kernel functions must be top-level definitions in files")
         builtins = self._builtin_parameters(function)
-        loaded_names = {
-            node.id for node in ast.walk(tree) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
-        }
         constants = tuple(
             (name, value)
             for name, value in self._globals.items()
-            if name in loaded_names and isinstance(value, (int, float, bool))
+            if name in source.loaded_names and isinstance(value, (int, float, bool))
         )
         request = FrontendCompileRequest(
             self._file,
@@ -494,16 +473,7 @@ class Kernel:
             workgroup_size=self._workgroup_extent(specializations),
             autodiff_planning_policy=autodiff_planning_policy,
         )
-        frontend = Compiler().compile_request(request)
-        # The frontend cache shares its result, so the kernel works on its own copy.
-        specialized_function = clone_tree(
-            next(
-                node
-                for node in frontend.specialized_module.body
-                if isinstance(node, ast.FunctionDef) and node.name == self._entry
-            )
-        )
-        return _LoweredKernel(frontend, specialized_function, function, builtins)
+        return _LoweredKernel(Compiler().compile_request(request), builtins)
 
     def _resolved_annotations(
         self,
@@ -563,7 +533,7 @@ class Kernel:
         if target is None:
             raise RuntimeError(f"unsupported kernel architecture {state.arch.name!r}")
         frontend = lowered.frontend
-        entry = self._typed_entry(lowered)
+        entry = frontend.entry
         if entry.storage_activity is None:
             raise RuntimeError("compiled kernel has no typed storage activity")
         annotations = self._resolved_annotations(key_assignments)
@@ -615,7 +585,7 @@ class Kernel:
         lowered = self._lower(key_assignments)
         user_parameters, normalized = self._normalize_arguments(lowered, arguments)
         self._validate_tensor_view_arguments(lowered.frontend, user_parameters, normalized)
-        entry = self._typed_entry(lowered)
+        entry = lowered.frontend.entry
         writable = entry.storage_activity.writable_roots if entry.storage_activity is not None else frozenset()
         if grid is None:
             writable_shapes = {
@@ -661,10 +631,8 @@ class Kernel:
         deployment = compiled.specialization.deployment
         compute = state.arch in {cpu, cuda}
         stages = deployment.compiled_stages if state.arch == cpu else deployment.device_stages
-        source_parameters = tuple(
-            argument.arg for argument in lowered.function.args.args if argument.arg not in lowered.builtins
-        )
-        typed = {parameter.name: parameter.type.kind for parameter in self._typed_entry(lowered).parameters}
+        source_parameters = tuple(name for name in lowered.frontend.entry.arguments if name not in lowered.builtins)
+        typed = {parameter.name: parameter.type.kind for parameter in lowered.frontend.entry.parameters}
         # A params group flattens into leaves the typed entry names instead, so it has no kind here and stays unlinked.
         kinds = [{"tensor_view": "buffer", "scalar": "scalar"}.get(typed.get(name, "")) for name in source_parameters]
         eligible = self._parameter_names(lowered) == source_parameters and None not in kinds
@@ -715,7 +683,7 @@ class Kernel:
     ) -> None:
         if isinstance(grid, (TensorStorage, TensorView)):
             lowered = self._lower(specialization_key(specializations))
-            self._device_grid(lowered, self._launch_leaves(lowered, arguments), grid)
+            self._check_device_counts(lowered, self._launch_leaves(lowered, arguments), grid)
             # The record a linked call fills holds host grid slots, so an eager call reads its counts back.
             counts = np.asarray(grid.to_numpy()).reshape(-1)
             if not counts.all():

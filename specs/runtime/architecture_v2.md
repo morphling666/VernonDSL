@@ -699,6 +699,21 @@ index allows before publication.
   takes the call's host bytes again, and keeps its id, which keys the HAL
   device's recording (section 16.3), so a steady frame plans, validates and
   records nothing.
+- **A dispatch is planned once per argument words.** Planning a compute
+  node (adapting each argument to its Stage parameter, then the device
+  validating the invocation and resolving its bindings) costs O(parameters²)
+  host work, about 29 µs for a 40-parameter dispatch on Vulkan and D3D12,
+  which dominated a step of a few hundred dispatches. Each compute node
+  keeps the plan of its last call, with the device's launch of it and the
+  words that launch adds to the recording key, and a call reuses it when its
+  key matches: every argument's bytes with the extents, strides and host
+  bytes it points to (so a pointer the plan holds points to the call's own
+  memory), each grid scalar, and the reference and extents of each internal
+  buffer or attachment the node reads, which move when a call outgrows them
+  or binds another RenderPass. A dispatch with a host argument over 256
+  bytes is planned every call. The pass name of a diagnostic is built only
+  on failure. A Vernon continuum step of 23,040 points went from 90 to
+  23 ms on Vulkan and 93 to 24 ms on D3D12 (CUDA 22 ms).
 - **Adjacent passes share a render scope.** A submission plans every pass
   before it begins a scope, since a scope names the images all its passes
   sample when it begins; then `GraphicsScopeMaterializer` fuses a pass whose
@@ -1055,7 +1070,7 @@ RuntimeCore and the Core device are deleted.
   - Vulkan samples isotropically, so anisotropy above 1 is unsupported
     there; OpenGL ignores it.
 - **Phase 4 devices.** The DirectX 12 device (`hal/d3d12/`) and the Metal
-  device (`hal/metal/`, Apple builds with `VERNON_ENABLE_METAL_RUNTIME`) run
+  device (`hal/metal/`, Apple builds that include Metal) run
   compute and graphics from C++ and Python sessions; `runtime/design.md`
   records each one's backend decisions.
 - **`VernonHal.h`** (`hal/capi.cpp`, `hal/resources.h`):

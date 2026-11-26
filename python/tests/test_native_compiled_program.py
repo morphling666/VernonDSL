@@ -470,18 +470,32 @@ class CompiledProgramTests(unittest.TestCase):
         del program
         gc.collect()
 
-    def test_cpu_profile_batch_compilation_preserves_order_and_options(self) -> None:
-        programs = native._compile_cpu_program_results(
-            [CPU_MODULE, CPU_MODULE],
-            {"processor": "generic"},
-        )
-        self.assertEqual(len(programs), 2)
-        for program in programs:
-            self.assertTrue(program.ok, program.diagnostics)
-            self.assertTrue(program.has_cpu_entry("increment"))
-            self.assertEqual(json.loads(program.reflection)["target"]["options"]["processor"], "generic")
+    def test_cpu_batch_compilation_preserves_order_and_options(self) -> None:
+        for jobs in (0, 1, 2):
+            with self.subTest(jobs=jobs):
+                programs = native._compile_program_results(
+                    [(CPU_MODULE, ""), (CPU_MODULE, "")], native.Target.CPU, {"processor": "generic"}, jobs
+                )
+                self.assertEqual(len(programs), 2)
+                for program in programs:
+                    self.assertTrue(program.ok, program.diagnostics)
+                    self.assertTrue(program.has_cpu_entry("increment"))
+                    self.assertEqual(json.loads(program.reflection)["target"]["options"]["processor"], "generic")
+                    self.assertGreater(program.seconds, 0.0)
         with self.assertRaisesRegex(ValueError, "unknown option 'version'"):
-            native._compile_cpu_program_results([CPU_MODULE], {"version": "450"})
+            native._compile_program_results([(CPU_MODULE, "")], native.Target.CPU, {"version": "450"})
+        self.assertEqual(native._compile_program_results([], native.Target.CPU), [])
+
+    def test_batch_compilation_matches_one_compile_per_module(self) -> None:
+        modules = [MULTI_ENTRY_MODULE, CPU_TUPLE_MODULE, MULTI_ENTRY_MODULE]
+        batch = native._compile_program_results([(module, "") for module in modules], native.Target.VULKAN, {}, 3)
+        for module, program in zip(modules, batch, strict=True):
+            single = native.Compiler().compile_program_result(module, native.Target.VULKAN)
+            self.assertTrue(program.ok, program.diagnostics)
+            self.assertEqual(program.reflection, single.reflection)
+            self.assertEqual(program.artifacts, single.artifacts)
+        failed = native._compile_program_results([("module {", "")], native.Target.VULKAN)
+        self.assertFalse(failed[0].ok)
 
     def test_cpu_dynamic_tensor_view_reflection(self) -> None:
         program = native.Compiler().compile_program_result(DYNAMIC_CPU_MODULE, native.Target.CPU)

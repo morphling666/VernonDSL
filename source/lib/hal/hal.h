@@ -63,6 +63,8 @@ struct ComputeGrid {
     uint8_t scalarBytes[3]{};
     bool scalarSigned[3]{};
     bool linearized{};
+    // The entry of the pass's parameter tables, after its Stage parameters, of the Value whose three u32 the device
+    // reads its workgroup counts from, or UINT32_MAX for counts from the host.
     uint32_t device{UINT32_MAX};
 };
 
@@ -109,12 +111,13 @@ struct InternalExtent {
 };
 
 // Where a pass reads its inputs in the submitted record: one VernonProgramArgument per Stage parameter, in Stage
-// parameter order, then for a graphics pass a `const VernonRenderPass *`, a VernonDrawCommand, a VernonDynamicState,
-// a VernonScheduleDrawStream and a `const VernonSchedulePassTable *`, whose offsets a compute pass leaves UINT64_MAX.
-// A parameter that reads an internal buffer has the offset UINT64_MAX and its buffer in `internals`, which is empty
-// or has one entry per parameter. A parameter that reads an attachment of an earlier pass's RenderPass (a color or
-// depth output a later pass samples or a dispatch rewrites) has the offset UINT64_MAX and its attachment in
-// `attachments`, which is empty or has one entry per parameter.
+// parameter order, and for a compute pass with device workgroup counts one more for the Value of its counts
+// (ComputeGrid::device), which binds to no Stage parameter; then for a graphics pass a `const VernonRenderPass *`, a
+// VernonDrawCommand, a VernonDynamicState, a VernonScheduleDrawStream and a `const VernonSchedulePassTable *`, whose
+// offsets a compute pass leaves UINT64_MAX. A parameter that reads an internal buffer has the offset UINT64_MAX and its
+// buffer in `internals`, which is empty or has one entry per parameter. A parameter that reads an attachment of an
+// earlier pass's RenderPass (a color or depth output a later pass samples or a dispatch rewrites) has the offset
+// UINT64_MAX and its attachment in `attachments`, which is empty or has one entry per parameter.
 struct AttachmentRead {
     // The record offset of the RenderPass slot, or UINT64_MAX for a parameter that reads no attachment.
     uint64_t renderPass{UINT64_MAX};

@@ -994,13 +994,13 @@ class TensorViewFrontendTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "tensor_view.py"
             path.write_text(self.SOURCE, encoding="utf-8")
-            result = Compiler().compile_request(FrontendCompileRequest(path, "copy"))
+            result = Compiler().analyze_request(FrontendCompileRequest(path, "copy"))
         parameters = typed_model_data(result.typed_functions)[0]["parameters"]
         self.assertEqual(
             parameters[0]["type"],
             '!vernon.tensor_view<f32, [-1], "write", "device">',
         )
-        self.assertEqual(result.typed_functions[0].parameters[0].type.arguments[1], ("?",))
+        self.assertEqual(result.result.entry.parameters[0].type.arguments[1], ("?",))
         self.assertNotIn("storage", parameters[0])
         self.assertEqual(parameters[1]["access"], "read")
 

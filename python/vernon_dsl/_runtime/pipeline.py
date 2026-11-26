@@ -63,13 +63,7 @@ def _fragment_output_count(stages: tuple[Any, ...], frontends: tuple[Any, ...]) 
     for stage, frontend in zip(stages, frontends, strict=True):
         if stage.kind != "fragment":
             continue
-        entry = next(
-            (function for function in frontend.typed_functions if function.source.name == stage.function.__name__),
-            None,
-        )
-        if entry is None:
-            raise RuntimeError(f"compiled graphics stage {stage.function.__name__!r} has no typed entry")
-        result = entry.result_type
+        result = frontend.entry.result_type
         if result is None or result.kind == "void":
             return 0
         if result.kind == "struct":
@@ -173,10 +167,7 @@ class Pipeline:
         # A stage plans an implicit sampler for each sampled texture it leaves unread, so the combined image-sampler
         # binding has one; when another stage reads that texture, that stage pairs it instead, so this one is
         # recompiled without it.
-        typed_entries = [
-            next(typed for typed in frontend.typed_functions if typed.symbol == frontend.request.entry)
-            for frontend in result
-        ]
+        typed_entries = [frontend.entry for frontend in result]
         read = [read_sampled_textures(typed) for typed in typed_entries]
         for index, typed in enumerate(typed_entries):
             read_elsewhere = frozenset().union(*(textures for other, textures in enumerate(read) if other != index))
@@ -201,15 +192,8 @@ class Pipeline:
     def _stage_parameters(stage: Any, frontend: Any) -> tuple[Any, ...]:
         """The typed parameters a stage takes from the pipeline's arguments, without builtins, implicit values
         and fragment varyings."""
-        function = stage.function
-        entry = next(
-            (typed for typed in frontend.typed_functions if typed.source.name == function.__name__),
-            None,
-        )
-        if entry is None:
-            raise RuntimeError(f"compiled graphics stage {function.__name__!r} has no typed entry")
         parameters = []
-        for parameter in entry.parameters:
+        for parameter in frontend.entry.parameters:
             interface = {item.kind for item in parameter.interface}
             if parameter.builtin is not None or "implicit" in interface:
                 continue
