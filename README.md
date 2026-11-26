@@ -465,7 +465,7 @@ More examples and their third-party attributions are documented in
 
 ## Future roadmap
 
-Current work is tracked in [`specs/roadmap.md`](specs/roadmap.md). Immediate
+Current work is tracked in [`plans/roadmap.md`](plans/roadmap.md). Immediate
 priorities are contract-driven cross-backend language coverage, the remaining
 language-v4 acceptance gates, bounded GPU tape replay, and release validation.
 
@@ -481,8 +481,8 @@ Related design and release documents:
 - [Program execution manifest](specs/program/execution_manifest.md)
 - [Autodiff contract](specs/autodiff/contract.md)
 - [Runtime design](specs/runtime/design.md)
-- [Project roadmap](https://github.com/morphling666/VernonDSL/blob/master/specs/roadmap.md)
-- [Language v4 roadmap](https://github.com/morphling666/VernonDSL/blob/master/specs/language/future_language_roadmap.md)
+- [Project roadmap](https://github.com/morphling666/VernonDSL/blob/master/plans/roadmap.md)
+- [Language v4 roadmap](https://github.com/morphling666/VernonDSL/blob/master/plans/language_v4.md)
 - [Release readiness](https://github.com/morphling666/VernonDSL/blob/master/RELEASE_READINESS.md)
 
 ## License

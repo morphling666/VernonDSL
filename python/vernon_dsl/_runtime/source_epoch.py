@@ -1,4 +1,4 @@
-"""Process-wide source epoch (specs/performance.md section 3.1).
+"""Process-wide source epoch (specs/runtime/cpu_execution.md section 1).
 
 A call compares one integer instead of checking files. A watcher thread polls the watched sources and bumps the epoch
 when one changes; `VERNON_DSL_WATCH_SOURCES=0` disables it, as in a release, where the epoch only moves on `bump`.

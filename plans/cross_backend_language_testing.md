@@ -38,7 +38,7 @@ Backend artifacts remain target-specific, but fixture registration, manifest loo
 - [x] Create a feature inventory from:
   - `specs/language/contract.md`
   - `specs/language/tensor_view.md`
-  - `specs/language/future_language_roadmap.md`
+  - `plans/language_v4.md`
   - `python/vernon_dsl/shader_contracts.py`
 - [x] Give every supported language feature and region a stable test ID.
 - [x] Record for every test ID:
@@ -132,15 +132,15 @@ Backend artifacts remain target-specific, but fixture registration, manifest loo
 ## Phase 5: Existing suite migration
 
 - [x] Parameterize `source/tests/runtime/runtime_gpu_autodiff_test.cpp`.
-- [ ] Parameterize `source/tests/runtime/runtime_module_graphics_program_c_api_test.cpp`.
-- [ ] Migrate `python/tests/test_kernel_runtime.py` to the shared Python backend matrix.
-- [ ] Migrate `python/tests/test_module_graphics_controls.py` to the shared Python backend matrix.
+- [x] Parameterize `source/tests/runtime/runtime_module_graphics_program_c_api_test.cpp`.
+- [x] Migrate `python/tests/test_kernel_runtime.py` to the shared Python backend matrix.
+- [x] Migrate `python/tests/test_module_graphics_controls.py` to the shared Python backend matrix.
 - [ ] Remove duplicated Metal/Vulkan semantic test methods.
 - [ ] Remove duplicated hardcoded backend lists.
-- [ ] Keep Vulkan native interop tests backend-specific.
-- [ ] Keep Metal argument-buffer ABI tests backend-specific.
-- [ ] Keep DirectX 12 native state/interop tests backend-specific.
-- [ ] Keep OpenGL/OpenGL ES callback and API-version tests backend-specific.
+- [x] Keep Vulkan native interop tests backend-specific.
+- [x] Keep Metal argument-buffer ABI tests backend-specific.
+- [x] Keep DirectX 12 native state/interop tests backend-specific.
+- [x] Keep OpenGL/OpenGL ES callback and API-version tests backend-specific.
 
 ## Phase 6: CI and release gates
 

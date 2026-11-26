@@ -54,7 +54,7 @@ pinned.
 
 ## Compiler and scheduler changes since the first slice
 
-The causes are `specs/performance.md` sections 3.2 and 4.1 to 4.3; this is
+The causes are `specs/runtime/cpu_execution.md` section 2 and `specs/compiler/cpu_codegen.md` sections 1 to 3; this is
 what each changed.
 
 - **Lane loop outlined with `noalias` buffers, host-CPU JIT.** With these,
@@ -186,10 +186,10 @@ numba and numpy.
   reuse across calls, which pinning recovers.
 - **`nearest_segment`.** Faster than numba at 32 threads and even on one.
   LLVM still does not vectorize its lane loop, whose trip count varies per
-  lane; the SIMT-to-SIMD pass of `specs/performance.md` section 4.1
+  lane; the SIMT-to-SIMD pass of `proposals/performance.md` section 4.1
   vectorizes such loops under masks.
 - **Wake cost.** Workers sleep on a condition variable, so waking them costs
-  about 35 µs. A measured chunk size (`specs/performance.md` section 3.2)
+  about 35 µs. A measured chunk size (`specs/runtime/cpu_execution.md` section 2)
   replaces the fixed setting.
 - **Coverage.** Kernels with Struct, Tensor-by-value or texture arguments,
   results, or `grid=None` still run as Programs, as does a lone kernel with

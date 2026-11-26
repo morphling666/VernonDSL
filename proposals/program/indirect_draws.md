@@ -1,7 +1,13 @@
 # Indirect draws
 
-Status: proposed. Extends [`recorded_draws.md`](recorded_draws.md) section 10
+Status: proposed. Extends [`../../specs/program/recorded_draws.md`](../../specs/program/recorded_draws.md) section 10
 ("GPU-produced draws") into a design; amends its sections 7, 9 and 11.
+Device draw streams, which a compute Node may write and the HAL issues as
+native multi-draw and counted indirect draws, are implemented
+([`../../specs/runtime/architecture_v2.md`](../../specs/runtime/architecture_v2.md)
+sections 11 and 16.2). Not built: the `draw_index` builtin, the
+`vd.DrawIndirect`/`vd.DrawIndexedIndirect` types and the recording commands
+below.
 
 A renderer that draws each object with its own draw pays a per-draw cost on
 the CPU, in the driver and on the GPU: the Editor's 1000 boxes take 4000
@@ -17,7 +23,7 @@ draws (GPU culling) without a CPU round trip.
   vd.builtin("draw_index")]`: the ordinal of the draw within the
   multi-draw command that issued it, 0 for a direct draw.
 - Per-draw data comes from TensorView tables indexed by `draw_index`
-  ([`graphics_storage_reads.md`](graphics_storage_reads.md)). A table row
+  ([`../../specs/program/graphics_storage_reads.md`](../../specs/program/graphics_storage_reads.md)). A table row
   usually holds an object index into an instance table, so one argument
   record can draw many instances that read their row through
   `draw_index` and `instance_index`.
@@ -47,8 +53,10 @@ draws (GPU culling) without a CPU round trip.
   endpoint, the draw uses `min(count, draw_count)` records; the records from
   the count up to `draw_count` must have `instance_count` 0, so backends
   that cannot read the count draw them as empty draws (section 3).
-- The record offset and `draw_count` are payload: `SetCommand` replaces them
-  without a plan rebuild.
+- The record offset and `draw_count` are payload. The table's revision rule
+  (`recorded_draws.md` section 7) gains them: while a caller keeps one
+  revision, an indirect draw's offset and `draw_count` may change with the
+  host stream records and counts, and the call does not replan.
 - Validation (`recorded_draws.md` section 7) checks that the endpoint holds
   at least `offset + draw_count` records and the count endpoint one `u32`.
   Record contents are device data and are not validated; an out-of-range
@@ -109,6 +117,6 @@ Run on every backend with graphics support:
    the draw is ordered after it and draws only the counted records.
 3. Records past the count with `instance_count` 0 draw nothing on backends
    without count support.
-4. Changing the record offset or `draw_count` through `SetCommand` rebuilds
-   no plan.
+4. A table kept at one revision draws a changed record offset or
+   `draw_count` in the next call without replanning.
 5. Every diagnostic in section 4 is produced with its code, phase and path.

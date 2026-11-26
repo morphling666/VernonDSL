@@ -1,6 +1,6 @@
 # Graphics storage reads
 
-Status: accepted, `program = 1` additive extension.
+Status: implemented, a `program = 1` additive extension.
 
 Vertex and fragment stages may declare device `TensorView` parameters and read
 them with ordinary TensorView indexing. This is the contract behind

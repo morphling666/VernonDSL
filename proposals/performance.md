@@ -1,9 +1,9 @@
 # Performance: compiled launches, compiled frames, SIMD kernels
 
-Status: accepted future design. It covers compute and graphics, the
+Status: accepted. It covers compute and graphics, the
 runtime first and the compiler second. The runtime architecture is
-[`runtime/architecture_v2.md`](runtime/architecture_v2.md); section 3 here
-holds only the two runtime details it refers to. Sections 4 to 6 are the
+[`../specs/runtime/architecture_v2.md`](../specs/runtime/architecture_v2.md); section 3
+points to the runtime details it builds on. Sections 4 to 6 are the
 compiler and the engine. The engine-side scene work is Vernon
 `specs/render/gpu_scene.md`. Measurements:
 [`reports/benchmarks/numba_comparison.md`](../reports/benchmarks/numba_comparison.md),
@@ -26,15 +26,27 @@ changes every frame or every call is structure.
 
 | Workload | Today | Target |
 |---|---|---|
-| warm CPU launch from Python (`launch_64`) | 600 µs | under 5 µs; under 1 µs from Host code and AOT |
-| `axpy`, 8M f64, CPU, 32 threads | 24.8 ms (numba 6.1) | memory bandwidth, at most numba |
-| `relief`, CPU, 32 threads | 29.0 ms (numba 2.06) | faster than numba |
-| `axpy`, CUDA, resident | 5.37 ms (numba 0.24) | memory bandwidth, at most numba |
-| warm CUDA launch | 1.39 ms (numba 0.022) | under 10 µs |
+| warm CPU launch from Python (`launch_64`) | 3 µs linked (600 µs before v2) | under 5 µs; under 1 µs from Host code and AOT |
+| `axpy`, 8M f64, CPU, 32 threads | 7.96 ms linked (numba 6.07; 24.8 before v2) | memory bandwidth, at most numba |
+| `relief`, CPU, 32 threads | 2.98 ms linked (numba 2.11; 29.0 before v2) | faster than numba |
+| `axpy`, CUDA, resident | 0.229 ms linked (numba 0.242; 5.37 before v2) | met; the floor for later work |
+| warm CUDA launch (`launch_64`) | 0.012 ms linked (numba 0.026; 1.39 before v2) | met; the floor for later work |
+
+Today's numbers are the "After step 5" results of
+[`../reports/benchmarks/linked_schedules_cpu.md`](../reports/benchmarks/linked_schedules_cpu.md)
+and [`../reports/benchmarks/linked_schedules_cuda.md`](../reports/benchmarks/linked_schedules_cuda.md).
+What remains of this proposal is the CPU kernel quality of section 4 and the
+graphics rows.
 | `PlanetWalker --walk`, 1280×720 | 1.40 ms of CPU per frame, GPU-bound (36.8 ms frame, CPU-bound, before v2) | under 2 ms of CPU per frame; GPU-bound |
 | `PlanetWalker`, standing | 0.77 ms of CPU per frame, GPU-bound (15.2 ms frame before v2) | under 1 ms of CPU per frame |
 
 ## 2. Where the time goes
+
+Measured before the linked-schedule runtime, which removed the launch,
+staging, submission and graphics costs below. Of the CPU code costs, chunk
+entries and host-CPU targets have landed
+([`../specs/compiler/cpu_codegen.md`](../specs/compiler/cpu_codegen.md));
+SIMD across invocations remains.
 
 - **Compute launch.** Python revalidates the kernel's sources on every call
   (reads and SHA-256-hashes each dependency, twice), evaluates annotations
@@ -57,59 +69,12 @@ changes every frame or every call is structure.
 
 ## 3. Runtime
 
-[`runtime/architecture_v2.md`](runtime/architecture_v2.md) is the runtime:
+[`../specs/runtime/architecture_v2.md`](../specs/runtime/architecture_v2.md) is the runtime:
 schedule fragments the compiler emits per Program and the runtime links per
 graph, a HAL, recordings that do not depend on shapes, calls that write
 changed bytes and submit, buffers with one home, in-place outputs, and
-draws as data. Two details it refers to are here.
-
-### 3.1 Source epoch
-
-The frontend checks a kernel's sources against a process-wide source epoch,
-so a call compares one integer. In development a file watcher bumps the
-epoch when a dependency changes, and the next call revalidates; in a
-release the epoch never changes. Per-call `stat` was rejected: it costs
-microseconds per dependency. Annotations are resolved once per
-specialization.
-
-### 3.2 CPU execution
-
-Workers are persistent. A kernel with a chunk entry (section 4.1) runs as
-spans of whole workgroups, one call of the chunk entry per span with the
-argument record's address; any other kernel runs one range per workgroup.
-A runner takes whole workgroups: splitting one across threads runs the
-barrier-phase protocol, which costs more than the work of small launches.
-The CPU device gives each runner at least
-`VERNON_CPU_INVOCATIONS_PER_RUNNER` invocations, 4096 by default, until a
-per-machine measurement of the cost of waking a worker replaces it.
-
-- **Claims.** Runners claim spans of about an eighth of a runner's share
-  as they finish the last, because a kernel whose cost varies per lane
-  (`nearest_segment`) leaves a static partition unbalanced. The calling
-  thread is one of the runners.
-- **Exclusive workgroups.** A workgroup whose lanes all run on one runner
-  touches its workgroup and lane-private arenas from that thread only, so
-  they take no locks; a kernel with barriers resumes each lane's coroutine
-  from a handle slot the workgroup state holds, with no runtime call. A
-  runner keeps one workgroup state for the groups it claims, whose arenas
-  keep their sites and zero only the bytes they allocated before the next
-  group, where a fresh state would allocate and zero a 128 KiB arena per
-  group. A thread keeps the states of its 4 most recent workgroup volumes
-  across launches, so kernels that alternate volumes reuse them too.
-- **No spinning.** Idle workers sleep rather than poll for the next
-  launch: a polling thread takes issue slots from its SMT sibling, which
-  is still running the launch's last spans.
-- **Pinned workers, opt-in.** With `VERNON_CPU_PIN_WORKERS=1` (Windows),
-  worker N runs only on logical processor N, and a span launch splits its
-  groups into one contiguous region per runner. Worker N claims spans of
-  region N first, then of the others, and the calling thread, which may
-  move, only waits. Repeated launches over the same data then find each
-  region in the caches of the processor that ran it last; on a chip whose
-  last-level cache is split between core complexes, unpinned workers move
-  most of the data between caches on every launch. An affinity hint
-  (`SetThreadIdealProcessor`) lets workers drift and loses most of the
-  gain. Pinning is off by default because it competes with an
-  application's own threads for fixed processors.
+draws as data. Its source epoch and CPU execution are in
+[`../specs/runtime/cpu_execution.md`](../specs/runtime/cpu_execution.md).
 
 ## 4. Compiler
 
@@ -144,40 +109,16 @@ register pairs.
 The same uniformity analysis feeds GPU targets: uniform values become
 scalar registers and uniform loads.
 
-Until that pass exists, the ABI wrapper provides the chunk entry and
-leaves vectorization to LLVM:
-
-- **Chunk entry.** `<wrapper>_chunk(const VernonCpuChunk *)`
-  (`VernonCommon.h`) runs every lane of workgroups
-  `[group_begin, group_end)`. The wrapper emits it for kernels without
-  barriers, workgroup helpers, results or texture callbacks; the others
-  keep the range entry only. In AOT objects it is weak and in its own
-  COMDAT like the range entry, since identical helper Programs in several
-  objects of one application must fold.
-- **Lane loop.** Both entries call one outlined loop that copies the
-  argument record once, walks each workgroup row with a linear induction
-  variable and publishes range progress once on exit. Its buffer pointers
-  are `noalias` parameters (section 4.3); the loop is never inlined into
-  its caller, where those parameters would become per-iteration scopes the
-  vectorizer cannot use.
-- **Unit strides.** A TensorView's strides are runtime values, so the loop
-  reads and writes views with gathers and scatters. A second copy of the
-  loop stores 1 into every innermost stride after copying the record, and
-  a launch whose innermost strides are all 1 runs that copy, whose
-  accesses are consecutive vector loads and stores. Both copies compute
-  the same addresses, so results do not change.
-- **Unit strides on CUDA.** `VernonToGPU` emits a kernel's body twice
-  under a uniform branch on whether every innermost stride is 1, and the
-  first copy reads those strides as the constant 1, so its addresses need
-  no 64-bit multiply. Kernels with barriers, workgroup storage or
-  workgroup reductions keep one body: their lowering assumes the body is
-  the function's, and a second copy would reserve workgroup storage twice.
+Until that pass exists, the chunk entry, lane loop and unit-stride copies of
+[`../specs/compiler/cpu_codegen.md`](../specs/compiler/cpu_codegen.md)
+section 1 run kernels and leave vectorization to LLVM.
 
 ### 4.2 Targets
 
-- **JIT targets the host CPU**: its name and features, for both the
-  TargetMachine that emits the object and the JIT. Only interactive
-  compilation does; an AOT object without versions keeps the baseline.
+JIT compilation already targets the host CPU
+([`../specs/compiler/cpu_codegen.md`](../specs/compiler/cpu_codegen.md)
+section 2).
+
 - **AOT emits several versions** of each entry, x86-64-v2, v3 and v4 on
   x86-64 and the baseline with optional SVE on AArch64, and a Program picks
   one by the CPU's features when it loads. wasm32 keeps one version, with
@@ -185,15 +126,8 @@ leaves vectorization to LLVM:
 
 ### 4.3 Aliasing
 
-The language contract rejects a call whose written TensorView overlaps
-another argument, and every CPU dispatch path checks it: the compute
-invocation planner, the Program boundary binder, provider storage
-bindings and the linked-schedule stub, which compares the arguments'
-byte spans, O(arguments²) over a handful. A kernel therefore compiles to
-one executable whose single-leaf TensorView pointers are `noalias`. Two
-executables, one per aliasing class, were rejected: no legal call reaches
-the aliasing one. numba cannot assume this without proof, so `noalias` is
-where VernonDSL vectorizes and reorders memory beyond it.
+Implemented: [`../specs/compiler/cpu_codegen.md`](../specs/compiler/cpu_codegen.md)
+section 3.
 
 ### 4.4 Floating point
 
@@ -207,11 +141,10 @@ where VernonDSL vectorizes and reorders memory beyond it.
 - `floor`, `ceil`, `round` and `trunc` compile to the target's rounding
   instructions; conversions to integers compile to the conversion
   instruction with the language's defined result for out-of-range values.
-- `min`, `max` and `clamp` are a compare and a select
-  (`language/contract.md`), one `minsd`/`maxsd` on x86, as in compiled
-  host code and numba. The IEEE `minimum`/`maximum` they lowered to before
-  expand to NaN and signed-zero fixups around each one; that was the whole
-  of `nearest_segment`'s 1.24x single-thread gap.
+
+`min`, `max` and `clamp` already lower to a compare and a select
+([`../specs/compiler/cpu_codegen.md`](../specs/compiler/cpu_codegen.md)
+section 4).
 
 ### 4.5 Fusion
 
@@ -224,7 +157,7 @@ never changes what a Program publishes.
 ### 4.6 64-bit integers in kernels
 
 Kernels gain `i64` and `u64` on every target that has them
-(`language/kernel_limitations.md`, "Types and storage"). Hashing such as
+(`docs/kernel_limitations.md`, "Types and storage"). Hashing such as
 SplitMix64 then runs in the kernel instead of in host-built tables, and
 the engine's ground cover, seeded per cell by SplitMix64, can be generated
 on the GPU (section 6).
@@ -268,7 +201,7 @@ bounds assume:
   |---|---|
   | boxes1000 (OpenGL, about 6000 draws) | a frame's host time bounded by driver time plus the tape, about 0.3 ms |
   | cave + acrobot, simulating | no regression in any phase |
-  | a pass whose structure changes every frame (the ImGui pass) | recording no slower than the old per-Execute path, `ui.end` 0.7 ms |
+  | a pass whose structure changes every frame (the ImGui pass) | recording no slower than the frozen per-Execute baseline of 0.7 ms in `editor_scenes.md`; met |
 
 - Comparisons with other runtimes:
 

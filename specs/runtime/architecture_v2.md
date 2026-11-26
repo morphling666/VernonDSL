@@ -1,13 +1,13 @@
 # Runtime architecture: linked schedules over an asynchronous HAL
 
-Status: accepted design, migrating as section 16 lists; linked schedules are
-the only execution path ([`design.md`](design.md) sections 2 to 8). It
+Status: implemented; linked schedules are the only execution path
+([`design.md`](design.md) sections 2 to 8). It
 replaced the per-Execute interpreter, stored plans, binding groups,
 transactional publication
 ([`../program/architecture.md`](../program/architecture.md) section 9) and
 the per-submission completion effects of pipelined submission, as section
 15 lists. The compiler and engine parts of the performance work are
-[`../performance.md`](../performance.md) sections 4 to 6, and its
+[`../../proposals/performance.md`](../../proposals/performance.md) sections 4 to 6, and its
 benchmarks section 7.
 
 ## 1. Goal
@@ -222,8 +222,9 @@ then creates the HAL executables. It plans nothing; linking plans the graph.
   addresses, core in 1.2), D3D12, Metal, CUDA, WebGPU, OpenGL and OpenGL
   ES.
 - **The CPU is a device.** Its memory is unified, its command buffer is a
-  tape of chunk calls, and its queue is the worker pool (`performance.md`
-  section 3.2). There is no separate CPU execution path.
+  tape of chunk calls, and its queue is the worker pool
+  ([`cpu_execution.md`](cpu_execution.md) section 2). There is no separate
+  CPU execution path.
 - **A command buffer's native form** is the one each backend replays
   without translation:
 
@@ -358,7 +359,7 @@ produces typed call stubs:
 A warm call's cost is the stub's packing plus the submission: under 5 µs
 from Python, under 1 µs from Host code (`performance.md` section 1). The
 frontend's source checks move off the call to a process-wide source epoch
-(`performance.md` section 3.1).
+([`cpu_execution.md`](cpu_execution.md) section 1).
 
 ## 13. Autodiff
 
@@ -375,7 +376,7 @@ pullback, tape or replay machinery of its own.
 The linker assigns operations to queues, and cross-queue edges are
 semaphore waits, so async compute, copy queues for streaming and, later,
 several devices are more queues and transfers in the same model. The
-distributed compiler of [`../future/README.md`](../future/README.md) emits
+distributed compiler of [`../../proposals/future/README.md`](../../proposals/future/README.md) emits
 fragments with device placement, which the linker honours.
 
 ## 15. What it replaces
@@ -398,43 +399,20 @@ fragments with device placement, which the linker honours.
 | RHI backends | HAL backends |
 | Packets | the OpenGL and CPU tape format |
 
-## 16. Migration
+## 16. Implementation
 
-Each phase builds beside the old runtime, moves workloads, deletes what they
-no longer use, and ends with the benchmarks of `performance.md` section 7.
-The whole migration ships under one `PROGRAM_VERSION` and one
+The runtime replaced the old one under one `PROGRAM_VERSION` and one
 `COMPILER_CONTRACT_VERSION` cut, without compatibility code, as the spec
-index allows before publication.
+index allows before publication. Linked schedules run on the CPU, CUDA,
+Vulkan, D3D12, Metal, OpenGL and OpenGL ES; WebGPU has no HAL backend, and
+wasm32 CPU deployment is [`../platform/wasm.md`](../platform/wasm.md).
+Section 16.1 defines how compute graphs, Modules and VJP link,
+section 16.2 how graphics passes, tables and streams link, and section 16.3
+the HAL that replaced the RHI. The benchmarks are in `reports/benchmarks/`:
+the numba comparison for launches, a training step for compute graphs, and
+`planet_walker_frame.md` and `editor_scenes.md` for graphics.
 
-1. **HAL on CPU and CUDA, one-kernel fragments.** Fragments for single
-   kernels, the linker for one-node graphs, the executor, generated Python
-   stubs. Gate: the numba benchmark's launch, `axpy` and `relief` targets on
-   CPU and CUDA.
-   Linked calls share the old runtime's tensors in this phase. A call takes
-   the linked path only when each buffer owner is unborrowed and current
-   where it runs: on the CPU it has no device residency; on CUDA its
-   residency in the session holds its latest version with no host writes
-   pending. Any other call runs as a Program, which uploads or migrates;
-   the next call then links. A linked device write publishes as a
-   Program's does: the owner's version advances, the residency holds it,
-   and the host downloads before it reads. A CUDA call returns once its
-   launch is enqueued on the device's stream, which the device's copies share,
-   so a readback orders after it.
-2. **Multi-kernel fragments, compute graphs, Modules and VJP.** Linking
-   across nodes, arena aliasing, capacity classes, the two-executable VJP.
-   Gate: autodiff acceptance tests and a training step whose CPU time does
-   not grow with its layer count. Section 16.1 states how.
-3. **Graphics on Vulkan and the OpenGL tape.** Pass fragments, render-scope
-   merging, pass tables, draw streams, swapchain recordings; Vernon's
-   `FrameGraph` links its nodes' fragments. Gate: `PlanetWalker` standing
-   and walking (`performance.md` section 1), which
-  `reports/benchmarks/planet_walker_frame.md` measures, and the Editor
-  scenes (`reports/benchmarks/editor_scenes.md`). Section 16.3 puts the
-  graphics backends on the HAL in place of the RHI.
-4. **Remaining backends** (D3D12, Metal, WebGPU, OpenGL ES, wasm32 CPU), then
-   deletion of the old runtime.
-
-### 16.1 Phase 2: Programs as fragments
+### 16.1 Programs as fragments
 
 - **A Program's fragment is built from its manifest.** `programFragment`
   takes a Program variant's graph, its ABI and the reflection of each Stage
@@ -645,7 +623,7 @@ index allows before publication.
   storages, so those refusals are not reachable from Python. Graphics nodes
   link on graphics devices (section 16.2).
 
-### 16.2 Phase 3: passes, tables and streams
+### 16.2 Passes, tables and streams
 
 - **Graphics devices are HAL devices** (section 16.3). An executable is a
   pipeline with its binding plan, prepared from the Stage artifacts as
@@ -907,13 +885,13 @@ index allows before publication.
 
 ### 16.3 The HAL replaces the RHI
 
-Phase 3 first ran graphics on an interim Core device, which encoded every
-call again through four layers: RuntimeCore packets, the RHI adapter's
-decoder, the RHI's command layer (encoder slots, leases, registry lookups,
-layout tracking) and the RHI backend. That per-call cost held Vulkan above
-the phase 3 gate, and it is the design sections 6 and 7 replace. The CPU,
-CUDA, Vulkan, OpenGL and OpenGL ES devices are HAL backends; the RHI,
-RuntimeCore and the Core device are deleted.
+Graphics first ran on an interim Core device, which encoded every call again
+through four layers: RuntimeCore packets, the RHI adapter's decoder, the
+RHI's command layer (encoder slots, leases, registry lookups, layout
+tracking) and the RHI backend. That per-call cost held Vulkan above its
+PlanetWalker frame target, and it is what sections 6 and 7 replace. The CPU,
+CUDA, Vulkan, D3D12, Metal, OpenGL and OpenGL ES devices are HAL backends;
+the RHI, RuntimeCore and the Core device are deleted.
 
 - **Layout.** `source/lib/hal/` holds the interface (`hal.h`, moved from
   `runtime/schedule`) and a directory per backend: `cpu/`, `cuda/`,
@@ -1160,54 +1138,38 @@ RuntimeCore and the Core device are deleted.
   - A pullback whose tape overflowed replays the forward call with each
     output the caller passes replaced by scratch of the caller's view, so
     the replay does not overwrite the caller's outputs.
-- **Steps, each gated.** Every step keeps PlanetWalker at or under its last
-  measurement on each device (`reports/benchmarks/planet_walker_frame.md`)
-  with CTest, pytest and the
-  Vernon GPU suites green.
-  0. The HAL interface, written against every backend before any is
-     built: each operation of section 6 mapped to Vulkan, D3D12, Metal,
-     WebGPU, OpenGL and OpenGL ES, the CPU and CUDA, with the backend that
-     constrains it named. It fixes four things a later backend must not
-     have to change:
-     - **An argument table.** Stage artifacts name each resource a shader
-       reads as an index into its pipeline's argument table, never as a
-       backend binding. A backend lowers the table when it creates the
-       pipeline: descriptor sets on Vulkan until it is bindless, descriptor
-       heap ranges on D3D12, argument buffers on Metal, bind groups on
-       WebGPU, units and binding points on OpenGL. Moving a backend to
-       bindless handles or buffer addresses then changes that backend only.
-     - **Queues.** A device has one or more queues; a submission waits on
-       points of other queues' timelines and signals its own, so a copy or
-       async compute queue, or a second device, adds queues and not an
-       interface.
-     - **Threads.** Recording is safe from any thread; submission is
-       ordered per queue.
-     - **Resource kinds.** Buffers, images and views, samplers, surfaces,
-       and room for acceleration structures, sparse residency and aliased
-       memory, so adding them adds kinds and not calls.
-     Each recording key (section 7) is listed with what invalidates it,
-     since every invalidation is a frame that records again.
-  1. The Vulkan HAL backend beside the Core device, on a bridge to the RHI
-     device's native objects. Gate: Vulkan PlanetWalker under 1 ms standing
-     and 2 ms walking.
-  2. The OpenGL tape backend on the same bridge. Gate: OpenGL at or under
-     the numbers above, OpenGL 3.3 included.
-  3. CPU and CUDA under `source/lib/hal/`; `VernonHal.h` with the resource
-     API on every HAL backend.
-  4. Vernon and the Python frontend on `VernonHal.h` and linked schedules
-     only: textures, readback, device buffers, samplers, surfaces, the UI
-     renderer, and every Program invocation and recording replaced by a
-     schedule call. The bridge of step 1 is removed.
-  5. Deletion, then the benchmarks of `performance.md` section 7: the
-     Core device (`hal_core`, `pass_fragment`'s Core parts), `rhi/`,
-     `runtime/rhi_adapter/`, RuntimeCore and the provider
-     (`VernonRuntimeCore.h`, `VernonRuntimeRHIAdapter.h`, and the provider
-     callbacks of `VernonRuntimeProvider.h`, which keeps the binding-layout,
-     binding-value and draw-record types schedules use), `VernonRHI.h`,
-     `execution_graph/`, `runtime/program_execution/`, and the Program
-     invocation runtime of section 15, with their tests.
+- **The HAL interface is written against every backend.** Each operation of
+  section 6 maps to Vulkan, D3D12, Metal, WebGPU, OpenGL and OpenGL ES, the
+  CPU and CUDA, with the backend that constrains it named. It fixes four
+  things a later backend must not have to change:
+  - **An argument table.** Stage artifacts name each resource a shader
+    reads as an index into its pipeline's argument table, never as a
+    backend binding. A backend lowers the table when it creates the
+    pipeline: descriptor sets on Vulkan until it is bindless, descriptor
+    heap ranges on D3D12, argument buffers on Metal, bind groups on
+    WebGPU, units and binding points on OpenGL. Moving a backend to
+    bindless handles or buffer addresses then changes that backend only.
+  - **Queues.** A device has one or more queues; a submission waits on
+    points of other queues' timelines and signals its own, so a copy or
+    async compute queue, or a second device, adds queues and not an
+    interface.
+  - **Threads.** Recording is safe from any thread; submission is
+    ordered per queue.
+  - **Resource kinds.** Buffers, images and views, samplers, surfaces,
+    and room for acceleration structures, sparse residency and aliased
+    memory, so adding them adds kinds and not calls.
 
-  Steps 0 to 5 are done, and the benchmarks are in `reports/benchmarks/`.
+  Each recording key (section 7) is listed with what invalidates it, since
+  every invalidation is a frame that records again.
+- **One device interface.** Vernon and the Python frontend use
+  `VernonHal.h` and linked schedules only: textures, readback, device
+  buffers, samplers, surfaces, the UI renderer, and every Program call and
+  recording. The Core device, `rhi/`, `runtime/rhi_adapter/`, RuntimeCore,
+  `VernonRHI.h`, `execution_graph/`, `runtime/program_execution/` and the
+  Program invocation runtime of section 15 are deleted.
+  `VernonRuntimeProvider.h` keeps only the binding-layout, binding-value and
+  draw-record types schedules use.
+
   Every executor but the schedule's is deleted, and so are the load-time
   residency, transfer, hazard, alias and scope policies, which the linker
   decides instead. `ResolvedExecutionPlan`

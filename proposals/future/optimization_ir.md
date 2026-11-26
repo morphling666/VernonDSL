@@ -1,6 +1,6 @@
 # Optimization IR and legality
 
-Status: future design, not a current VernonDSL contract.
+Status: proposed. Not a current VernonDSL contract.
 
 This document defines the compiler representations between semantic Program IR
 and target leaf lowering. The architecture and layer authorities are defined
@@ -577,5 +577,6 @@ communication overlap, or instruction-cache behavior.
 IR verifiers require inspectable dependencies, regions, layouts, scopes,
 effects, completion, and split points. Alias, reduction, barrier, participant,
 resource, residency, progress, ownership, and cycle failures reject
-deterministically. Delivery and acceptance gates are owned solely by
-[`implementation_roadmap.md`](implementation_roadmap.md).
+deterministically. No delivery plan exists; one is written in
+[`../../plans/`](../../plans/README.md) when this work starts, with engine
+workloads as its acceptance.

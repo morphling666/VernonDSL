@@ -926,10 +926,9 @@ argument index, validation rejects any other pair on a compute Resource, and
 `VernonToGPU` flattens each argument's storage leaves into consecutive
 interface ABI bindings. The frontend rejects `resource(...)`, and
 `uniform(...)` with a set or binding, on Kernel parameters and params leaves.
-This numbering is interim: Kernel placement by `set` lands with uniform
-packing ([`../language/placement.md`](../language/placement.md)
-section 4), which gives each set's by-value leaves one carrier instead of
-the single argument-order carrier of set 0.
+Kernel placement by `set`, which gives each set's by-value leaves one
+carrier instead of the single argument-order carrier of set 0, is
+[`../../proposals/program/group_partitions.md`](../../proposals/program/group_partitions.md).
 
 ### Compute sampling
 

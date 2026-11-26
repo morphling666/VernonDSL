@@ -1,9 +1,9 @@
 # Protocols
 
 Status: proposed. It designs roadmap item 4 of the
-[language growth order](roadmap.md#language-growth-order), and Vernon's
+[language growth order](../../plans/host_language.md#language-growth-order), and Vernon's
 general traits (Vernon `specs/architecture.md`, sections 7.2 and 11). Items
-move into [`language.md`](language.md) and [`design.md`](design.md) as they
+move into [`../../specs/host/language.md`](../../specs/host/language.md) and [`../../specs/host/design.md`](../../specs/host/design.md) as they
 land.
 
 ## Purpose

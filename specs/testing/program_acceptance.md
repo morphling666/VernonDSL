@@ -7,7 +7,7 @@ The semantic model is defined in
 [`../program/architecture.md`](../program/architecture.md). This document owns
 only permanent regression requirements. Cross-backend test infrastructure work
 is tracked in
-[`cross_backend_language_testing_plan.md`](cross_backend_language_testing_plan.md).
+[`../../plans/cross_backend_language_testing.md`](../../plans/cross_backend_language_testing.md).
 
 ## 1. Public model
 

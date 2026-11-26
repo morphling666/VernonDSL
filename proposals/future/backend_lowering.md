@@ -1,6 +1,6 @@
 # Backend lowering and artifact policy
 
-Status: future design, not a current VernonDSL contract.
+Status: proposed. Not a current VernonDSL contract.
 
 This document defines how verified physical regions become target artifacts.
 The IR and verification contract is in
@@ -49,7 +49,7 @@ flowchart TB
     DX["SPIR-V via SPIRV-Cross and DXC"]
     CPU["Linalg/Vector to LLVM"]
     Artifacts["Versioned artifacts"]
-    Resolved["Immutable resolved plan"]
+    Resolved["Schedule-fragment variant"]
 
     Plan --> Leaves --> Generate
     Generate --> CUDA
@@ -69,9 +69,9 @@ Non-compute communication may remain a Runtime task. Device-side
 communication is emitted only for a verified target-local or distributed-team
 region with explicit capability and progress requirements.
 
-### 2.1 Agent lowering
+### 2.1 Direct lowering
 
-An agent may lower a leaf to Vernon physical IR, a registered external DSL,
+A generator may lower a leaf to Vernon physical IR, a registered external DSL,
 target IR, or a lower target representation directly. CUDA Tile IR and CuTe
 DSL are possible NVIDIA outputs, not canonical intermediates. Other targets
 may use SPIR-V, LLVM-family IRs, target source languages, or future dedicated
@@ -307,8 +307,9 @@ replace numerical or synchronization policy.
 Backends verify bytecode/toolchain compatibility, exact operation
 capabilities, ABI/reflection agreement, numerical policy, artifact identity,
 and fallback before installation. Unsupported combinations reject
-deterministically. Delivery and acceptance gates are owned solely by
-[`implementation_roadmap.md`](implementation_roadmap.md).
+deterministically. No delivery plan exists; one is written in
+[`../../plans/`](../../plans/README.md) when this work starts, with engine
+workloads as its acceptance.
 
 ## 12. External references
 

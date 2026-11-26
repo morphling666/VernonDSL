@@ -1,6 +1,6 @@
 # Joint planner, candidate generation, and evidence
 
-Status: future design, not a current VernonDSL contract.
+Status: proposed. Not a current VernonDSL contract.
 
 This document defines topology, recipe-free joint search, the common candidate
 generator protocol, cost modeling, profiles, optimization memory, measurement,
@@ -426,9 +426,10 @@ Every selected plan records:
 ## 12. Runtime adaptation
 
 Runtime may observe shape/work buckets, declared phases, load distributions,
-available devices/links, task durations, cache hits, and contention. Under a
-future versioned contract it may select only among compatible installed
-`PhysicalPlanVariant` records.
+available devices/links, task durations, cache hits, and contention. The
+linker selects among compatible installed `PhysicalPlanVariant` fragments
+when a graph links ([`architecture.md`](architecture.md#48-lowering-into-the-runtime));
+observations feed profiles and later cooks, not per-call selection.
 
 Runtime may not change hard placement, Program numerics, synchronization,
 representation, or an immutable installed plan. New decisions require
@@ -442,7 +443,7 @@ Deployment does not wait for open-ended synthesis:
 Tier 0  deterministic reference or baseline lowering
 Tier 1  reusable rules, retrieval, and explicit cost-guided search
 Tier 2  bounded autotuning and active measurement
-Tier 3  agentic algorithm, graph, and kernel synthesis
+Tier 3  agentic synthesis (optional, agent_generators.md)
 ```
 
 Each tier may install a better qualified `PhysicalPlanVariant` without mutating
@@ -450,35 +451,7 @@ an executing one. Expensive tiers focus on high-regret, high-uncertainty,
 out-of-distribution, or high-value regions. Compilation and measurement budget
 are explicit objectives.
 
-## 13. Generator specialization: agents
-
-### 13.1 Inputs and outputs
-
-An agent receives canonical IR summaries, generic action schemas, topology and
-capabilities, relevant profile slices, model uncertainty, verifier
-obligations, and prior failures.
-
-It may propose:
-
-- complete graph-level numerical, partition, placement, redistribution, and
-  asynchronous plans;
-- partition or placement transformations;
-- task decompositions and availability regions;
-- compositional fusion, split, or algorithmic replacement regions;
-- physical schedule templates or concrete physical IR;
-- target lowering implementations in any registered inspectable target IR or
-  source adapter;
-- search-order and pruning hypotheses;
-- new cost features, analytical components, event simulators, residual models,
-  or candidate-specific cost extensions.
-
-Typed builders are preferred. Free-form DSL must parse into the same typed IR
-and pass the same checks. An agent is therefore allowed to act both as a
-graph-level optimizer and as a kernel-lowering pass. It need not encode a
-successful implementation as a deterministic compiler rule before that
-implementation can be evaluated or installed.
-
-### 13.2 One protocol, different proposal policies
+## 13. One protocol, different proposal policies
 
 Operation analysis interfaces serve every generator:
 
@@ -496,87 +469,16 @@ current transformation closure. These are policies behind one protocol, not
 separate compiler paths. Rules are retained as validated, amortized knowledge
 rather than treated as the maximum intelligence available to the compiler.
 
-### 13.3 Evaluation
-
-```text
-construct
--> verify
--> compile
--> reference/differential test
--> benchmark
--> classify and record
-```
-
-Failures are semantic, capability, resource, progress, compilation,
-correctness, numerical, or performance failures.
-
-The same agent must not make an uncalibrated performance claim authoritative
-for the candidate it generated. It may request measurement, explain why the
-current model is out of distribution, or propose an independently testable
-cost extension.
-
-### 13.4 Generated cost extensions
-
-For a candidate outside the current explicit model, an agent may produce:
-
-```text
-GeneratedCostExtension {
-  applicability_and_feature_extractor
-  exact_accounting_dependencies
-  analytical_decomposition_or_event_model
-  topology_and_toolchain_dependencies
-  calibration_parameters
-  uncertainty_and_out_of_distribution_policy
-  required_microbenchmarks_and_holdout_cases
-}
-```
-
-The extension is advisory until dimensional and monotonicity checks,
-microbenchmarks, held-out calibration, and candidate measurements establish
-its useful range. A small candidate set may be measured directly instead.
-Repeatedly validated extensions may enter the versioned shared cost model;
-failed extensions remain failure records.
-
-The resulting division of authority is:
-
-```text
-agent intuition      = proposal and exploration prior
-explicit cost model  = shared calibrated critic
-hardware measurement = performance evidence
-verifier             = correctness authority
-```
-
-### 13.5 Insight promotion
-
-```text
-InsightRecord {
-  semantic_preconditions
-  topology_and_capability_preconditions
-  transformation_or_feature
-  predicted_resource_and_cost_delta
-  measured_evidence
-  uncertainty
-  counterexamples_and_failure_boundaries
-  toolchain_identity
-}
-```
-
-An insight becomes a deterministic compiler rule only after held-out replay
-across shapes, devices, versions, and negative cases. Generated artifacts stay
-in caches or bundles rather than becoming a source kernel library. A
-successful one-off generated implementation may be installed as a qualified
-physical-plan variant without first becoming a general rule. Repeated success
-may be distilled into an algorithmic rewrite, schedule schema, target lowering
-pattern, cost feature, or residual model.
-
-As agents improve they may control more proposal policy. They never replace
-semantic authority, verification, reference checks, measurement, or immutable
-plan installation.
+Agent generators, their inputs, evaluation, generated cost extensions and
+insight promotion are an optional research track in
+[`agent_generators.md`](agent_generators.md). Nothing else in this design
+depends on them.
 
 ## 14. Verification requirements
 
 Planner evaluation must distinguish recipe-free from seeded search, compare
 small spaces with exhaustive ground truth, measure selected-plan regret, and
 preserve explanation and fallback. Cost estimates never bypass legality.
-Delivery and acceptance gates are owned solely by
-[`implementation_roadmap.md`](implementation_roadmap.md).
+No delivery plan exists; one is written in
+[`../../plans/`](../../plans/README.md) when this work starts, with engine
+workloads as its acceptance.

@@ -1,14 +1,14 @@
 # Native library bindings
 
-Status: partly implemented. The declarations (`vd.library`, `meta=` on
-externs and handles, the computed schema identity) and the level 1
-generator, with spans, owned results, generic externs, type descriptors,
-Struct and handle `cpp=`/`convert=`, dependent handles, Python handle
-classes, the effect check and stub placement, are in
-[`design.md`](design.md#libraries); the language growth below is proposed. It realizes the roadmap decisions "One binding per native
-function" and "The glue is generated"
-([`roadmap.md`](roadmap.md#decisions)). Items move into
-[`design.md`](design.md) as they land.
+Status: implemented. The declarations (`vd.library`, `meta=` on externs and
+handles, the computed schema identity) and the level 1 generator, with spans,
+owned results, generic externs, type descriptors, Struct and handle
+`cpp=`/`convert=`, dependent handles, Python handle classes, the effect check
+and stub placement, are in [`design.md`](design.md#libraries). It realizes the
+decisions "One binding per native function" and "The glue is generated"
+([`../../plans/host_language.md`](../../plans/host_language.md#decisions)).
+The extern ABI growth that libraries need next is
+[`../../proposals/host/bindgen_language_growth.md`](../../proposals/host/bindgen_language_growth.md).
 
 ## Purpose
 
@@ -213,18 +213,12 @@ the thunks unwrap it. A failing extern ends the calling Host function with
 its status in both modes. Python mode raises `HostExecutionError` with the
 status and the last error's text.
 
-## Language growth this needs
+## Limits
 
-Library APIs need more of the extern ABI than gameplay code has used:
-
-- **TensorStorage spans.** A borrowed `{data, shape}` parameter for buffers
-  handed to physics, image and audio libraries. Until then, a function
-  taking a storage has no Host extern, and its nanobind function takes a
-  numpy array.
-- **Callbacks.** A function pointer and a context pointer, for libraries
-  that call back into Host code.
-- **Triples.** Android (`aarch64-linux-android`) and macOS arm64
-  (`aarch64-apple-darwin`) objects in the tested targets.
+A function taking a TensorStorage has no Host extern, and its nanobind
+function takes a numpy array. No extern takes a callback. Android and macOS
+arm64 objects are not in the tested targets. The growth that lifts these is
+[`../../proposals/host/bindgen_language_growth.md`](../../proposals/host/bindgen_language_growth.md).
 
 ## Tests
 

@@ -1,6 +1,6 @@
 # VernonDSL 0.1.2 release notes
 
-VernonDSL 0.1.2 uses Compiler Contract 1 and Program Version 1. The latest
+VernonDSL 0.1.2 uses Compiler Contract 1 and Program Version 2. The latest
 released version is 0.1.1. These contract numbers remain fixed throughout the
 0.1.2 release line.
 

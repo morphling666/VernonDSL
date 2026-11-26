@@ -242,13 +242,13 @@ Buffer 和 image publication 在可能时使用 device copy。Execution failure
 跨后端语言和 Program acceptance 由以下文档定义：
 
 - [`specs/testing/program_acceptance.md`](specs/testing/program_acceptance.md)
-- [`specs/testing/cross_backend_language_testing_plan.md`](specs/testing/cross_backend_language_testing_plan.md)
+- [`plans/cross_backend_language_testing.md`](plans/cross_backend_language_testing.md)
 
 未完成工作位于：
 
-- [`specs/roadmap.md`](specs/roadmap.md)
-- [`specs/language/future_language_roadmap.md`](specs/language/future_language_roadmap.md)
-- [`specs/future/README.md`](specs/future/README.md)
+- [`plans/roadmap.md`](plans/roadmap.md)
+- [`plans/language_v4.md`](plans/language_v4.md)
+- [`proposals/future/README.md`](proposals/future/README.md)
 
 ## 12. 代码导航
 

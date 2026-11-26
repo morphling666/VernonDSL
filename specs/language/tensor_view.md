@@ -14,7 +14,7 @@ TensorView load/store/atomic operations, workgroup address space, and
 `workgroup_storage`. The Runtime descriptor ABI accepts dynamic shape,
 signed stride, and offset as invocation data without layout-specific
 recompilation. Broader language-v4 parity and validation remain tracked in
-the [language roadmap](future_language_roadmap.md). Serialized reflection,
+the [language roadmap](../../plans/language_v4.md). Serialized reflection,
 Program, and invocation ABI versions are changed only through their
 authoritative contract version sources.
 
@@ -376,4 +376,4 @@ backend/device capability validation needs them.
 ## 10. Conformance
 
 Tensor-family compile and runtime coverage is tracked by
-[`../testing/cross_backend_language_testing_plan.md`](../testing/cross_backend_language_testing_plan.md).
+[`../../plans/cross_backend_language_testing.md`](../../plans/cross_backend_language_testing.md).

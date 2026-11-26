@@ -50,7 +50,7 @@ earlier run, so their differences are run-to-run variation.
   driver's `cuLaunchKernel` under WDDM and the RHI's buffer address lookups,
   not measured apart. A `launch_64` sample is two such launches (the kernel
   and `peek`) and a one-element readback, where numba's is one launch and a
-  synchronize. The `specs/performance.md` section 1 target for a warm CUDA
+  synchronize. The `proposals/performance.md` section 1 target for a warm CUDA
   launch is under 10 µs.
 - **`axpy` resident.** Back to back, without the per-sample wait, an 8M
   `axpy` launch takes 0.242 to 0.248 ms against numba's 0.232 to 0.241 ms
@@ -61,7 +61,7 @@ earlier run, so their differences are run-to-run variation.
 ## Unit-stride kernel bodies
 
 `VernonToGPU` now emits each kernel body twice, selected by whether every
-innermost stride is 1 (`specs/performance.md` section 4.1). In `axpy`'s PTX the
+innermost stride is 1 (`specs/compiler/cpu_codegen.md` section 1). In `axpy`'s PTX the
 unit-stride copy addresses its three arrays with one `mul.wide.s32`; the other
 copy keeps a `mul.lo.s64` per access. Back to back, 5 runs of 200 launches of
 the 8M `axpy` with one wait per run (probe script, not saved), median per

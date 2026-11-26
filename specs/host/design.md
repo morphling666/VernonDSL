@@ -1,15 +1,17 @@
 # Host language design
 
 Status: architecture of the implemented Host language. What programs may
-contain and mean is in [`language.md`](language.md). The motivation and the
-longer-range plan are in [`../future/host_language.md`](../future/host_language.md).
+contain and mean is in [`language.md`](language.md). What comes next is
+[`../../plans/host_language.md`](../../plans/host_language.md).
 
 The Host language is the CPU side of VernonDSL: typed Python source with a
 fixed semantics. In development it runs as CPython code; for deployment it is
-compiled to LLVM IR and emitted as a native or wasm32 object. It is general
-purpose. Engines build their own concepts (systems, components, inspectors) on
-its classes, metadata, reflection and generic externs; the language has no
-engine-specific constructs.
+compiled to LLVM IR and emitted as a native or wasm32 object. It is a glue
+language over native libraries, not a general-purpose one
+([`../../plans/host_language.md`](../../plans/host_language.md#decisions)), and
+it is engine-neutral: engines build their own concepts (systems, components,
+inspectors) on its classes, metadata, reflection and generic externs, and the
+language has no engine-specific constructs.
 
 ## Pipeline
 

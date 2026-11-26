@@ -1,8 +1,9 @@
 # Fragment discard
 
-Status: proposed (Engine extension E12, masked raster). On acceptance it
-amends the contracts listed in section 6 under one `COMPILER_CONTRACT_VERSION`
-cut.
+Status: implemented (Engine extension E12, masked raster). The language rule
+is in [`../language/contract.md`](../language/contract.md), and the tests are
+`LANG-DISCARD-001` to `LANG-DISCARD-003` of
+[`../testing/language_feature_inventory.md`](../testing/language_feature_inventory.md).
 
 A masked material keeps or drops each fragment by an opacity test. The
 language has no way to drop a fragment: `vd.discard` is an attachment load
@@ -78,10 +79,3 @@ On every backend with graphics support:
    outputs.
 4. `discard_fragment()` in a vertex or compute entry fails with its
    diagnostic.
-
-## 6. Contract changes on acceptance
-
-- [`../language/contract.md`](../language/contract.md): the intrinsic list
-  gains `discard_fragment` with the stage and derivative rules of section 2.
-- [`../testing/language_feature_inventory.md`](../testing/language_feature_inventory.md):
-  test IDs for acceptance 1 to 4.

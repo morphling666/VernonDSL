@@ -1,13 +1,13 @@
 # Language feature test inventory
 
-Status: Phase 0 coverage inventory for the active cross-backend language
-testing plan.
+Status: current. The remaining coverage gates are in
+[`../../plans/cross_backend_language_testing.md`](../../plans/cross_backend_language_testing.md).
 
 This inventory assigns stable test IDs to the supported regions of
 [`language/contract.md`](../language/contract.md),
 [`language/tensor_view.md`](../language/tensor_view.md), the implemented
 foundations distinguished from future gates in
-[`language/future_language_roadmap.md`](../language/future_language_roadmap.md),
+[`plans/language_v4.md`](../../plans/language_v4.md),
 and the closed shader API registries in
 [`python/vernon_dsl/shader_contracts.py`](../../python/vernon_dsl/shader_contracts.py).
 Deferred roadmap items are boundaries of a supported region, not supported
@@ -26,7 +26,7 @@ Required test layers are:
 - `A`: cooked Program artifact, reflection, and deterministic identity;
 - `R`: execution with a numeric, publication, ordering, or effect oracle.
 
-Capability requirements use the Phase 1 matrix vocabulary:
+Capability requirements use the vocabulary of the backend test matrix (`python/tests/backend_test_matrix.py`):
 
 - compile: `compute`, `graphics`, `storage_buffers`,
   `device_storage_atomics`, `f32_atomic_add`, `f64_atomic_add`,

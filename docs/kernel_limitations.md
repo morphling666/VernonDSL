@@ -2,14 +2,14 @@
 
 Status: findings, non-normative. Each entry is current behavior, checked on the
 CPU backend, and for the performance entries also on CUDA, at the revision of
-[`reports/benchmarks/numba_comparison.md`](../../reports/benchmarks/numba_comparison.md).
+[`reports/benchmarks/numba_comparison.md`](../reports/benchmarks/numba_comparison.md).
 
 These came from porting the Vernon engine's procedural terrain to VernonDSL
 CPU kernels (`frontend/python/engine/location/placement/field_kernels.py` and
 `ground_kernels.py` in the Vernon repository) and from writing the numba
 comparison (`examples/numba_benchmark/`). Each entry gives the observed
 behavior, the workaround those kernels carry, and what would remove it.
-Entries marked "by design" follow [`contract.md`](contract.md) and are listed
+Entries marked "by design" follow [`../specs/language/contract.md`](../specs/language/contract.md) and are listed
 because they shape kernel code.
 
 ## Types and storage
@@ -54,7 +54,7 @@ section 2.1.
 ## Writes and output size
 
 **Ordinary stores must be provably lane-exclusive**
-([`../compiler/invocation_index_ownership.md`](../compiler/invocation_index_ownership.md)).
+([`../specs/compiler/invocation_index_ownership.md`](../specs/compiler/invocation_index_ownership.md)).
 A scatter `out[at[i]] = v` and stores into a per-invocation range
 `for k in range(first[b], first[b + 1]): out[k] = ...` are both rejected ("not
 proven lane-exclusive").
@@ -69,17 +69,17 @@ cannot produce an output whose size depends on the data. `atomic_add` does
 return the previous value, so an append slot works, but the order is
 nondeterministic.
 - `vernon_dsl.lib.ExclusiveScan`, `Compact` and `RadixSort`
-  ([`device_library.md`](device_library.md)) do it deterministically on the
+  ([`../specs/language/device_library.md`](../specs/language/device_library.md)) do it deterministically on the
   device. Their own grids cover the static capacity; a later launch over the
   count they produce passes `lib.WorkgroupCounts` of it as `grid=`
-  ([`device_grids.md`](device_grids.md)).
+  ([`../specs/language/device_grids.md`](../specs/language/device_grids.md)).
 - `_cull_count` / `_cull_fill`, with a host cumulative sum between them, still
   predate the library.
 
 **Zero-size host grids are rejected** ("grid must contain three positive
 integers"). Every entry point special-cases empty input (`nearest`, `blended`,
 `relief_heights`). Binding zero-length storage works. Device workgroup counts
-of zero dispatch nothing ([`device_grids.md`](device_grids.md)).
+of zero dispatch nothing ([`../specs/language/device_grids.md`](../specs/language/device_grids.md)).
 
 **Outputs are not optional.** A kernel that only sometimes needs an output
 still gets one bound.
@@ -91,7 +91,7 @@ still gets one bound.
 
 ## Local data and intrinsics
 
-**Missing intrinsics.** [math_intrinsics.md](math_intrinsics.md) lists the
+**Missing intrinsics.** [math_intrinsics.md](../specs/language/math_intrinsics.md) lists the
 available ones. These are absent: `fract`, `fmod`, `mix`, `step`,
 `smoothstep`, `isinf`, `exp2` and `log2`.
 - Workaround: `ground_kernels._ease`/`_step` write out smoothstep.
@@ -110,7 +110,7 @@ annotation `tuple[...]` is not accepted either; it must be `vd.Tuple[...]`.
 ## Performance
 
 These are measured in
-[`reports/benchmarks/numba_comparison.md`](../../reports/benchmarks/numba_comparison.md),
+[`reports/benchmarks/numba_comparison.md`](../reports/benchmarks/numba_comparison.md),
 where the outputs agree with numba bit for bit.
 
 Common to all backends:

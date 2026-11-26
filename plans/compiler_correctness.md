@@ -1,7 +1,7 @@
 # Compiler Correctness Plan
 
-Status: proposed. Complements
-[`cross_backend_language_testing_plan.md`](cross_backend_language_testing_plan.md), which
+Status: active. Complements
+[`cross_backend_language_testing.md`](cross_backend_language_testing.md), which
 defines *what* must be covered (contract IDs × backends). This plan defines *how a result is
 judged correct* and how bugs outside the hand-written cases are found.
 
@@ -34,8 +34,9 @@ scope) is defense in depth: a narrow written contract, plus several *independent
 bug has to evade all of them. Each phase below adds one oracle and names the bug class it targets.
 
 A feature is **supported** only when its contract ID has positive and negative cases and a runtime
-oracle check on every applicable backend (layers `F I C A R` in the inventory). Anything else is
-`experimental` in `contract.md` §10 and carries no correctness promise.
+oracle check on every applicable backend (layers `F I C A R` in the inventory). A feature with no
+inventory record, or whose record lacks a required layer, carries no correctness promise; what the
+language excludes is the Deferred column of `contract.md` §10.
 
 ## Phase 1: Independent reference interpreter
 
@@ -138,8 +139,8 @@ This targets irrelevant-context and control-flow bugs, following GraphicsFuzz/sp
 
 - Every compiler bug fix lands with its minimized reproducer in `python/tests/regressions/`,
   tagged with the violated contract ID, and the reproducer must fail before the fix.
-- A contract ID moves from `experimental` to supported only when it passes Phases 1–3 on every
-  applicable backend.
+- A contract ID counts as supported only when it passes Phases 1–3 on every applicable backend;
+  until then it carries no correctness promise.
 - Quarterly mutation check: apply a set of deliberate compiler mutations (drop a barrier, flip a
   comparison in lowering, skip a cast); each must be caught. A surviving mutation is a coverage gap.
 - Track compiler line coverage under the full suite; uncovered lowering code is reviewed, not

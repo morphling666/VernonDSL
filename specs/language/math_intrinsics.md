@@ -1,16 +1,16 @@
 # Rounding, inverse trigonometric and classification intrinsics
 
-Status: accepted design. It adds `tan`, `asin`, `atan`, `tanh`, `ceil`,
+Status: implemented. It adds `tan`, `asin`, `atan`, `tanh`, `ceil`,
 `round`, `trunc`, `sign`, `fma`, `rsqrt`, `isnan` and `isfinite` to the
 portable math surface of [`contract.md`](contract.md), in kernels, shader
 functions and host code, with VJP rules where they have a derivative.
 
-## Problem
+## Why intrinsics
 
-Kernels write these out by hand today
-([`kernel_limitations.md`](kernel_limitations.md)): `ground_kernels._rint`
-rounds through `floor`, `_paint` tests finiteness with `w - w == 0.0`, and
-an articulated-body or contact kernel has no `atan`, `tanh` or `sign` for
+Without them kernels wrote these out by hand
+([`../../docs/kernel_limitations.md`](../../docs/kernel_limitations.md)): `ground_kernels._rint`
+rounded through `floor`, `_paint` tested finiteness with `w - w == 0.0`, and
+an articulated-body or contact kernel had no `atan`, `tanh` or `sign` for
 joint limits, friction regularization or soft contact. Hand-written forms
 are slower than the hardware or libm instruction, differ between backends
 at the edges (half-way cases, signed zeros, NaN), and some have the wrong
@@ -100,4 +100,4 @@ element.
   formulas that define them. Kernels that need libm accuracy run on the CPU
   or CUDA.
 - `isinf`, `exp2`, `log2`, `fract`, `mix`, `step` and `smoothstep` remain
-  absent; [`kernel_limitations.md`](kernel_limitations.md) lists them.
+  absent; [`../../docs/kernel_limitations.md`](../../docs/kernel_limitations.md) lists them.

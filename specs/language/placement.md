@@ -1,6 +1,7 @@
 # Parameters, placement and groups
 
-Status: implemented, except where a rule names what is still to land.
+Status: implemented. Kernel placement by `set` and per-group metadata
+carriers are [`../../proposals/program/group_partitions.md`](../../proposals/program/group_partitions.md).
 
 Entry parameters reach native bindings through three source-level rules:
 `@vd.params` aggregates leaves without physical meaning, placement puts each
@@ -71,11 +72,9 @@ vertex-input location, as on every native API, and belongs to no group
 - A graphics TensorView cannot take `binding`: it spans one binding per
   storage leaf plus the metadata carrier.
 - A Kernel Value parameter is by-value without `uniform()`; `uniform(set=...)`
-  only places it. Kernel placement lands with packing (section 4), which
-  rebuilds the Kernel layout per group; until then Kernel parameters bind in
-  argument order ([`contract.md`](contract.md) section 6) and a Kernel leaf
-  with `set` or `binding` fails with
-  `kernel parameters bind in argument order`.
+  only places it. Kernel parameters bind in argument order
+  ([`contract.md`](contract.md) section 6), and a Kernel leaf with `set` or
+  `binding` fails with `kernel parameters bind in argument order`.
 - The same leaf in two stages of a pipeline has one placement; authored
   placements that differ fail at the pipeline link.
 
@@ -85,10 +84,8 @@ vertex-input location, as on every native API, and belongs to no group
   layouts for unused indices below the highest. No group is made or bound
   at an empty index: no native API binds a set the shaders never read, and
   a convention such as pass, object, geometry, material leaves holes for
-  the Stages that skip a frequency. Each group owns its
-  TensorView metadata carrier per module, so no carrier mixes groups. The
-  carrier split lands with packing; until then one carrier per module sits
-  in set 0.
+  the Stages that skip a frequency. TensorView metadata carriers sit in
+  set 0, one per module.
 - Set-based targets place group `g` in descriptor set `g` (Vulkan), root
   descriptor table `g` (D3D12) and argument buffer `g` (Metal). OpenGL, CUDA
   and CPU keep flat bindings and record the group of every binding. A Stage
@@ -126,18 +123,20 @@ The compiler packs by-value leaves; the host never chooses where a value
 lives.
 
 - Push constants, root constants and native uniforms belong to the
-  pipeline, so only group 0 uses them: group 0's unpinned by-value leaves
-  stay there in flattened declaration order while they fit the target's
-  inline budget.
-- Every other unpinned by-value leaf of a group, in group 0 the ones that
-  did not fit, packs into one uniform block per group, shared by the
-  pipeline's stages like a binding (pipeline link,
+  pipeline, so only group 0 uses them: group 0's unpinned scalar, vector and
+  native-shape matrix leaves stay there in flattened declaration order while
+  they fit the 128-byte inline budget.
+- Every other unpinned by-value leaf takes its own uniform buffer binding,
+  shared by the pipeline's stages like a binding (pipeline link,
   [`../program/graphics_storage_reads.md`](../program/graphics_storage_reads.md)
-  section 3). Leaves are laid out in flattened declaration order under the
-  target's uniform-block rules; a leaf only one stage reads keeps its offset
-  in both.
-- Reflection reports each packed leaf's block and byte offset, and its
-  group's block size, so a group costs at most one uniform binding for its
-  values.
-- CUDA and CPU pass a group's by-value leaves as its parameter fragment,
-  laid out by the same rule.
+  section 3): the leaves of groups above 0, aggregates (Tensor, Struct and
+  Tuple leaves, which OpenGL, OpenGL ES and Metal have no native inline
+  uniform for), and the group 0 leaves past the budget.
+- Reflection reports each inline leaf's byte offset and each spilled leaf's
+  binding.
+- CUDA and CPU pass by-value leaves in the Kernel's argument record, in
+  argument order.
+
+Packing a group's spilled leaves into one uniform block, so that a group
+costs at most one uniform binding, is part of
+[`../../proposals/program/group_partitions.md`](../../proposals/program/group_partitions.md).

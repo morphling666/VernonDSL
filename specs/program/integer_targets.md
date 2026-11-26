@@ -1,7 +1,8 @@
 # Integer color targets
 
-Status: implemented, awaiting the coordinated `COMPILER_CONTRACT_VERSION` and
-`PROGRAM_VERSION` cut (Engine extension E5, ID output). Multisampling is not
+Status: implemented (Engine extension E5, ID output). It ships in the
+coordinated version cut of
+[`../../plans/contract_version_cut.md`](../../plans/contract_version_cut.md). Multisampling is not
 planned (section 7).
 
 Picking, outlines and selection need an exact per-pixel identifier written

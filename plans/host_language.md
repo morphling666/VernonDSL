@@ -1,9 +1,9 @@
 # Host language roadmap
 
-Status: active plan, not implemented. It extends [`design.md`](design.md) and
-[`language.md`](language.md), which describe the implemented language; each
-item moves into those documents when it lands. It supersedes the ordering of
-[`../future/host_language.md`](../future/host_language.md) where they differ.
+Status: active. It extends [`../specs/host/design.md`](../specs/host/design.md) and
+[`../specs/host/language.md`](../specs/host/language.md), which describe the implemented language; each
+item moves into those documents when it lands. It replaces the rejected
+[`../proposals/future/host_language.md`](../proposals/future/host_language.md).
 
 The first consumer is the Vernon engine, which builds its systems, components
 and plugins on the Host language (Vernon `specs/world/design.md`, "Systems
@@ -30,7 +30,7 @@ from plugins"). Nothing here is specific to it.
   generates the C thunks and the nanobind module with its symbol table from
   the same module. Application concepts, such as Vernon's components, are
   generator extensions. Level 1 (`vernon_dsl.bindgen`) is implemented
-  ([`design.md`](design.md#libraries)); [`bindgen.md`](bindgen.md) proposes
+  ([`../specs/host/design.md`](../specs/host/design.md#libraries)); [`../specs/host/bindgen.md`](../specs/host/bindgen.md) proposes
   the rest.
 - **No engine concepts.** The language serves any application. An application
   expresses its own (systems, components, phases) through `vd.meta` keys,
@@ -74,34 +74,14 @@ from plugins"). Nothing here is specific to it.
   comes later; iOS forbids it in release builds and the web needs side
   modules.
 
-## Landed
+## Follow-ups
 
-The additions of reflection version 2 and the Python-mode debugging support are implemented
-and described in [`design.md`](design.md#reflection-table):
-
-- call-site reflection;
-- record `struct_size`s with striding accessors;
-- the `fini` slot;
-- the JSON form of values;
-- `HostModule.take_error`.
-
-Host modules are Program assets, described in
-[`design.md`](design.md#build-integration). A cooked object registers its table
-with VernonRuntime under the asset id. Python mode registers its own table
-under the same id, so application code finds a module by id in both modes. An asset may list several modules; they cook into one object and table.
-The asset gains variants once Host code has specializations.
-
-Call-site reflection is the type-granular first step toward the region
-effects of Vernon `architecture.md` section 11. Tracing inside compiled code
-comes after the Python-mode tools.
-
-`list[T]`, `dict[K, V]` and `str` class fields, `len` of a `str`,
-reflection version 3 with the allocator slot and generated `fini`, and
-migration that moves containers are implemented and described in
-[`design.md`](design.md#containers) and
-[`language.md`](language.md#containers), and so are list and dict locals.
-`str` locals, `+` and f-strings are implemented and described in
-[`design.md`](design.md#strings) and [`language.md`](language.md#strings).
+- A Host module asset
+  ([`../specs/host/design.md`](../specs/host/design.md#build-integration))
+  gains variants once Host code has specializations.
+- Call-site reflection is the type-granular first step toward the region
+  effects of Vernon `architecture.md` section 11. Tracing inside compiled
+  code comes after the Python-mode tools.
 
 ## Device resources
 
@@ -133,9 +113,7 @@ kernels, read back) moves to Host code unchanged.
   module receives the runtime context with its other bindings and never
   initializes a device itself.
 
-This makes TensorView and device resources part of the Host ABI, which
-[`../future/host_language.md`](../future/host_language.md#invocation-abi)
-left out of its first version.
+This makes TensorView and device resources part of the Host ABI.
 
 ## Language growth order
 
@@ -144,7 +122,7 @@ left out of its first version.
    - `match` over enums and scalars;
    - `Optional[T]` for value types;
    - comprehensions over `range` and fixed Tensors, lowered to loops;
-   - the [known gaps](language.md#known-gaps): `is`, Tensor `==`, Tuple
+   - the [known gaps](../specs/host/language.md#known-gaps): `is`, Tensor `==`, Tuple
      indexing and nested `def`.
 2. Owned containers and strings: `list`, `dict` and `str` fields and
    locals, with f-strings, have landed, and so have class values (class
@@ -157,7 +135,7 @@ left out of its first version.
 4. `Protocol` interfaces, lowered to function-pointer tables and listed in
    reflection. They give polymorphism without inheritance, so a class layout
    stays a C struct, and they serve Vernon's general traits (Vernon
-   `architecture.md` section 11). Designed in [`protocols.md`](protocols.md).
+   `architecture.md` section 11). Designed in [`../proposals/host/protocols.md`](../proposals/host/protocols.md).
 5. Errors: `raise HostError(code)` and `try`/`except` over statuses, on the
    existing status convention.
 

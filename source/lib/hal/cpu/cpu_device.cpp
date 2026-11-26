@@ -470,7 +470,7 @@ private:
     }
 
     // Whole workgroups per runner, since splitting one across threads runs the barrier-phase protocol, and enough
-    // invocations per runner to pay for waking it (specs/performance.md section 3.2).
+    // invocations per runner to pay for waking it (specs/runtime/cpu_execution.md section 2).
     size_t runnerLimit(const uint32_t grid[3], const uint32_t workgroup[3]) const {
         const uint64_t groups = uint64_t{grid[0]} * grid[1] * grid[2];
         const uint64_t invocations = groups * workgroup[0] * workgroup[1] * workgroup[2];

@@ -1,14 +1,15 @@
 # Vernon DSL language contract
 
-> **Status: language-v4 normative target, partially implemented under the
-> current `COMPILER_CONTRACT_VERSION` in `versions.toml`. Released builds remain
-> frontend version 3 until every required v4 acceptance gate passes. There is
+> **Status: normative definition of language v4 under the current
+> `COMPILER_CONTRACT_VERSION` in `versions.toml`. Released builds declare
+> frontend version 3 until every gate of
+> [`../../plans/language_v4.md`](../../plans/language_v4.md) passes. There is
 > no independent numeric `FRONTEND_VERSION` axis.**
 >
-> The checked phases in `future_language_roadmap.md` are implemented in source
-> and tested where noted. Unchecked sections and the language-v4 work in
-> the [project roadmap](../roadmap.md#language-v4) remain unavailable as end-to-end
-> guarantees. Git history is the archive for superseded contract text.
+> A region is an end-to-end guarantee once its gate in that plan passes; the
+> open gates and the language-v4 work of the
+> [project roadmap](../../plans/roadmap.md#2-language-v4) name what is not
+> yet guaranteed. Git history is the archive for superseded contract text.
 
 Vernon is a statically typed GPU and graphics DSL embedded in Python syntax.
 The frontend parses source without importing or executing the shader module.
@@ -40,7 +41,7 @@ semantics.
 `bool`, `i32`, `u32`, `f16`, `f32`, and `f64` are scalar Values. Python `int`
 and `float` are annotation and explicit-cast aliases for `i32` and `f32`.
 Language `u32` is ABI metadata; MLIR storage is signless `i32`. See
-[compiler design](../compiler/design.md#mlir-storage-vs-language-abi-dtype).
+[compiler design](../compiler/design.md#logical-types-and-abi-materialization).
 
 Integer and floating literals remain contextual until constraints are solved.
 Unconstrained literals default to `i32` and `f32`. Safe implicit conversions
@@ -597,8 +598,9 @@ after reserving the pinned ones. Groups and packing are defined by
 [`placement.md`](placement.md).
 
 Kernel parameters bind in argument order: set 0, at the flattened binding of
-their argument, until Kernel placement lands with uniform packing
-([`placement.md`](placement.md) section 4).
+their argument
+([`../../proposals/program/group_partitions.md`](../../proposals/program/group_partitions.md)
+proposes Kernel placement by `set`).
 A Kernel parameter or params leaf annotated with `resource(...)`, or with
 `uniform(...)` that gives a set or binding, fails with
 `kernel parameters bind in argument order; set and binding apply only to graphics stages`.

@@ -1,10 +1,9 @@
 # Recorded draws
 
-Status: the Runtime slice (sections 2, 4, 5, 7, 8 and 9) is implemented over
-linked schedules; the compiler partitions of section 6 and the base constants
-of section 7 are pending (section 13). On acceptance it
-amends the contracts listed in section 12 under one coordinated
-`COMPILER_CONTRACT_VERSION` and `PROGRAM_VERSION` cut. A pass table is a
+Status: implemented over linked schedules. Per-group native bindings
+(section 6) are
+[`../../proposals/program/group_partitions.md`](../../proposals/program/group_partitions.md).
+A pass table is a
 pass's structure; its draws may be a draw stream of records
 ([`../runtime/architecture_v2.md`](../runtime/architecture_v2.md) section 11).
 
@@ -164,16 +163,11 @@ the common per-draw switch touches only the switched native state:
 - Set-based targets give each set its own native object: a descriptor set on
   Vulkan, a descriptor table on D3D12, an argument buffer on Metal. A set at
   or above the target's set limit fails compilation.
-- Every TensorView metadata carrier is in set 0, one per module, until
-  per-set carriers land with uniform packing
-  ([`../language/placement.md`](../language/placement.md) section 4).
+- Every TensorView metadata carrier is in set 0, one per module.
 - OpenGL keeps flat bindings, unique across sets.
 
-Runtime reads these partitions from the target implementation records it
-already validates. A sealed set that covers exactly one partition binds as
-one native object. A set that covers part of a partition, or several
-partitions, is still valid; Runtime composes the native state for it at a
-higher cost.
+Runtime builds a sealed set's native state per parameter, once per set,
+pipeline and slot group (section 12), whichever partitions the set covers.
 
 ## 7. Pass tables
 
@@ -219,11 +213,12 @@ Rules:
   state the pipeline supports.
 - `instance_index` equals `first_instance` plus the instance ordinal on every
   backend; a backend whose native value excludes the base adds it through a
-  Runtime-supplied constant. For `draw_indexed`, `vertex_index` equals the
-  index value plus `base_vertex`. Until the compiler emits that constant,
-  D3D12 and OpenGL fail a draw with a nonzero `first_instance`, and D3D12
-  one with a nonzero `base_vertex`, instead of drawing with a different
-  index.
+  Runtime-supplied constant: a root constant at `kDirectXDrawOffsetsRegister`
+  on D3D12, the `SPIRV_Cross_BaseInstance` uniform on OpenGL. For
+  `draw_indexed`, `vertex_index` equals the index value plus `base_vertex`.
+  OpenGL without base-instance draws fails a draw whose `first_instance` is
+  not a multiple of every vertex divisor above 1, and OpenGL without
+  base-vertex draws fails a nonzero `base_vertex`.
 - Resources reached through binding sets, entry arguments and index buffers
   must not be written by any Node of the same call. Anything a Node writes is
   a fixed endpoint bound through ordinary accesses, which keeps the hazard
@@ -272,7 +267,7 @@ the pass and entry.
 ## 10. Outside this design
 
 - **GPU-produced draws** are specified in
-  [`indirect_draws.md`](indirect_draws.md): indirect draw commands whose
+  [`../../proposals/program/indirect_draws.md`](../../proposals/program/indirect_draws.md): indirect draw commands whose
   argument and count buffers are static Node accesses. Indirect draws switch
   no binding sets; per-object data comes from tables indexed by
   `draw_index`.
@@ -298,8 +293,8 @@ Run on every backend with graphics support:
    render scope per pass.
 7. A compute Node writes a fixed TensorView endpoint that the table's draws
    read, and the write is ordered first.
-8. A binding set covering one group binds as one native object on set-based
-   backends; a binding set covering part of a group draws the same pixels.
+8. A binding set covering one group and a binding set covering part of a
+   group draw the same pixels.
 9. The same cooked pipeline draws standalone and in a pass table, with no
    recook.
 10. Every diagnostic in section 9 is produced with its code, phase, path, and
@@ -307,40 +302,13 @@ Run on every backend with graphics support:
 11. A table kept at one revision draws new host stream counts (an instance
     count of 0, fewer records) in every following call without replanning.
 
-## 12. Contract changes on acceptance
+## 12. Implementation decisions
 
-- [`execution_manifest.md`](execution_manifest.md): section 2 admits
-  pass tables; section 11.5 states that a graphics Node draws a pass table;
-  section 18 adds the diagnostics; section 15.1 stops requiring one
-  specialization key for all ProgramGraph children, which composition does
-  not require.
-- [`graphics_storage_reads.md`](graphics_storage_reads.md) sections 2 to 4
-  and [`../language/contract.md`](../language/contract.md) section 6.4:
-  metadata carriers and native binding partitions follow top-level group
-  occurrences instead of one descriptor set 0.
-- [`graphics_execution.md`](graphics_execution.md): section 5 lists pass
-  tables as a DrawCommand form.
-- [`../runtime/design.md`](../runtime/design.md): graphics pipelines and
-  binding sets join the owner model.
-
-## 13. Implementation status and decisions
-
-Pending:
-
-- **Base constants (section 7)** and **group partitions (section 6, acceptance
-  8)** belong to the compiler cut, which is deferred until an Engine renderer
-  needs them. Until then a set's native state is per-parameter: it is built
-  once per set, pipeline and slot group. D3D12 and OpenGL reject draws with
-  a nonzero `first_instance` (D3D12 also a nonzero `base_vertex`).
 - A Program parameter typed as a TensorView that feeds a `uniform()` Stage
   parameter cooks with a descriptor TensorView reflection but a push-constant
   implementation and no metadata carrier, so the bundle fails to load
   (`PROGRAM_REFLECTION_MISMATCH`). Per-draw uniforms in the pass-table
-  fixture are therefore host values. Whether a TensorView may feed a uniform
-  is a language-contract question that the compiler cut must settle.
-
-Decisions:
-
+  fixture are therefore host values.
 - A table with no entries plans its render targets like a drawing Node, so
   clear-only passes need no Runtime special case.
 - The pipeline-0 state of a Node is cached on the executable and holds no

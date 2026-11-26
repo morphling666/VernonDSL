@@ -4,7 +4,7 @@ Status: active language-v4 roadmap.
 
 The released Python frontend remains language version 3. There is no numeric
 `FRONTEND_VERSION` constant. Version 4 is the target defined by
-[`contract.md`](contract.md) and will be declared only after every required gate
+[`../specs/language/contract.md`](../specs/language/contract.md) and will be declared only after every required gate
 below passes.
 
 Implemented foundations include:
@@ -28,7 +28,7 @@ correctness guarantees are complete.
 ### First-order VJP autodiff
 
 The normative design is
-[`../autodiff/contract.md`](../autodiff/contract.md). Compute Program VJP,
+[`../specs/autodiff/contract.md`](../specs/autodiff/contract.md). Compute Program VJP,
 including standalone kernels and Modules, is implemented. Remaining v4 gates
 are:
 

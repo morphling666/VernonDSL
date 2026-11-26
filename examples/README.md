@@ -114,7 +114,7 @@ multiply-adds unless `--numba-fma on`, as VernonDSL does not fuse them.
 from numpy arrays to numpy arrays, as a numpy caller pays. Results and their attribution are in
 [`reports/benchmarks/numba_comparison.md`](../reports/benchmarks/numba_comparison.md).
 The language gaps the workloads ran into are in
-[`specs/language/kernel_limitations.md`](../specs/language/kernel_limitations.md).
+[`docs/kernel_limitations.md`](../docs/kernel_limitations.md).
 
 ## Advanced compute and PBR examples
 

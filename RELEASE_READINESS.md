@@ -11,7 +11,7 @@ source.
 - latest released version 0.1.1;
 - release target 0.1.2;
 - Compiler Contract 1;
-- Program Version 1;
+- Program Version 2;
 - CPython 3.11 through 3.14;
 - Windows x64, Linux x64, and Apple Silicon macOS wheels;
 - wheel-only distribution with no sdist, Intel macOS, PyPy, or 32-bit wheel.
@@ -24,7 +24,7 @@ Backend capabilities are defined by [`RELEASE_NOTES.md`](RELEASE_NOTES.md) and
 ## Required pre-publication gates
 
 - [x] `versions.toml` and all generated files report release 0.1.2, Compiler
-      Contract 1, and Program Version 1.
+      Contract 1, and Program Version 2.
 - [x] Native builds and all CTest tests pass on Linux, macOS, and Windows.
 - [x] The complete Python suite and MLIR lit suite pass on every required host.
 - [x] Cross-backend language and Program matrices run every applicable case;

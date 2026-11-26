@@ -1,6 +1,6 @@
 # Numerical and representation optimization
 
-Status: future design, not a current VernonDSL contract.
+Status: proposed. Not a current VernonDSL contract.
 
 This document defines mixed precision, quantized values, accumulation,
 calibration, transfer representation, and numerical quality as one dimension
@@ -315,6 +315,6 @@ before execution.
 - Round-trip canonical representation across at least two backends.
 - Evaluate domain quality and performance.
 
-Delivery and acceptance gates, including the initial grouped INT4 workload,
-are owned solely by
-[`implementation_roadmap.md`](implementation_roadmap.md).
+No delivery plan exists; one is written in
+[`../../plans/`](../../plans/README.md) when this work starts, with engine
+workloads as its acceptance.

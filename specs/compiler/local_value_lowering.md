@@ -117,3 +117,11 @@ An unpromoted `tensor.insert` expands to `tensor.from_elements` over the
 unchanged elements, with an `arith.select` on index equality per element for
 a dynamic index. That is the contract's register form; it is cheap for the
 small Tensors that stay unpromoted.
+
+## 4. Rejected alternative
+
+Mutable local Storage (a private-address-space TensorView) would let helpers
+take a local by reference, its only advantage over Value updates. It costs
+alias and effect rules, functionalizing the mutation for autodiff, and a
+fourth address space in reflection. Promotion gives the same O(1) updates
+without them.

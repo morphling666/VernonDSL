@@ -1,10 +1,9 @@
 # Debug labels and timings
 
-Status: labels (section 2) and timings (section 3) implemented (Engine
-extension E8, profiling), and the engine uses them as section 5 describes;
-awaiting the `PROGRAM_VERSION` cut. Metal records labels, is unverified on
-hardware, and reports no timings yet. The
-cut amends the contracts listed in section 7.
+Status: labels (section 2) and timings (section 3) are implemented (Engine
+extension E8, profiling), and the engine uses them as section 5 describes.
+Metal records labels, is unverified on hardware, and reports no timings.
+The contracts that carry them are listed in section 7.
 
 A renderer is profiled by pass and inspected by draw: a capture tool
 (RenderDoc, PIX, Xcode, Nsight) must show each pass under its name with its
@@ -197,16 +196,16 @@ Timings, on every backend:
 6. Fused Nodes appear as one scope with `node_count` greater than 1.
 7. A call's scopes report `NOT_READY` until a wait for its point returns.
 
-## 7. Contract changes on acceptance
+## 7. Contracts
 
-- [`design.md`](design.md): schedule calls emit debug groups and optional
-  timings (applied in section 8).
+- [`design.md`](design.md) section 8: schedule calls emit debug groups and
+  optional timings.
 - [`../program/recorded_draws.md`](../program/recorded_draws.md): the
-  recording gains the three debug commands and the balance rule (applied).
+  recording has the three debug commands and the balance rule.
 - [`../program/execution_manifest.md`](../program/execution_manifest.md):
-  `name` is also the debug label (applied).
+  `name` is also the debug label.
 - `VernonRuntime.h` and `VernonSchedule.h` (`PROGRAM_VERSION`): the label
-  functions, command kinds and `AddProgram` label are in place, as are
+  functions, command kinds and `AddProgram` label, and
   `vernonScheduleSetTimings` and `vernonScheduleGetScopeTimings`.
 
 ## 8. Recorded spans on GL and CUDA

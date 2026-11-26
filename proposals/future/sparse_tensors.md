@@ -1,6 +1,6 @@
 # Sparse tensors
 
-Status: proposal. Nothing here is current contract. Adopting it amends
+Status: proposed. Nothing here is current contract. Adopting it amends
 `language/contract.md` section 3.5 ("Dense-only core") and adds sparse rules to
 `autodiff/contract.md`. It builds on local Value updates and static expansion in
 [`value_updates_and_static_structure.md`](value_updates_and_static_structure.md).
@@ -119,10 +119,10 @@ operation at compile time; a runtime pattern executes it.
 | Operation | Static pattern | Runtime pattern |
 | --- | --- | --- |
 | `a[i, j]` read | compile-time resolved: an entry, or the constant zero | O(1) dense levels, O(m) N:M; rejected on compressed levels (proposal 13.2) |
-| `a[i, j] = v` | allowed only for pattern entries, checked at compile time: `(i, j) is not in pattern` | same levels as reads; absence is a contract violation |
+| `a.at[i, j].set(v)` (Value), `a[i, j] = v` (Storage) | allowed only for pattern entries, checked at compile time: `(i, j) is not in pattern` | same levels as reads; absence is a contract violation |
 | `e = vd.sparse.find(a, i, j)` | compile-time entry or invalid handle | O(log k) binary search; requires `ordered`; `e.valid` reports presence |
 | `for e in vd.sparse.entries(a)` and `entries(a, row=i)` | expanded at compile time; `e.index` is compile-time | runtime loop over positions |
-| `a[e]`, `a[e] = v` with an entry handle | O(1) | O(1) |
+| `a[e]`, `a.at[e].set(v)` or `a[e] = v` with an entry handle | O(1) | O(1) |
 | `vd.sparse.has(a, i, j)` | compile-time bool | runtime bool |
 | `vd.sparse.intersect(r0, r1)`, `union(r0, r1)` | compile-time pairs of entries | merge loop; requires `ordered` |
 | `vd.sparse.nnz(a)`, `a.row(i)` | constants | descriptor reads |
@@ -130,8 +130,9 @@ operation at compile time; a runtime pattern executes it.
 - Iterating a static pattern is inherently compile-time, so loops over
   `entries` of a `SparseTensor` need no `vd.static` marker. Their loop
   variables are compile-time.
-- Updates of a `SparseTensor` Value use local-update sugar (`a[e] = v`,
-  `a[i, j] = v`) and keep the pattern.
+- Updates of a `SparseTensor` Value use the Value update spelling
+  (`a = a.at[e].set(v)`, `a = a.at[i, j].add(v)`), and keep the pattern;
+  assignment stays the spelling for `SparseStorage` and `SparseView`.
 - No operation changes a pattern. A different pattern means a different
   value or storage.
 
@@ -181,7 +182,7 @@ def cholesky(h: vd.SparseTensor[vd.f32, (N, N), H]) -> vd.SparseTensor[vd.f32, (
         s = l[e]
         for p, q in vd.sparse.intersect(l.row(i), l.row(j), below=j):
             s = s - l[p] * l[q]
-        l[e] = vd.sqrt(s) if i == j else s / l[j, j]
+        l = l.at[e].set(vd.sqrt(s) if i == j else s / l[j, j])
     return l
 ```
 

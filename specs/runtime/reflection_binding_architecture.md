@@ -11,7 +11,7 @@ Normative Program fields are defined by
 [`../program/execution_manifest.md`](../program/execution_manifest.md).
 Runtime ownership and execution are defined by [`design.md`](design.md).
 TensorView metadata transport is defined by
-[`tensor_view_metadata_abi_plan.md`](tensor_view_metadata_abi_plan.md).
+[`tensor_view_metadata_abi.md`](tensor_view_metadata_abi.md).
 This document does not introduce a second manifest schema.
 
 ## 1. Decision summary

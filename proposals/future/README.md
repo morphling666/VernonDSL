@@ -22,16 +22,17 @@ release with implementation, compatibility rules, and acceptance coverage.
    numerical quality.
 5. [`backend_lowering.md`](backend_lowering.md) — CUDA Tile IR, portable target
    paths, artifacts, capability qualification, and fallback.
-6. [`implementation_roadmap.md`](implementation_roadmap.md) — current code
-   entry points, PR sequence, validation workloads, metrics, and release gates.
 
-Interactive walkthrough:
+The compiler's output is schedule fragments in the current artifact form,
+linked and executed by the current runtime
+([`architecture.md`](architecture.md#48-lowering-into-the-runtime)).
 
-- [`llm_joint_optimization_case_study.html`](llm_joint_optimization_case_study.html)
-  — a concrete MoE decoder case study showing how generic partition,
-  placement, partial-value, redistribution, fusion, and representation rules
-  derive attention variants and plans conventionally described as DP, TP, CP,
-  EP, and PP, and how the same interfaces serve every candidate generator.
+Optional research track, not required by the documents above:
+
+- [`agent_generators.md`](agent_generators.md) — agents as candidate
+  generators, generated cost extensions, insight promotion, and the
+  interactive MoE decoder case study
+  ([`llm_joint_optimization_case_study.html`](llm_joint_optimization_case_study.html)).
 
 Each compiler fact has one owner:
 
@@ -42,16 +43,18 @@ Each compiler fact has one owner:
 | How are candidates searched, costed, and learned from? | `joint_planner.md` |
 | What are the numerical and representation semantics? | `numerical_representation.md` |
 | How does a verified leaf become a target artifact? | `backend_lowering.md` |
-| In what order is the system delivered and accepted? | `implementation_roadmap.md` |
+| In what order is the system delivered and accepted? | a plan written when the work starts |
 
 ## Orthogonal language track
 
-- [`host_language.md`](host_language.md) — restricted Host language, native
-  interop, desktop AOT, and browser WebAssembly. This is a separate track from
-  the distributed device optimizer.
+- [`host_language.md`](host_language.md) — rejected. The Host language was
+  built with a different design; see
+  [`../../specs/host/language.md`](../../specs/host/language.md) and
+  [`../../plans/host_language.md`](../../plans/host_language.md).
 - [`value_updates_and_static_structure.md`](value_updates_and_static_structure.md)
-  — local Value updates, block access, `vd.static` expansion, constant
-  specializations, and their autodiff rules.
+  — what remains of local Value updates: construction from computed rows,
+  `vd.static` beyond `range`, constant Values and specializations, and replay
+  residuals.
 - [`shared_declarations.md`](shared_declarations.md) — shared `@vd.struct`
   and `@vd.func` across device, Host and C++: one meaning, one checked
   layout, performance, metadata, and the C++ surface of Host modules.
@@ -84,10 +87,10 @@ Each compiler fact has one owner:
   measurement, counterexample, and qualification evidence.
 - `OptimizationMemory`: versioned successful and failed decision/evidence
   records used through retrieval and adaptation.
-- `PhysicalPlanVariant`: future immutable resolved-plan alternative selectable
-  by Runtime. It is distinct from the current compile-time Program typed
-  specialization variant and requires a versioned installation/selection
-  contract.
+- `PhysicalPlanVariant`: an immutable alternative schedule fragment installed
+  in a Program artifact, which the linker selects when a graph links. It is
+  distinct from the current compile-time Program typed specialization variant
+  and requires a versioned extension of the artifact's fragment section.
 
 Human strategy names such as DP, TP, PP, CP, and EP are optional validation
 recipes. They are not core IR, automatic-planner actions, or cost features.
@@ -103,6 +106,6 @@ recipes. They are not core IR, automatic-planner actions, or cost features.
 - Cost models rank legal plans; they do not own correctness.
 - Every candidate generator passes the same typed decision, verifier,
   reference, independent calibration, measurement, and installation contracts.
-- A future versioned Runtime policy may select only installed validated
-  `PhysicalPlanVariant` records.
+- The linker selects only installed validated `PhysicalPlanVariant`
+  fragments; nothing plans per call.
 - Backend fast paths have a valid fallback or explicit unsupported diagnostic.

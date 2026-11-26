@@ -1,8 +1,14 @@
 # Shared declarations
 
-Status: proposal under discussion; not implemented. Current behavior is in
-[`../host/language.md`](../host/language.md) and
-[`../language/contract.md`](../language/contract.md).
+Status: proposed, partly implemented. `@vd.struct(shared=True)` and
+`@vd.func(shared=True)`, their declaration-site checks, the Host layout check
+(`hostlang/native.py` `check_layout`) and the header `offsetof` asserts are
+implemented and described in
+[`../../specs/host/language.md`](../../specs/host/language.md) and
+[`../../specs/host/design.md`](../../specs/host/design.md). Still proposed:
+`meta=` on `@vd.func`, `vd.meta_of`, and the cook-time check of a Host Struct's
+layout against device Program reflection. Device-side rules are in
+[`../../specs/language/contract.md`](../../specs/language/contract.md).
 
 ## Goal
 
@@ -57,9 +63,9 @@ computes offsets, so agreement is checked, not assumed.
   may hold (fixed-width scalars, one-byte `bool`, arrays and nested Structs;
   no bitfields, packing pragmas or virtual members).
 - **Device storages.** Stages read storage records at the canonical Value
-  layout ([`../language/contract.md`](../language/contract.md#24-portable-value-abi-layout)),
+  layout ([`../../specs/language/contract.md`](../../specs/language/contract.md#24-portable-value-abi-layout)),
   which SPIR-V lowering emits as scalar leaves at the canonical offsets, not
-  std430 offsets ([`../compiler/design.md`](../compiler/design.md)). For a
+  std430 offsets ([`../../specs/compiler/design.md`](../../specs/compiler/design.md)). For a
   storage the canonical layout and the Host layout are the same rule, so the
   array C++ fills through the header's `Hull` is the `TensorStorage[Hull]` a
   kernel reads.

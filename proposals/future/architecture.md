@@ -1,6 +1,6 @@
 # Future compiler architecture
 
-Status: future design, not a current VernonDSL contract.
+Status: proposed. Not a current VernonDSL contract.
 
 This document is the architectural entry point for Vernon's future optimizing
 compiler. It defines the questions answered by each layer, the authority of
@@ -13,13 +13,13 @@ Detailed contracts are split into:
 - [`optimization_ir.md`](optimization_ir.md): analysis interfaces, distributed
   primitives, fusion, tile tasks, schedules, and verification;
 - [`joint_planner.md`](joint_planner.md): topology, joint search, cost models,
-  profiles, measurement, and agents;
+  profiles, and measurement;
+- [`agent_generators.md`](agent_generators.md): the optional agent research
+  track;
 - [`numerical_representation.md`](numerical_representation.md): mixed
   precision, quantization, storage encodings, accumulation, and quality;
 - [`backend_lowering.md`](backend_lowering.md): target IRs, artifacts, and
   fallback policy;
-- [`implementation_roadmap.md`](implementation_roadmap.md): implementation
-  sequence and acceptance workloads.
 
 Nothing here changes the current Program, compiler, manifest, Runtime, HAL, or
 public ABI. A future design becomes current only through a separately
@@ -81,7 +81,7 @@ flowchart TB
     Tasks["4. Asynchronous task graph"]
     Physical["5. Typed physical specialization"]
     Target["6. Target leaf lowering"]
-    Resolved["7. Future physical-plan variants"]
+    Resolved["7. Schedule-fragment variants in the artifact"]
     Planner["Joint planner"]
     Generators["CandidateGenerator set"]
     Verify["Composable verifiers"]
@@ -222,7 +222,8 @@ After placement, every required action is explicit:
 - representation conversion;
 - synchronization and completion;
 - graphics;
-- allocation, prefetch, eviction, publication, or I/O where applicable.
+- allocation, prefetch, eviction, export to a fragment boundary, or I/O
+  where applicable.
 
 Tasks reference Program facts and logical-plan provenance. They do not redefine
 Values, effects, or meaning. Overlap is represented by dependencies and
@@ -256,19 +257,48 @@ progress, Program numerics, or fallback.
 
 The future compiler may produce immutable `PhysicalPlanVariant` records
 containing artifacts, task execution, capability requirements, and fallback.
-Runtime may select among installed physical-plan variants using declared
-shape, phase, resource, or telemetry buckets. This concept is distinct from
+The linker selects among installed variants when a graph links, by declared
+shape, phase, or resource bucket (section 4.8); telemetry informs which
+variants are cooked, not which one a call runs. This concept is distinct from
 the current compile-time Program typed specialization variant and requires a
-separately versioned serialization, installation, and selection contract. A
-materially new plan is compiled, validated, and installed as another physical
-plan variant.
+versioned extension of the artifact's fragment section. A materially new plan
+is compiled, validated, and installed as another physical plan variant.
 
 Runtime does not invent synchronization, representations, partitioning, or
 unchecked schedules.
 
+### 4.8 Lowering into the runtime
+
+The compiler's output is the current artifact form of
+[`../../specs/runtime/architecture_v2.md`](../../specs/runtime/architecture_v2.md),
+not a new execution engine:
+
+- **A physical-plan variant is a schedule fragment** (section 4.1 there): its
+  tasks become the fragment's dispatches, passes and copies with their
+  access lists, its buffers become boundaries, constants and transients
+  sized by shape symbols, and its leaf lowerings become the artifact's
+  Stages. Variants of one Program are alternative fragments in one artifact.
+- **Placement is a fragment annotation.** Each operation and buffer names
+  its device, and communication tasks are explicit copies or collective
+  operations between them. The linker honours placement and still decides
+  queues, barriers, arenas and render scopes for the whole graph (sections
+  4.2 and 14 there); a cross-device edge is a transfer plus a semaphore
+  wait.
+- **Variants are selected when a graph links**, never per call. A variant
+  bucket that changes with shape behaves as a capacity class: crossing it
+  relinks, and inside it grids and sizes stay data.
+- **Fusion stays in the compiler**, inside a Program or a Module of several,
+  because the linker must not run a kernel compiler (section 18 there).
+  Fusion across separately cooked Programs requires cooking them as one
+  Module.
+
+The runtime gains only the device and collective operation kinds the HAL
+does not yet have. No task-graph executor, per-call planner or second
+artifact format is introduced.
+
 ## 5. Authority matrix
 
-| Fact | Program | Logical plan | Async tasks | Physical IR | Resolved plan |
+| Fact | Program | Logical plan | Async tasks | Physical IR | Linked schedule |
 | --- | :---: | :---: | :---: | :---: | :---: |
 | Values, Storages, operations, effects | owner | reference | reference | projection | validated |
 | Index, shape, numerical semantics | owner | projection | projection | local projection | validated |
@@ -434,11 +464,11 @@ Every selected plan explains how constraints were applied.
 
 Executable compute implements a user-authored or compiler-generated semantic
 region. Its physical implementation may originate from deterministic lowering,
-schedule search, an agent lowering pass, or another registered synthesizer.
+schedule search, or another registered synthesizer.
 Every generated implementation records its semantic mapping, assumptions,
 generator identity, target, validation evidence, and fallback.
 
-An agent may emit Vernon physical IR, an external DSL, a target IR, or a lower
+A generator may emit Vernon physical IR, an external DSL, a target IR, or a lower
 target representation directly. Vernon does not require all generators to pass
 through one canonical target DSL. The lower the output level, the more
 implementation detail must be recovered by target parsing, resource analysis,
@@ -464,17 +494,11 @@ a separately declared target toolchain requires it.
 - Every optimized candidate has a reference, split point, fallback, or
   explicit unsupported-target diagnostic.
 - Cost and measurement select candidates but never mutate semantics.
-- Under a future versioned selection contract, Runtime selects only installed
-  validated `PhysicalPlanVariant` records.
+- The linker selects only installed validated `PhysicalPlanVariant`
+  fragments, when a graph links.
 - All candidate generators consume the same operation-analysis contracts and
   implement one proposal and acceptance protocol; generator type does not
   create another semantic path.
-- Agents may propose graph plans, fusion algorithms, target implementations,
-  and cost extensions; they do not own semantics, correctness, or performance
-  evidence.
-- Explicit accounting and calibrated models remain the shared evaluation
-  language; agent intuition is a proposal prior and measurement is performance
-  evidence.
 - Current public contracts remain unchanged until a versioned release.
 
 ## 13. Non-goals

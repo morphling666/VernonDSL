@@ -1,6 +1,6 @@
 # Linked kernel launches on graphics devices
 
-Status: accepted design. It extends the one-node linked launch of
+Status: implemented. It extends the one-node linked launch of
 [`architecture_v2.md`](architecture_v2.md) from the CPU and CUDA to every
 graphics device (Vulkan, D3D12, OpenGL, Metal), so that an eager kernel
 call costs about the same on every GPU backend.

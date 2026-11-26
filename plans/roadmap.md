@@ -1,14 +1,14 @@
 # VernonDSL roadmap
 
-Status: forward-looking project roadmap.
+Status: active.
 
-Current contracts and architecture are indexed in [`README.md`](README.md).
+Current contracts and architecture are indexed in [`../specs/README.md`](../specs/README.md).
 Completed milestones and migrations belong in release notes and Git history.
 
 ## 1. Release verification
 
 - Complete the unchecked release gates in
-  [`testing/cross_backend_language_testing_plan.md`](testing/cross_backend_language_testing_plan.md).
+  [`cross_backend_language_testing.md`](cross_backend_language_testing.md).
 - Complete every gate in [`../RELEASE_READINESS.md`](../RELEASE_READINESS.md)
   on the exact release commit.
 - Add deterministic and malformed-input fuzzing for source, Program,
@@ -17,7 +17,7 @@ Completed milestones and migrations belong in release notes and Git history.
 ## 2. Language v4
 
 Remaining declaration gates are defined in
-[`language/future_language_roadmap.md`](language/future_language_roadmap.md):
+[`language_v4.md`](language_v4.md):
 
 - complete cross-backend workgroup storage, barrier, and atomic execution
   evidence;
@@ -56,7 +56,7 @@ Value/Storage/Resource category.
 - Keep engine-owned graph/encoder embedding separate from the canonical
   Program load, bind, and invoke API.
 - The proposed distributed compiler is documented under
-  [`future/README.md`](future/README.md). Before implementation reaches
+  [`../proposals/future/README.md`](../proposals/future/README.md). Before implementation reaches
   Runtime, accept a versioned ownership, topology, synchronization, failure,
   transport, and deployment contract.
 
@@ -81,29 +81,24 @@ Value/Storage/Resource category.
   source-language behavior.
 - Keep compiler target availability distinct from runtime hardware
   availability.
+- A WebGPU HAL backend. The HAL interface already maps every operation to
+  WebGPU ([`../specs/runtime/architecture_v2.md`](../specs/runtime/architecture_v2.md)
+  section 16.3); no backend implements it.
 
 ## 7. Host language
 
-The proposed Host domain is specified in
-[`future/host_language.md`](future/host_language.md). Before implementation it
-requires:
-
-- a versioned Host semantic and extern ABI;
-- deterministic interpreted and AOT behavior;
-- desktop and wasm32 linking/lifetime rules;
-- one acceptance workload with matching interpreted, native, and browser
-  results.
-
-The first Host-language milestone may remain independent of device dispatch.
-A later Host-to-Program integration must compose already validated Programs
-through the public Program lifecycle rather than embedding Python or exposing
-private Runtime scheduling objects.
+The Host language is implemented
+([`../specs/host/language.md`](../specs/host/language.md)); its next features
+are [`host_language.md`](host_language.md). Host-to-Program integration (its
+Device resources item) must compose already validated Programs through the
+public Program lifecycle rather than embedding Python or exposing private
+Runtime scheduling objects.
 
 ## 8. Performance policy
 
 The runtime architecture is
-[`runtime/architecture_v2.md`](runtime/architecture_v2.md); the performance
-design and its phases are [`performance.md`](performance.md).
+[`../specs/runtime/architecture_v2.md`](../specs/runtime/architecture_v2.md); the performance
+design and its phases are [`../proposals/performance.md`](../proposals/performance.md).
 
 - Optimize only from reproducible reports stored outside `specs/`.
 - Keep correctness, failure transaction, determinism, and memory-budget gates
