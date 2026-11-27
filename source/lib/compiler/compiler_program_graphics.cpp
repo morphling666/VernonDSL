@@ -296,7 +296,6 @@ bool buildCanonicalGraphicsInterfaces(const llvm::json::Object &compiledReflecti
                     nullptr,
                     logicalValue->getObject("value_layout"),
                     {},
-                    {},
                     vertexAttribute,
                     kind == "tensor_value",
                 };

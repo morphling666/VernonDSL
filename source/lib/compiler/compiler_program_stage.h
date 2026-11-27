@@ -44,7 +44,6 @@ struct ProgramEndpointExpectation {
     const llvm::json::Array *physicalShape{};
     const llvm::json::Object *layout{};
     llvm::StringRef role;
-    llvm::StringRef carrier;
     bool vertexElement{};
     bool canonicalValueLayout{};
 };
@@ -67,9 +66,6 @@ std::optional<int64_t> ensureProgramResourceAccess(int64_t valueId, bool attachm
                                                    std::map<int64_t, ProgramLogicalResource> &resources,
                                                    std::map<int64_t, int64_t> &accessByValue,
                                                    llvm::json::Array &accesses);
-
-bool compatibleProgramBindingShape(llvm::StringRef role, llvm::StringRef carrier, const llvm::json::Array *logical,
-                                   const llvm::json::Array *physical);
 
 std::optional<size_t> resolveProgramValueLeafIndex(const llvm::json::Object &layout, llvm::StringRef source,
                                                    llvm::StringRef parameter);

@@ -28,11 +28,19 @@ set_property(
     PROPERTY CMAKE_CONFIGURE_DEPENDS "${VERNON_REPOSITORY_ROOT}/python/tests/language_contract_cases.py"
              "${VERNON_REPOSITORY_ROOT}/python/tests/generate_language_contract_acceptance_cmake.py")
 
+# Tests run with HAL validation on, so validation messages fail them; `1` uses a layer only where one is installed.
+set(VERNON_TEST_HAL_VALIDATION
+    "1"
+    CACHE STRING "VERNON_HAL_VALIDATION for the tests: 0, 1, require or gpu")
+
 function(vernon_discover_gtests target)
     if(MSVC)
         target_compile_options(${target} PRIVATE /EHsc)
     endif()
-    gtest_discover_tests(${target} DISCOVERY_MODE POST_BUILD WORKING_DIRECTORY "${VERNON_TEST_BINARY_ROOT}" ${ARGN})
+    gtest_discover_tests(
+        ${target} DISCOVERY_MODE POST_BUILD
+        WORKING_DIRECTORY "${VERNON_TEST_BINARY_ROOT}"
+        PROPERTIES ENVIRONMENT "VERNON_HAL_VALIDATION=${VERNON_TEST_HAL_VALIDATION}" ${ARGN})
 endfunction()
 
 function(vernon_enable_glfw_context_owner_for_test target)
@@ -184,6 +192,7 @@ if(TARGET VernonRuntime)
         runtime/dirty_range_set_test.cpp
         runtime/graphics_invocation_planner_test.cpp
         runtime/hal_resources_test.cpp
+        runtime/hal_validation_test.cpp
         runtime/program_manifest_test.cpp
         runtime/program_tensor_copy_test.cpp
         runtime/resolved_execution_plan_test.cpp
@@ -206,6 +215,9 @@ if(TARGET VernonRuntime)
                 "${VERNON_REPOSITORY_ROOT}/python/vernon_dsl/hostlang/include")
     target_link_libraries(VernonRuntimeTests PRIVATE GTest::gtest_main Vernon::RuntimeTesting
                                                      nlohmann_json::nlohmann_json)
+    if(VERNON_ENABLE_DIRECTX12_RUNTIME)
+        target_compile_definitions(VernonRuntimeTests PRIVATE VERNON_HAS_DIRECTX12_RUNTIME=1)
+    endif()
     vernon_enable_glfw_context_owner_for_test(VernonRuntimeTests)
     add_dependencies(VernonRuntimeTests VernonRuntimeAutodiffAbiCHeaderCheck VernonRuntimePublicCHeaderCheck)
     add_executable(VernonRuntimeCpuWorkgroupTests runtime/cpu_workgroup_dispatch_test.cpp)
@@ -1100,6 +1112,33 @@ if(TARGET VernonDSLCompiler)
     add_dependencies(VernonCompilerTests vernon-opt vernon-compile)
     vernon_discover_gtests(VernonCompilerTests)
 
+    # The C API fuzz target, replayed over the lit modules and the checked-in seeds in every build; with
+    # VERNON_ENABLE_FUZZER it is also a libFuzzer binary.
+    set(vernon_compiler_fuzz_sources "${VERNON_REPOSITORY_ROOT}/source/lib/compiler/VernonCompiler.cpp"
+                                     compiler/compiler_c_api_fuzz_target.cpp)
+    add_executable(VernonCompilerCApiFuzzReplay ${vernon_compiler_fuzz_sources} compiler/compiler_c_api_fuzz_replay.cpp)
+    set(vernon_compiler_fuzz_targets VernonCompilerCApiFuzzReplay)
+    if(VERNON_ENABLE_FUZZER)
+        add_executable(compiler_c_api_fuzz_target ${vernon_compiler_fuzz_sources})
+        if(MSVC)
+            target_compile_options(compiler_c_api_fuzz_target PRIVATE /fsanitize=fuzzer /fsanitize=address)
+            target_link_options(compiler_c_api_fuzz_target PRIVATE /fsanitize=fuzzer)
+        else()
+            target_compile_options(compiler_c_api_fuzz_target PRIVATE -fsanitize=fuzzer,address,undefined)
+            target_link_options(compiler_c_api_fuzz_target PRIVATE -fsanitize=fuzzer,address,undefined)
+        endif()
+        list(APPEND vernon_compiler_fuzz_targets compiler_c_api_fuzz_target)
+    endif()
+    foreach(target IN LISTS vernon_compiler_fuzz_targets)
+        set_target_properties(${target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/source")
+        target_include_directories(${target} PRIVATE "${VERNON_REPOSITORY_ROOT}/source/lib/compiler")
+        target_link_libraries(${target} PRIVATE VernonCompilerEngine)
+        target_compile_definitions(${target} PRIVATE VERNON_DSL_COMPILER_STATIC)
+        vernon_stage_target_files(${target} VernonDSLCompiler)
+    endforeach()
+    add_test(NAME CompilerCApiFuzz.ReplaysSeeds COMMAND VernonCompilerCApiFuzzReplay "${VERNON_TEST_ROOT}/mlir"
+                                                        "${VERNON_TEST_ROOT}/fuzz/compiler_c_api")
+
     if(Python_Interpreter_FOUND)
         foreach(test_module IN ITEMS test_compiler.py test_shared_definitions.py test_blinn_phong_numeric.py)
             string(
@@ -1138,9 +1177,15 @@ if(TARGET VernonDSLCompiler)
         add_test(NAME vernon-python-compile-surface-parity
                  COMMAND ${Python_EXECUTABLE} "${VERNON_TEST_ROOT}/compiler/compile_surface_parity_test.py"
                          $<TARGET_FILE:VernonDSLCompiler> $<TARGET_FILE:vernon-compile>)
+        add_test(NAME CompilerCApiFuzz.ReplaysFrontendModules
+                 COMMAND ${Python_EXECUTABLE} "${VERNON_TEST_ROOT}/compiler/compiler_c_api_fuzz_modules.py"
+                         $<TARGET_FILE:VernonCompilerCApiFuzzReplay>)
         set_tests_properties(
-            vernon-python-native-compiled-program vernon-python-kernel-memory-phase-compile
-            vernon-python-compile-surface-parity PROPERTIES ENVIRONMENT "PYTHONPATH=${VERNON_REPOSITORY_ROOT}/python")
+            vernon-python-native-compiled-program
+            vernon-python-kernel-memory-phase-compile
+            vernon-python-compile-surface-parity
+            CompilerCApiFuzz.ReplaysFrontendModules
+            PROPERTIES ENVIRONMENT "PYTHONPATH=${VERNON_REPOSITORY_ROOT}/python")
     endif()
 
     if(WIN32)

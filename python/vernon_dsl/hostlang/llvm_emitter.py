@@ -54,7 +54,7 @@ from .layout import (
     tensor_count,
     transfer_record,
 )
-from .model import ExternAbi, HostExtern, HostFunctionInfo, HostProgram, HostStatus
+from .model import ExternAbi, HostExtern, HostFunctionInfo, HostProgram, HostStatus, reached_nodes
 from .values import element_of, key_of, literal_value
 
 _BINARY = {
@@ -1271,6 +1271,9 @@ class _FunctionEmitter:
     def block(self, statements: list[ast.stmt]) -> None:
         for statement in statements:
             self.statement(statement)
+            # Inference types a block only up to its first jump, so what follows has no types to emit from.
+            if isinstance(statement, (ast.Return, ast.Break, ast.Continue)):
+                break
 
     def statement(self, statement: ast.stmt) -> None:
         info = self.info
@@ -3122,7 +3125,7 @@ def _owns_records(info: HostFunctionInfo, program: HostProgram) -> bool:
             return True
         return isinstance(node, ast.Call) and program.is_place(value_type)
 
-    return any(owns(node) for statement in info.source.body for node in ast.walk(statement))
+    return any(owns(node) for node in reached_nodes(info.source.body))
 
 
 def _common_tensor(left: ConcreteType, right: ConcreteType) -> ConcreteType:

@@ -238,15 +238,13 @@ Result<Recording, std::string> record(hal::Device &device, const LinkedSchedule 
             dispatch.counts = operation.counts;
             dispatch.resultsSize = operation.resultsSize;
             for (const ResultUse &result : operation.results) {
-                if (result.slot >= schedule.slots.size() ||
-                    schedule.slots[result.slot].kind != VERNON_SCHEDULE_SLOT_BUFFER)
-                    return Recorded{err(std::string("linked dispatch commits a result to no buffer slot"))};
-                if (result.reduction)
-                    dispatch.resultSums.push_back(
-                        {result.frameOffset, result.size, static_cast<uint32_t>(*result.reduction)});
+                if (result.address == UINT64_MAX || !result.reduction)
+                    return Recorded{err(std::string("linked dispatch adds a result to no gradient buffer"))};
+                const auto dtype = static_cast<uint32_t>(*result.reduction);
+                dispatch.resultSums.push_back({result.frameOffset, result.size, dtype});
                 for (const runtime::ValueByteCopy &copy : result.copies)
                     dispatch.results.push_back(
-                        {schedule.slots[result.slot].offset, copy.physicalOffset, copy.canonicalOffset, copy.size});
+                        {result.address, copy.physicalOffset, copy.canonicalOffset, copy.size, dtype});
             }
             dispatch.recordAddresses = operation.recordAddresses;
             dispatch.node = node;
@@ -263,15 +261,6 @@ Result<Recording, std::string> record(hal::Device &device, const LinkedSchedule 
     if (recorded.isErr())
         return Recorded{err(std::move(recorded).error())};
     recording.commands = std::move(recorded).value();
-    if (!schedule.constants.empty()) {
-        auto constants = device.allocate(schedule.constants.size());
-        if (constants.isErr())
-            return Recorded{err(std::move(constants).error())};
-        recording.constants = std::move(constants).value();
-        if (auto uploaded = device.upload(*recording.constants, schedule.constants.data(), schedule.constants.size());
-            uploaded.isErr())
-            return Recorded{err(std::move(uploaded).error())};
-    }
     return Recorded{ok(std::move(recording))};
 }
 
@@ -311,9 +300,9 @@ Result<hal::TimelinePoint, std::string> call(hal::Device &device, const LinkedSc
         }
     const bool elementGrids =
         std::any_of(schedule.operations.begin(), schedule.operations.end(), [](const LinkedDispatch &operation) {
-            return !operation.gridElements.empty() || !operation.invocationExtents.empty() || operation.tape.device;
+            return !operation.gridElements.empty() || operation.tape.device;
         });
-    if (schedule.transients.empty() && !elementGrids && schedule.constantAddresses.empty()) {
+    if (schedule.transients.empty() && !elementGrids) {
         auto submitted = device.submit(*recording.commands, record, size);
         if (submitted.isErr())
             return failCall(std::move(submitted).error());
@@ -381,19 +370,6 @@ Result<hal::TimelinePoint, std::string> call(hal::Device &device, const LinkedSc
             if (auto written = writeDeviceTape(operation.tape, tape->device, scratch); written.isErr())
                 return failCall(std::move(written).error());
         }
-        if (!operation.invocationExtents.empty()) {
-            uint32_t grid[3];
-            std::memcpy(grid, record + operation.gridOffset, sizeof(grid));
-            for (const InvocationExtent &extent : operation.invocationExtents) {
-                const uint64_t invocations = uint64_t{grid[0]} * grid[1] * grid[2] * extent.workgroupVolume;
-                if (extent.size == sizeof(uint32_t) && invocations > std::numeric_limits<uint32_t>::max())
-                    return failCall("schedule dispatch invocations exceed 32 bits");
-                const uint32_t narrow = static_cast<uint32_t>(invocations);
-                std::memcpy(scratch + extent.offset,
-                            extent.size == sizeof(uint32_t) ? static_cast<const void *>(&narrow) : &invocations,
-                            extent.size);
-            }
-        }
         if (operation.gridElements.empty())
             continue;
         uint64_t invocations = 1;
@@ -438,10 +414,6 @@ Result<hal::TimelinePoint, std::string> call(hal::Device &device, const LinkedSc
         }
         if (!writeField(scratch, field, value))
             return failCall("schedule allocation metadata exceeds its field");
-    }
-    for (const ConstantAddress &address : schedule.constantAddresses) {
-        const uint64_t value = reinterpret_cast<uintptr_t>(recording.constants->address()) + address.constant;
-        std::memcpy(scratch + address.recordOffset, &value, sizeof(value));
     }
     auto submitted = device.submit(*recording.commands, scratch, size);
     if (submitted.isErr())

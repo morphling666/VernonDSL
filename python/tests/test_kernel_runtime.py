@@ -27,7 +27,9 @@ from backend_test_matrix import (
 from language_contract_cases import case_by_id
 from language_contract_runner import contract_oracle
 from language_contract_traceability import covers_case
+from reference_differential import assert_matches_reference, assert_rewrite_keeps_results
 from vernon_dsl.host_values import host_abi_layout
+from vernon_dsl.testing import metamorphic
 
 from python.tests.compiler_test_support import compile_kernel_artifact
 
@@ -920,6 +922,45 @@ def branch_chain_uniformity(
     output[vd.i32(group_id[0]) * 4 + lane] = shared[0]
 
 
+def _ints(*values: int) -> np.ndarray:
+    return np.array(values, dtype=np.int32)
+
+
+def _zeros(size: int) -> np.ndarray:
+    return np.zeros(size, dtype=np.int32)
+
+
+_ONE_GROUP = (1, 1, 1)
+# (kernel, grid, arguments) compared with the reference interpreter. The scalar kernels write output[0] from their
+# only invocation; the inputs reach every exit of each loop.
+REFERENCE_CASES = (
+    (short_circuit_boolean, _ONE_GROUP, (_zeros(4), _ints(1, 0, -1, 2), _ints(1, 1, 1, -2))),
+    (conditional_select, _ONE_GROUP, (_zeros(4), _ints(10, 20, 30, 40), _ints(1, 2, 3, 4))),
+    (loop_control, _ONE_GROUP, (_zeros(1), 20)),
+    (loop_control, _ONE_GROUP, (_zeros(1), 4)),
+    (bool_after_break, _ONE_GROUP, (_zeros(1), 5)),
+    (bool_after_break, _ONE_GROUP, (_zeros(1), 9)),
+    (nested_loop_control, _ONE_GROUP, (_zeros(1),)),
+    (early_return_values, _ONE_GROUP, (np.zeros(6, dtype=np.float32), 1)),
+    (early_return_values, _ONE_GROUP, (np.zeros(6, dtype=np.float32), 0)),
+    (loop_early_return, _ONE_GROUP, (_zeros(1), _ints(2))),
+    (loop_early_return, _ONE_GROUP, (_zeros(1), _ints(8))),
+    (range_i32_expressions, _ONE_GROUP, (_zeros(6), _ints(6))),
+    (signed_literal_step_range, _ONE_GROUP, (_zeros(1), _ints(0, 10, 1))),
+    (signed_literal_step_range, _ONE_GROUP, (_zeros(1), _ints(10, 0, -1))),
+    (signed_literal_step_range, _ONE_GROUP, (_zeros(1), _ints(5, 5, 1))),
+    (range_control_flow, _ONE_GROUP, (_zeros(2), _ints(10))),
+    (range_control_flow, _ONE_GROUP, (_zeros(2), _ints(2))),
+    (guarded_nested_assignments, _ONE_GROUP, (_zeros(1), _ints(10, 3))),
+    (guarded_nested_assignments, _ONE_GROUP, (_zeros(1), _ints(3, 2))),
+    (guarded_nested_assignments, _ONE_GROUP, (_zeros(1), _ints(-1, 0))),
+    (workgroup_storage_through_helpers, (3, 1, 1), (_ints(7, 0, 9), _zeros(12))),
+    (device_rounds_across_lanes, (3, 1, 1), (_zeros(192), _zeros(192))),
+    (aggregate_workgroup_values, (2, 1, 1), (np.zeros(32, dtype=np.float32),)),
+    (branch_chain_uniformity, _ONE_GROUP, (_ints(30), _zeros(4))),
+)
+
+
 @expand_backend_matrix_tests
 class KernelTensorRuntimeTests(unittest.TestCase):
     @staticmethod
@@ -1216,9 +1257,7 @@ class KernelTensorRuntimeTests(unittest.TestCase):
         result, pullback = multi_group_objective_vjp(np.float32(2.0), output, grid=(2, 1, 1))
         self.assertIsNone(result)
         np.testing.assert_array_equal(output.to_numpy(), np.arange(8, dtype=np.float32) * 2.0)
-        cotangent = np.zeros((1, 1, 8, 8), dtype=np.float32)
-        cotangent[0, 0, np.arange(8), np.arange(8)] = np.arange(1, 9, dtype=np.float32)
-        gradient = pullback(cotangent)["scale"]
+        gradient = pullback(np.arange(1, 9, dtype=np.float32))["scale"]
         np.testing.assert_allclose(gradient, np.array(168.0, dtype=np.float32), rtol=0.0, atol=0.0)
 
     def test_autodiff_storage_gradient_keeps_every_cooperative_lane(self) -> None:
@@ -1229,26 +1268,11 @@ class KernelTensorRuntimeTests(unittest.TestCase):
         output = vd.storage.zeros(dtype=vd.f32, shape=(8,))
         _, pullback = multi_group_storage_objective_vjp(values, output, grid=(2, 1, 1))
 
-        cotangent = np.zeros((1, 1, 8, 8), dtype=np.float32)
-        cotangent[0, 0, np.arange(8), np.arange(8)] = weights
         expected = 2.0 * values_array * weights
-        first = pullback(cotangent)["values"].to_numpy()
-        second = pullback(cotangent * np.float32(-0.25))["values"].to_numpy()
+        first = pullback(weights)["values"].to_numpy()
+        second = pullback(weights * np.float32(-0.25))["values"].to_numpy()
         np.testing.assert_allclose(first, expected, rtol=1.0e-6, atol=1.0e-6)
         np.testing.assert_allclose(second, expected * -0.25, rtol=1.0e-6, atol=1.0e-6)
-
-        epsilon = np.float32(1.0e-3)
-        for index in (0, 3, 7):
-            positive = values_array.copy()
-            negative = values_array.copy()
-            positive[index] += epsilon
-            negative[index] -= epsilon
-            finite_difference = (
-                weights[index]
-                * (np.float64(positive[index]) ** 2 - np.float64(negative[index]) ** 2)
-                / np.float64(positive[index] - negative[index])
-            )
-            np.testing.assert_allclose(first[index], finite_difference, rtol=2.0e-3, atol=2.0e-3)
 
     def test_autodiff_joint_reverse_of_workgroup_shared_storage(self) -> None:
         vd.init(arch=vd.cpu)
@@ -1262,39 +1286,25 @@ class KernelTensorRuntimeTests(unittest.TestCase):
             output,
             grid=(2, 1, 1),
         )
-        cotangent = np.zeros((1, 1, 8, 8), dtype=np.float32)
-        cotangent[0, 0, np.arange(8), np.arange(8)] = weights
         expected = np.sum(carriers_array * weights, dtype=np.float32)
-        gradient = pullback(cotangent)["scale"]
+        gradient = pullback(weights)["scale"]
         np.testing.assert_allclose(gradient, expected, rtol=1.0e-6, atol=1.0e-6)
 
     @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
-    def test_lazy_short_circuit_boolean_backend_parity(self, backend: BackendRow) -> None:
-        left_values = np.array((1, 0, -1, 2), dtype=np.int32)
-        right_values = np.array((1, 1, 1, -2), dtype=np.int32)
-        expected = np.array((1, 0, 0, 0), dtype=np.int32)
-        output = vd.storage.zeros(dtype=vd.i32, shape=(4,))
-        short_circuit_boolean(
-            output,
-            vd.storage.from_numpy(left_values),
-            vd.storage.from_numpy(right_values),
-            grid=(1, 1, 1),
-        )
-        np.testing.assert_array_equal(output.to_numpy(), expected)
+    def test_control_flow_and_workgroups_match_reference(self, backend: BackendRow) -> None:
+        for kernel, grid, arguments in REFERENCE_CASES:
+            with self.subTest(kernel=kernel.__name__, arguments=[np.asarray(value).tolist() for value in arguments]):
+                assert_matches_reference(kernel, *arguments, grid=grid)
 
     @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
-    def test_conditional_expression_backend_parity(self, backend: BackendRow) -> None:
-        left_values = np.array((10, 20, 30, 40), dtype=np.int32)
-        right_values = np.array((1, 2, 3, 4), dtype=np.int32)
-        expected = np.array((10, 2, 30, 4), dtype=np.int32)
-        output = vd.storage.zeros(dtype=vd.i32, shape=(4,))
-        conditional_select(
-            output,
-            vd.storage.from_numpy(left_values),
-            vd.storage.from_numpy(right_values),
-            grid=(1, 1, 1),
-        )
-        np.testing.assert_array_equal(output.to_numpy(), expected)
+    def test_rewritten_control_flow_and_workgroups_keep_their_results(self, backend: BackendRow) -> None:
+        rewrite = metamorphic.compose(*metamorphic.DISPATCHABLE.values())
+        with tempfile.TemporaryDirectory() as directory:
+            for kernel, grid, arguments in REFERENCE_CASES:
+                with self.subTest(kernel=kernel.__name__):
+                    self.assertTrue(
+                        assert_rewrite_keeps_results(kernel, rewrite, *arguments, grid=grid, directory=Path(directory))
+                    )
 
     @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
     def test_unsigned_comparisons_backend_parity(self, backend: BackendRow) -> None:
@@ -1411,67 +1421,20 @@ class KernelTensorRuntimeTests(unittest.TestCase):
         np.testing.assert_array_equal(actual, expected)
         np.testing.assert_array_equal(np.signbit(actual), np.signbit(expected))
 
-    @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
-    def test_break_continue_backend_parity(self, backend: BackendRow) -> None:
-        output = vd.storage.zeros(dtype=vd.i32, shape=(1,))
-        loop_control(output, 20)
-        np.testing.assert_array_equal(output.to_numpy(), np.array((16,), dtype=np.int32))
-
-    @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
-    def test_bool_first_assigned_after_break_backend_parity(self, backend: BackendRow) -> None:
-        output = vd.storage.zeros(dtype=vd.i32, shape=(1,))
-        bool_after_break(output, 5)
-        np.testing.assert_array_equal(output.to_numpy(), np.array((4,), dtype=np.int32))
-
-    @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
-    def test_nested_loop_control_targets_nearest_loop(self, backend: BackendRow) -> None:
-        output = vd.storage.zeros(dtype=vd.i32, shape=(1,))
-        nested_loop_control(output)
-        np.testing.assert_array_equal(output.to_numpy(), np.array((32,), dtype=np.int32))
-
-    @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
-    def test_early_return_aggregate_payload_backend_parity(self, backend: BackendRow) -> None:
-        for flag, expected in (
-            (True, np.array((7.0, 2.5, 3.0, 4.5, 5.0, 6.0), dtype=np.float32)),
-            (False, np.array((9.0, 4.5, 8.0, 9.5, 10.0, 11.0), dtype=np.float32)),
-        ):
-            with self.subTest(flag=flag):
-                output = vd.storage.zeros(dtype=vd.f32, shape=(6,))
-                early_return_values(output, 1 if flag else 0, grid=(1, 1, 1))
-                np.testing.assert_array_equal(output.to_numpy(), expected)
-
-    @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
-    def test_loop_early_return_backend_parity(self, backend: BackendRow) -> None:
-        for limit, expected in ((2, -1), (8, 30)):
-            with self.subTest(limit=limit):
-                output = vd.storage.zeros(dtype=vd.i32, shape=(1,))
-                source = vd.storage.from_numpy(np.array((limit,), dtype=np.int32))
-                loop_early_return(output, source)
-                np.testing.assert_array_equal(output.to_numpy(), np.array((expected,), dtype=np.int32))
-
     @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True, dynamic_range_step=True))
-    def test_dynamic_signed_range_step_backend_parity(self, backend: BackendRow) -> None:
-        cases = (
-            ((0, 10, 2), 20),
-            ((10, 0, -3), 22),
-            ((5, 5, 1), 0),
-            ((0, 5, -1), 0),
-            ((2_147_483_646, 2_147_483_647, 2), 2_147_483_646),
-            ((-2_147_483_647, -2_147_483_648, -2), -2_147_483_647),
-        )
-        for controls, expected in cases:
+    def test_dynamic_signed_range_step_matches_reference(self, backend: BackendRow) -> None:
+        # The last two rows stop one step short of i32 overflow, which a `index < stop` loop would hit.
+        for controls in (
+            (0, 10, 2),
+            (10, 0, -3),
+            (5, 5, 1),
+            (0, 5, -1),
+            (2_147_483_646, 2_147_483_647, 2),
+            (-2_147_483_647, -2_147_483_648, -2),
+        ):
             with self.subTest(controls=controls):
-                output = vd.storage.zeros(dtype=vd.i32, shape=(1,))
-                control_values = vd.storage.from_numpy(np.array(controls, dtype=np.int32))
-                dynamic_range(output, control_values, grid=(1, 1, 1))
-                np.testing.assert_array_equal(output.to_numpy(), np.array((expected,), dtype=np.int32))
-
-    def test_range_induction_is_i32_until_tensor_view_indexing(self) -> None:
-        vd.init(arch=vd.cpu)
-        output = vd.storage.zeros(dtype=vd.i32, shape=(6,))
-        controls = vd.storage.from_numpy(np.array((6,), dtype=np.int32))
-        range_i32_expressions(output, controls, grid=(1, 1, 1))
-        np.testing.assert_array_equal(output.to_numpy(), np.array((1, 5, 3, 3, 5, 1), dtype=np.int32))
+                output = np.zeros(1, dtype=np.int32)
+                assert_matches_reference(dynamic_range, output, np.array(controls, dtype=np.int32), grid=(1, 1, 1))
 
     def test_workgroup_uniform_values_carry_barriers_through_loops(self) -> None:
         vd.init(arch=vd.cpu)
@@ -1541,33 +1504,6 @@ class KernelTensorRuntimeTests(unittest.TestCase):
             check=False,
         )
         self.assertNotEqual(result.returncode, 0)
-
-    @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
-    def test_dynamic_range_bounds_all_backend_parity(self, backend: BackendRow) -> None:
-        cases = (((0, 10, 1), 20), ((10, 0, -1), 22), ((5, 5, 1), 0))
-        for controls, expected in cases:
-            with self.subTest(controls=controls):
-                output = vd.storage.zeros(dtype=vd.i32, shape=(1,))
-                control_values = vd.storage.from_numpy(np.array(controls, dtype=np.int32))
-                signed_literal_step_range(output, control_values, grid=(1, 1, 1))
-                np.testing.assert_array_equal(output.to_numpy(), np.array((expected,), dtype=np.int32))
-
-    @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
-    def test_range_break_continue_and_early_return_backend_parity(self, backend: BackendRow) -> None:
-        output = vd.storage.zeros(dtype=vd.i32, shape=(2,))
-        controls = vd.storage.from_numpy(np.array((10,), dtype=np.int32))
-        range_control_flow(output, controls, grid=(1, 1, 1))
-        np.testing.assert_array_equal(output.to_numpy(), np.array((13, 30), dtype=np.int32))
-
-    @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
-    def test_nested_assignments_after_early_return_backend_parity(self, backend: BackendRow) -> None:
-        cases = (((10, 3), 90), ((3, 2), 2), ((-1, 0), -1))
-        for controls, expected in cases:
-            with self.subTest(controls=controls):
-                output = vd.storage.zeros(dtype=vd.i32, shape=(1,))
-                control_values = vd.storage.from_numpy(np.array(controls, dtype=np.int32))
-                guarded_nested_assignments(output, control_values, grid=(1, 1, 1))
-                np.testing.assert_array_equal(output.to_numpy(), np.array((expected,), dtype=np.int32))
 
     @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
     def test_loop_carried_vector_norm(self, backend: BackendRow) -> None:

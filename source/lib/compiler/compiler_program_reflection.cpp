@@ -93,6 +93,10 @@ mlir::FailureOr<std::optional<ProgramReflection>> buildProgramReflection(mlir::M
     const auto reflectDerivativeLayout =
         [&](mlir::Type derivativeOf, mlir::Type derivativeType,
             llvm::ArrayRef<llvm::StringRef> logicalDtypes) -> mlir::FailureOr<llvm::json::Object> {
+        // A Value's gradient is a Storage of one element laid out as the Value's derivative.
+        if (auto view = mlir::dyn_cast<mlir::vernon::TensorViewType>(derivativeType);
+            view && !mlir::isa<mlir::vernon::TensorViewType>(derivativeOf))
+            derivativeType = view.getElementType();
         mlir::FailureOr<mlir::vernon::ValueAbiLayout> layout =
             mlir::vernon::getAutodiffDerivativeValueLayout(derivativeOf, derivativeType, module, logicalDtypes);
         if (mlir::failed(layout))

@@ -4,6 +4,7 @@ import ast
 from dataclasses import dataclass, field
 
 from ..diagnostics import CompileError, node_location
+from .locations import LocationTable
 from .model import AccessMode, ConcreteType, TypedFunctionInstance
 from .type_parser import AnnotatedType
 
@@ -55,6 +56,10 @@ class ModuleContext:
     result_annotations: dict[str, AnnotatedType | None] = field(default_factory=dict)
     shared_functions: set[str] = field(default_factory=set)
     typed_functions: dict[str, TypedFunctionInstance] = field(default_factory=dict)
+    locations: LocationTable = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.locations = LocationTable(self.filename)
 
     def error(self, node: ast.AST, message: str) -> CompileError:
         return CompileError(message, node_location(node, self.filename))

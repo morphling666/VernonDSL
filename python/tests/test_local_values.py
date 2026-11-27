@@ -191,8 +191,7 @@ class LocalValueGradientTests(unittest.TestCase):
         output = vd.storage.zeros(dtype=vd.f32, shape=(4,))
         _, pullback = dynamic_update_objective_vjp(np.float32(1.5), output, grid=(1, 1, 1))
         np.testing.assert_allclose(output.to_numpy(), _objective(1.5), rtol=1e-6)
-        cotangent = np.zeros((1, 1, 4, 4), dtype=np.float32)
-        cotangent[0, 0, np.arange(4), np.arange(4)] = 1.0
+        cotangent = np.ones(4, dtype=np.float32)
         step = 1e-3
         expected = (_objective(1.5 + step) - _objective(1.5 - step)).sum() / (2 * step)
         np.testing.assert_allclose(pullback(cotangent)["scale"], expected, rtol=1e-4)

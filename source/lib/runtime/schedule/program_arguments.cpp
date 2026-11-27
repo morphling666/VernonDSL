@@ -222,8 +222,11 @@ Written writeProgramArguments(const ProgramArguments &arguments, const std::vect
         if (range.isErr())
             return failWrite(name() + ": " + range.error());
         const auto element = static_cast<int64_t>(slot.element_size);
-        if (!element || view.byte_offset % slot.element_size || range.value().bytes % slot.element_size)
-            return failWrite(name() + " is not aligned to its elements");
+        if (!element || view.byte_offset % slot.element_size)
+            return failWrite(name() + " is not aligned to its elements of " + std::to_string(slot.element_size) +
+                             " bytes");
+        // An allocation may extend past its last whole element (devices round small buffers up).
+        const uint64_t wholeBytes = range.value().bytes - range.value().bytes % slot.element_size;
         int64_t shape[kMaxRank];
         int64_t strides[kMaxRank];
         for (uint32_t dimension = 0; dimension < view.rank; ++dimension) {
@@ -232,7 +235,7 @@ Written writeProgramArguments(const ProgramArguments &arguments, const std::vect
             shape[dimension] = static_cast<int64_t>(view.shape[dimension]);
             strides[dimension] = view.byte_strides[dimension] / element;
         }
-        const BufferView buffer{range.value().address, range.value().bytes,
+        const BufferView buffer{range.value().address, wholeBytes,
                                 static_cast<int64_t>(view.byte_offset / slot.element_size), shape, strides};
         if (auto wrote = writeBuffer(arguments, schedule, site.slot, buffer, linked); wrote.isErr())
             return wrote;

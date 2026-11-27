@@ -53,6 +53,51 @@ LogicalResult publishWorkgroupReduction(ReduceSumOp reduce, OpBuilder &builder, 
     return success();
 }
 
+// Reduces a floating scalar, a static Tensor of them, or a Tuple of either one scalar at a time, so a Value
+// gradient of any derivative type takes the same workgroup tree a scalar does.
+FailureOr<Value> reduceScalars(OpBuilder &builder, Location location, Value value,
+                               llvm::function_ref<FailureOr<Value>(Value)> reduceScalar) {
+    Type type = value.getType();
+    if (isa<FloatType>(type))
+        return reduceScalar(value);
+    if (auto tensor = dyn_cast<RankedTensorType>(type); tensor && tensor.hasStaticShape()) {
+        SmallVector<Value> elements;
+        for (int64_t linear = 0; linear < tensor.getNumElements(); ++linear) {
+            SmallVector<Value> indices(tensor.getRank());
+            int64_t remainder = linear;
+            for (int64_t axis = tensor.getRank() - 1; axis >= 0; --axis) {
+                indices[axis] = arith::ConstantIndexOp::create(builder, location, remainder % tensor.getDimSize(axis));
+                remainder /= tensor.getDimSize(axis);
+            }
+            Value element = tensor::ExtractOp::create(builder, location, value, indices);
+            FailureOr<Value> reduced = reduceScalars(builder, location, element, reduceScalar);
+            if (failed(reduced))
+                return failure();
+            elements.push_back(*reduced);
+        }
+        return tensor::FromElementsOp::create(builder, location, tensor, elements).getResult();
+    }
+    if (auto tuple = dyn_cast<TupleType>(type)) {
+        SmallVector<Value> members;
+        for (auto [index, memberType] : llvm::enumerate(tuple.getTypes())) {
+            OperationState get(location, TupleGetOp::getOperationName());
+            get.addOperands(value);
+            get.addTypes(memberType);
+            get.addAttribute("index", builder.getI64IntegerAttr(static_cast<int64_t>(index)));
+            FailureOr<Value> reduced =
+                reduceScalars(builder, location, builder.create(get)->getResult(0), reduceScalar);
+            if (failed(reduced))
+                return failure();
+            members.push_back(*reduced);
+        }
+        OperationState create(location, TupleCreateOp::getOperationName());
+        create.addOperands(members);
+        create.addTypes(tuple);
+        return builder.create(create)->getResult(0);
+    }
+    return failure();
+}
+
 LogicalResult lowerWorkgroupReduction(ReduceSumOp reduce, OpBuilder &builder, IRMapping &mapping,
                                       bool useSpirvWorkgroupReduction) {
     auto strategy = reduce->getAttrOfType<StringAttr>(kAccumulationStrategyAttrName);
@@ -69,10 +114,15 @@ LogicalResult lowerWorkgroupReduction(ReduceSumOp reduce, OpBuilder &builder, IR
     }
     if (!value || !storage)
         return reduce.emitError("workgroup reduction operands are not mapped");
+    const Location location = reduce.getLoc();
     if (!useSpirvWorkgroupReduction) {
         auto add = gpu::AllReduceOperationAttr::get(builder.getContext(), gpu::AllReduceOperation::ADD);
-        Value reduced = gpu::AllReduceOp::create(builder, reduce.getLoc(), value, add, /*uniform=*/true).getResult();
-        return publishWorkgroupReduction(reduce, builder, storage, indices, reduced);
+        FailureOr<Value> reduced = reduceScalars(builder, location, value, [&](Value scalar) -> FailureOr<Value> {
+            return gpu::AllReduceOp::create(builder, location, scalar, add, /*uniform=*/true).getResult();
+        });
+        if (failed(reduced))
+            return reduce.emitError("workgroup reduction requires floating-point scalars");
+        return publishWorkgroupReduction(reduce, builder, storage, indices, *reduced);
     }
 
     auto kernel = dyn_cast<gpu::GPUFuncOp>(builder.getInsertionBlock()->getParentOp());
@@ -92,74 +142,84 @@ LogicalResult lowerWorkgroupReduction(ReduceSumOp reduce, OpBuilder &builder, IR
     gpu::GPUModuleOp gpuModule = kernel->getParentOfType<gpu::GPUModuleOp>();
     if (!gpuModule)
         return reduce.emitError("workgroup reduction has no enclosing GPU module");
-    if (!isa<FloatType>(value.getType()))
-        return reduce.emitError("workgroup reduction requires a floating-point value");
-    const unsigned elementBytes = value.getType().getIntOrFloatBitWidth() / 8;
-    auto arrayType = spirv::ArrayType::get(value.getType(), static_cast<unsigned>(laneCount), elementBytes);
-    auto pointerType = spirv::PointerType::get(arrayType, spirv::StorageClass::Workgroup);
-    const std::string globalName =
-        (Twine("__vernon_workgroup_reduce_") + kernel.getName() + "_f" + Twine(value.getType().getIntOrFloatBitWidth()))
-            .str();
-    spirv::GlobalVariableOp global;
-    for (spirv::GlobalVariableOp candidate : gpuModule.getOps<spirv::GlobalVariableOp>())
-        if (candidate.getSymName() == globalName) {
-            global = candidate;
-            break;
-        }
-    if (global && global.getType() != pointerType)
-        return reduce.emitError("reused workgroup reduction scratch has an incompatible type");
-    if (!global) {
-        OpBuilder globalBuilder(kernel);
-        global = spirv::GlobalVariableOp::create(globalBuilder, reduce.getLoc(), pointerType, globalName,
-                                                 FlatSymbolRefAttr(), IntegerAttr(), IntegerAttr(), IntegerAttr(),
-                                                 StringAttr(), spirv::LinkageAttributesAttr());
-    }
-    Value buffer = spirv::AddressOfOp::create(builder, reduce.getLoc(), global);
-    auto load = [&](OpBuilder &loadBuilder, Value index) -> Value {
-        Value converted = arith::IndexCastUIOp::create(loadBuilder, reduce.getLoc(), loadBuilder.getI32Type(), index);
-        Value pointer = spirv::AccessChainOp::create(loadBuilder, reduce.getLoc(), buffer, ValueRange{converted});
-        return spirv::LoadOp::create(loadBuilder, reduce.getLoc(), pointer);
-    };
-    auto store = [&](OpBuilder &storeBuilder, Value stored, Value index) {
-        Value converted = arith::IndexCastUIOp::create(storeBuilder, reduce.getLoc(), storeBuilder.getI32Type(), index);
-        Value pointer = spirv::AccessChainOp::create(storeBuilder, reduce.getLoc(), buffer, ValueRange{converted});
-        spirv::StoreOp::create(storeBuilder, reduce.getLoc(), pointer, stored);
-    };
-    Value threadX = gpu::ThreadIdOp::create(builder, reduce.getLoc(), gpu::Dimension::x);
-    Value threadY = gpu::ThreadIdOp::create(builder, reduce.getLoc(), gpu::Dimension::y);
-    Value threadZ = gpu::ThreadIdOp::create(builder, reduce.getLoc(), gpu::Dimension::z);
+    Value threadX = gpu::ThreadIdOp::create(builder, location, gpu::Dimension::x);
+    Value threadY = gpu::ThreadIdOp::create(builder, location, gpu::Dimension::y);
+    Value threadZ = gpu::ThreadIdOp::create(builder, location, gpu::Dimension::z);
     Value linear = arith::AddIOp::create(
-        builder, reduce.getLoc(), threadX,
+        builder, location, threadX,
         arith::MulIOp::create(
-            builder, reduce.getLoc(),
-            arith::AddIOp::create(builder, reduce.getLoc(), threadY,
-                                  arith::MulIOp::create(builder, reduce.getLoc(), threadZ,
-                                                        arith::ConstantIndexOp::create(builder, reduce.getLoc(),
-                                                                                       workgroup.asArrayRef()[1]))),
-            arith::ConstantIndexOp::create(builder, reduce.getLoc(), workgroup.asArrayRef()[0])));
-    store(builder, value, linear);
-    gpu::BarrierOp::create(builder, reduce.getLoc());
-    uint64_t span = 1;
-    while (span < laneCount)
-        span *= 2;
-    for (uint64_t offset = span / 2; offset; offset /= 2) {
-        Value offsetValue = arith::ConstantIndexOp::create(builder, reduce.getLoc(), offset);
-        Value peer = arith::AddIOp::create(builder, reduce.getLoc(), linear, offsetValue);
-        Value active = arith::AndIOp::create(
-            builder, reduce.getLoc(),
-            arith::CmpIOp::create(builder, reduce.getLoc(), arith::CmpIPredicate::ult, linear, offsetValue),
-            arith::CmpIOp::create(builder, reduce.getLoc(), arith::CmpIPredicate::ult, peer,
-                                  arith::ConstantIndexOp::create(builder, reduce.getLoc(), laneCount)));
-        scf::IfOp accumulate = scf::IfOp::create(builder, reduce.getLoc(), active, false);
-        OpBuilder accumulateBuilder(accumulate.getThenRegion().front().getTerminator());
-        Value left = load(accumulateBuilder, linear);
-        Value right = load(accumulateBuilder, peer);
-        Value sum = arith::AddFOp::create(accumulateBuilder, reduce.getLoc(), left, right);
-        store(accumulateBuilder, sum, linear);
-        gpu::BarrierOp::create(builder, reduce.getLoc());
-    }
-    Value reduced = load(builder, arith::ConstantIndexOp::create(builder, reduce.getLoc(), 0));
-    return publishWorkgroupReduction(reduce, builder, storage, indices, reduced);
+            builder, location,
+            arith::AddIOp::create(
+                builder, location, threadY,
+                arith::MulIOp::create(builder, location, threadZ,
+                                      arith::ConstantIndexOp::create(builder, location, workgroup.asArrayRef()[1]))),
+            arith::ConstantIndexOp::create(builder, location, workgroup.asArrayRef()[0])));
+    bool reducedBefore = false;
+    const auto reduceScalar = [&](Value scalar) -> FailureOr<Value> {
+        Type type = scalar.getType();
+        const unsigned elementBytes = type.getIntOrFloatBitWidth() / 8;
+        auto arrayType = spirv::ArrayType::get(type, static_cast<unsigned>(laneCount), elementBytes);
+        auto pointerType = spirv::PointerType::get(arrayType, spirv::StorageClass::Workgroup);
+        const std::string globalName =
+            (Twine("__vernon_workgroup_reduce_") + kernel.getName() + "_f" + Twine(type.getIntOrFloatBitWidth())).str();
+        spirv::GlobalVariableOp global;
+        for (spirv::GlobalVariableOp candidate : gpuModule.getOps<spirv::GlobalVariableOp>())
+            if (candidate.getSymName() == globalName) {
+                global = candidate;
+                break;
+            }
+        if (global && global.getType() != pointerType) {
+            reduce.emitError("reused workgroup reduction scratch has an incompatible type");
+            return failure();
+        }
+        if (!global) {
+            OpBuilder globalBuilder(kernel);
+            global = spirv::GlobalVariableOp::create(globalBuilder, location, pointerType, globalName,
+                                                     FlatSymbolRefAttr(), IntegerAttr(), IntegerAttr(), IntegerAttr(),
+                                                     StringAttr(), spirv::LinkageAttributesAttr());
+        }
+        Value buffer = spirv::AddressOfOp::create(builder, location, global);
+        auto load = [&](OpBuilder &loadBuilder, Value index) -> Value {
+            Value converted = arith::IndexCastUIOp::create(loadBuilder, location, loadBuilder.getI32Type(), index);
+            Value pointer = spirv::AccessChainOp::create(loadBuilder, location, buffer, ValueRange{converted});
+            return spirv::LoadOp::create(loadBuilder, location, pointer);
+        };
+        auto store = [&](OpBuilder &storeBuilder, Value stored, Value index) {
+            Value converted = arith::IndexCastUIOp::create(storeBuilder, location, storeBuilder.getI32Type(), index);
+            Value pointer = spirv::AccessChainOp::create(storeBuilder, location, buffer, ValueRange{converted});
+            spirv::StoreOp::create(storeBuilder, location, pointer, stored);
+        };
+        // Every lane reads the previous scalar's sum from slot 0 before any lane overwrites the scratch.
+        if (reducedBefore)
+            gpu::BarrierOp::create(builder, location);
+        reducedBefore = true;
+        store(builder, scalar, linear);
+        gpu::BarrierOp::create(builder, location);
+        uint64_t span = 1;
+        while (span < laneCount)
+            span *= 2;
+        for (uint64_t offset = span / 2; offset; offset /= 2) {
+            Value offsetValue = arith::ConstantIndexOp::create(builder, location, offset);
+            Value peer = arith::AddIOp::create(builder, location, linear, offsetValue);
+            Value active = arith::AndIOp::create(
+                builder, location,
+                arith::CmpIOp::create(builder, location, arith::CmpIPredicate::ult, linear, offsetValue),
+                arith::CmpIOp::create(builder, location, arith::CmpIPredicate::ult, peer,
+                                      arith::ConstantIndexOp::create(builder, location, laneCount)));
+            scf::IfOp accumulate = scf::IfOp::create(builder, location, active, false);
+            OpBuilder accumulateBuilder(accumulate.getThenRegion().front().getTerminator());
+            Value left = load(accumulateBuilder, linear);
+            Value right = load(accumulateBuilder, peer);
+            Value sum = arith::AddFOp::create(accumulateBuilder, location, left, right);
+            store(accumulateBuilder, sum, linear);
+            gpu::BarrierOp::create(builder, location);
+        }
+        return load(builder, arith::ConstantIndexOp::create(builder, location, 0));
+    };
+    FailureOr<Value> reduced = reduceScalars(builder, location, value, reduceScalar);
+    if (failed(reduced))
+        return reduce.emitError("workgroup reduction requires floating-point scalars");
+    return publishWorkgroupReduction(reduce, builder, storage, indices, *reduced);
 }
 
 Type convertStorageLeaf(Type type, bool useSpirvStorage) {
@@ -489,7 +549,7 @@ struct VernonToGPUPass : public PassWrapper<VernonToGPUPass, OperationPass<Modul
             auto kernel = gpu::GPUFuncOp::create(moduleBuilder, source.getLoc(), source.getSymName(), functionType);
             kernel->setAttr(gpu::GPUDialect::getKernelFuncAttrName(), moduleBuilder.getUnitAttr());
             for (const auto &[sourceIndex, range] : sourceArgumentRanges) {
-                for (StringRef name : {"vernon.autodiff_role", "vernon.autodiff_source", "vernon.autodiff_carrier"})
+                for (StringRef name : {"vernon.autodiff_role", "vernon.autodiff_source"})
                     if (Attribute value = source.getArgAttr(sourceIndex, name))
                         for (unsigned offset = 0; offset < range.second; ++offset)
                             kernel.setArgAttr(range.first + offset, name, value);

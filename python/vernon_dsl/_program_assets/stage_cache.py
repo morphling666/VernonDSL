@@ -22,6 +22,7 @@ from typing import Any, TypeVar
 
 from .. import _compile_cache
 from ..bundle import CpuTargetOptions, ProgramCompileError, TargetOptions, canonical_json
+from ..frontend.locations import without_locations
 from . import cook_profile
 
 _MEMORY_LIMIT = 1024
@@ -49,7 +50,7 @@ def stage_key(entry: str, target: TargetOptions, mlir: str, graphics_binding_lay
         identity["host"] = _host_cpu(target)
     digest = hashlib.sha256(canonical_json(identity).encode())
     digest.update(b"\0")
-    digest.update(mlir.encode())
+    digest.update(without_locations(mlir).encode())
     return digest.hexdigest()
 
 

@@ -6,7 +6,10 @@
 #endif
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdio>
+#include <cstdlib>
+#include <iterator>
 #include <limits>
 #include <utility>
 
@@ -113,16 +116,65 @@ void DescriptorAllocator::free(D3D12_CPU_DESCRIPTOR_HANDLE handle) {
         free_.push_back(handle);
 }
 
-DeviceState::~DeviceState() { shutdown(); }
+DeviceState::~DeviceState() {
+    shutdown();
+    if (validationMessages_.empty())
+        return;
+    std::fprintf(stderr, "D3D12 validation while destroying the device:\n%s\n", validationMessages_.c_str());
+    std::fflush(stderr);
+    std::abort();
+}
+
+void DeviceState::drainInfoQueue() {
+    if (!infoQueue)
+        return;
+    const UINT64 count = infoQueue->GetNumStoredMessages();
+    for (UINT64 index = 0; index < count; ++index) {
+        SIZE_T size = 0;
+        if (FAILED(infoQueue->GetMessage(index, nullptr, &size)) || size < sizeof(D3D12_MESSAGE))
+            continue;
+        std::vector<std::max_align_t> storage((size + sizeof(std::max_align_t) - 1) / sizeof(std::max_align_t));
+        auto *message = reinterpret_cast<D3D12_MESSAGE *>(storage.data());
+        if (FAILED(infoQueue->GetMessage(index, message, &size)) || !message->pDescription)
+            continue;
+        if (!validationMessages_.empty())
+            validationMessages_ += '\n';
+        validationMessages_ += message->pDescription;
+    }
+    infoQueue->ClearStoredMessages();
+}
+
+bool DeviceState::takeValidationMessages(std::string &error) {
+    if (!infoQueue)
+        return true;
+    drainInfoQueue();
+    if (validationMessages_.empty())
+        return true;
+    error = "D3D12 validation: " + std::exchange(validationMessages_, std::string());
+    return false;
+}
 
 bool DeviceState::initialize(uint32_t deviceIndex, uint32_t flags, std::string &error) {
     shutdown();
     labels = (flags & (VERNON_HAL_DEVICE_LABELS | VERNON_HAL_DEVICE_VALIDATION)) != 0;
+    // The debug layer is process-wide once enabled, and must be enabled before the device is created.
+    bool debugLayer = false;
     if (flags & VERNON_HAL_DEVICE_VALIDATION) {
         ID3D12Debug *debug = nullptr;
-        if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug))))
+        if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) {
             debug->EnableDebugLayer();
+            debugLayer = true;
+            ID3D12Debug1 *gpuBased = nullptr;
+            if ((flags & VERNON_HAL_DEVICE_GPU_ASSISTED_VALIDATION) &&
+                SUCCEEDED(debug->QueryInterface(IID_PPV_ARGS(&gpuBased))))
+                gpuBased->SetEnableGPUBasedValidation(TRUE);
+            release(gpuBased);
+        }
         release(debug);
+    }
+    if ((flags & VERNON_HAL_DEVICE_REQUIRE_VALIDATION_LAYER) && !debugLayer) {
+        error = "the D3D12 debug layer is not installed (the Graphics Tools optional feature)";
+        return false;
     }
     if (!check(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)), "CreateDXGIFactory2", error))
         return false;
@@ -170,6 +222,28 @@ bool DeviceState::initialize(uint32_t deviceIndex, uint32_t flags, std::string &
         shutdown();
         return false;
     }
+    if (debugLayer && SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&infoQueue)))) {
+        D3D12_MESSAGE_SEVERITY severities[] = {D3D12_MESSAGE_SEVERITY_CORRUPTION, D3D12_MESSAGE_SEVERITY_ERROR,
+                                               D3D12_MESSAGE_SEVERITY_WARNING};
+        // Passes clear to the value each one asks for, so no clear value given at creation can match them all; these
+        // performance hints say only that.
+        D3D12_MESSAGE_ID ignored[] = {D3D12_MESSAGE_ID_CLEARRENDERTARGETVIEW_MISMATCHINGCLEARVALUE,
+                                      D3D12_MESSAGE_ID_CLEARDEPTHSTENCILVIEW_MISMATCHINGCLEARVALUE};
+        D3D12_INFO_QUEUE_FILTER filter{};
+        filter.AllowList.NumSeverities = static_cast<UINT>(std::size(severities));
+        filter.AllowList.pSeverityList = severities;
+        filter.DenyList.NumIDs = static_cast<UINT>(std::size(ignored));
+        filter.DenyList.pIDList = ignored;
+        if (!check(infoQueue->PushStorageFilter(&filter), "ID3D12InfoQueue::PushStorageFilter", error)) {
+            shutdown();
+            return false;
+        }
+    }
+    if ((flags & VERNON_HAL_DEVICE_REQUIRE_VALIDATION_LAYER) && !infoQueue) {
+        error = "the D3D12 device has no debug layer info queue";
+        shutdown();
+        return false;
+    }
     queryCapabilities(*this);
     D3D12_COMMAND_QUEUE_DESC queueDescription{};
     queueDescription.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -201,10 +275,16 @@ bool DeviceState::initialize(uint32_t deviceIndex, uint32_t flags, std::string &
 
 void DeviceState::shutdown() {
     if (queue && fence && fenceEvent) {
+        // Flushing takes the pending validation messages, so under validation its failure is kept with them.
+        std::string failure;
+        const bool flushed = flushUploads(failure);
+        if (!flushed && infoQueue)
+            validationMessages_ += (validationMessages_.empty() ? "" : "\n") + failure;
         std::string ignored;
-        (void)flushUploads(ignored);
-        (void)synchronize(ignored);
+        (void)retire(submittedValue, ignored);
     }
+    drainInfoQueue();
+    release(infoQueue);
     releaseDeferred(true);
     for (std::unique_ptr<CommandFrame> &frame : recording_)
         destroyFrame(*frame);
@@ -402,7 +482,7 @@ bool DeviceState::execute(ID3D12CommandList *const *lists, uint32_t count, uint6
         error = lostReason;
         return false;
     }
-    if (!flushUploads(error))
+    if (!flushUploads(error) || !takeValidationMessages(error))
         return false;
     queue->ExecuteCommandLists(count, lists);
     value = ++submittedValue;
@@ -444,7 +524,7 @@ bool DeviceState::waitForValue(uint64_t value, std::string &error) {
         error = "the D3D12 fence value was never submitted";
         return false;
     }
-    return retire(value, error);
+    return retire(value, error) && takeValidationMessages(error);
 }
 
 bool DeviceState::completed(uint64_t value, bool &done, std::string &error) {
@@ -456,13 +536,13 @@ bool DeviceState::completed(uint64_t value, bool &done, std::string &error) {
     if (!retire(0, error))
         return false;
     done = value <= completedValue;
-    return true;
+    return takeValidationMessages(error);
 }
 
 bool DeviceState::synchronize(std::string &error) {
     if (!flushUploads(error))
         return false;
-    return retire(submittedValue, error);
+    return retire(submittedValue, error) && takeValidationMessages(error);
 }
 
 bool DeviceState::acquireStaging(CommandFrame &frame, bool upload, size_t size, size_t alignment,

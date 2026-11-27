@@ -7,6 +7,7 @@
 #include "compiler_program_builtin.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Vernon/IR/VernonValueAbi.h"
+#include "mlir/Dialect/Vernon/Transforms/VernonAutodiffAnalysis.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonInlineHelpers.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonSpecializeKernelConstants.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonStructuredVjp.h"
@@ -59,6 +60,14 @@ llvm::StringRef stringRefOf(VernonStringView value) {
     return value.data ? llvm::StringRef(value.data, value.size) : llvm::StringRef();
 }
 
+// A module returned to Python is compiled again, so it keeps its source locations for that compile's diagnostics.
+// Identities leave them out (`without_locations`), wherever the printer places their aliases.
+void printForCompilation(mlir::ModuleOp module, std::string &text) {
+    llvm::raw_string_ostream stream(text);
+    module.print(stream, mlir::OpPrintingFlags().enableDebugInfo(/*enable=*/true, /*prettyForm=*/false));
+    stream << '\n';
+}
+
 } // namespace
 
 struct VernonPythonHostObject {
@@ -98,6 +107,13 @@ struct VernonPythonSpecializedKernel {
     VernonStatus status{VERNON_STATUS_INTERNAL_ERROR};
     std::string diagnostics;
     std::string module;
+};
+
+struct VernonPythonOverwrittenStorage {
+    VernonStatus status{VERNON_STATUS_INTERNAL_ERROR};
+    std::string diagnostics;
+    std::vector<std::string> arguments;
+    std::vector<VernonStringView> argumentViews;
 };
 
 struct VernonPythonProgramBuiltin {
@@ -348,9 +364,7 @@ VernonPythonStructuredVjp *vernonCompilerBuildPythonStructuredVjp(VernonStringVi
         if (mlir::failed(mlir::verify(*profile)))
             return mlir::failure();
         std::string text;
-        llvm::raw_string_ostream stream(text);
-        profile->print(stream, mlir::OpPrintingFlags().enableDebugInfo(false));
-        stream << '\n';
+        printForCompilation(*profile, text);
         return text;
     };
     mlir::FailureOr<std::string> forward =
@@ -388,9 +402,7 @@ VernonStatus vernonCompilerFinalizePythonStructuredVjp(VernonPythonStructuredVjp
         profile->getOperation()->setAttr("vernon.ad_profiles_identity", mlir::StringAttr::get(&context, identity));
         if (mlir::failed(mlir::verify(*profile)))
             return mlir::failure();
-        llvm::raw_string_ostream stream(finalized);
-        profile->print(stream, mlir::OpPrintingFlags().enableDebugInfo(false));
-        stream << '\n';
+        printForCompilation(*profile, finalized);
         return mlir::success();
     };
     std::string forward;
@@ -522,9 +534,7 @@ VernonPythonSpecializedKernel *vernonCompilerSpecializeKernelHostConstants(
             result->diagnostics = "specialized kernel failed verification";
         return result.release();
     }
-    llvm::raw_string_ostream stream(result->module);
-    parsed->print(stream, mlir::OpPrintingFlags().enableDebugInfo(false));
-    stream << '\n';
+    printForCompilation(*parsed, result->module);
     result->status = VERNON_STATUS_OK;
     return result.release();
 }
@@ -535,6 +545,66 @@ VernonPythonSpecializedKernelView vernonCompilerGetSpecializedKernelView(const V
     if (!result)
         return {VERNON_STATUS_INVALID_ARGUMENT, {}, {}};
     return {result->status, viewOf(result->diagnostics), viewOf(result->module)};
+}
+
+VernonPythonOverwrittenStorage *vernonCompilerFindOverwrittenStorage(VernonStringView module, VernonStringView entry) {
+    auto result = std::make_unique<VernonPythonOverwrittenStorage>();
+    if ((!module.data && module.size != 0) || (!entry.data && entry.size != 0)) {
+        result->status = VERNON_STATUS_INVALID_ARGUMENT;
+        result->diagnostics = "overwritten Storage analysis requires a module and an entry";
+        return result.release();
+    }
+    FrontendPtr &frontend = planningFrontend();
+    if (!frontend) {
+        result->diagnostics = "cannot create compiler frontend for overwritten Storage analysis";
+        return result.release();
+    }
+    mlir::MLIRContext &context = vernon::compiler::compilerMlirContext(*frontend);
+    mlir::ScopedDiagnosticHandler diagnostics(&context, [&](mlir::Diagnostic &diagnostic) {
+        vernon::compiler::appendDiagnostic(result->diagnostics, diagnostic);
+        return mlir::success();
+    });
+    mlir::OwningOpRef<mlir::ModuleOp> parsed =
+        mlir::parseSourceString<mlir::ModuleOp>(llvm::StringRef(module.data, module.size), &context);
+    if (!parsed) {
+        result->status = VERNON_STATUS_PARSE_ERROR;
+        return result.release();
+    }
+    // The structured VJP analyzes the entry after helper inlining; a helper's stores are the entry's.
+    mlir::PassManager normalization(&context);
+    normalization.addPass(mlir::vernon::createVernonInlineHelpersPass());
+    if (mlir::failed(mlir::verify(*parsed)) || mlir::failed(normalization.run(*parsed))) {
+        result->status = VERNON_STATUS_VERIFICATION_ERROR;
+        return result.release();
+    }
+    mlir::func::FuncOp function = parsed->lookupSymbol<mlir::func::FuncOp>(llvm::StringRef(entry.data, entry.size));
+    if (!function) {
+        result->status = VERNON_STATUS_INVALID_ARGUMENT;
+        result->diagnostics = "overwritten Storage analysis entry was not found";
+        return result.release();
+    }
+    for (unsigned argument : mlir::vernon::getOverwrittenStorageArguments(function)) {
+        auto name = function.getArgAttrOfType<mlir::StringAttr>(argument, "vernon.source_name");
+        if (!name) {
+            result->status = VERNON_STATUS_VERIFICATION_ERROR;
+            result->diagnostics = "overwritten Storage argument has no source name";
+            return result.release();
+        }
+        result->arguments.push_back(name.str());
+    }
+    for (const std::string &argument : result->arguments)
+        result->argumentViews.push_back(viewOf(argument));
+    result->status = VERNON_STATUS_OK;
+    return result.release();
+}
+
+void vernonCompilerDestroyOverwrittenStorage(VernonPythonOverwrittenStorage *result) { delete result; }
+
+VernonPythonOverwrittenStorageView
+vernonCompilerGetOverwrittenStorageView(const VernonPythonOverwrittenStorage *result) {
+    if (!result)
+        return {VERNON_STATUS_INVALID_ARGUMENT, {}, nullptr, 0};
+    return {result->status, viewOf(result->diagnostics), result->argumentViews.data(), result->argumentViews.size()};
 }
 
 VernonStringView vernonCompilerDefaultHostTriple(void) {

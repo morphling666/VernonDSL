@@ -26,6 +26,7 @@
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Target/SPIRV/Serialization.h"
+#include "llvm/ADT/APInt.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
@@ -33,6 +34,7 @@
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/ADT/bit.h"
 
 #include <algorithm>
 #include <memory>
@@ -327,6 +329,113 @@ struct StoreEscapingCompositesPass
     }
 };
 
+// NVIDIA's OpenGL compiler (driver 610.88) narrows an unsigned truncation to 8 or 16 bits (`x & 0xFFFF`,
+// `x % 65536`, `(x << 16) >> 16`) and then drops it when it takes `x` to fit already, as after a product of masked
+// operands or a floor division, so `((a & 1023) * (b & 1023)) & 65535` yields the whole product. The truncation
+// spelled `x ^ (x & ~mask)` is computed correctly. Nothing folds SPIR-V before serialization, so the spelling reaches
+// the driver. The driver also assembles the mask from disjoint selections such as `(x & 65534) | (x & 1)`, so those
+// are respelled too.
+struct SplitNarrowingTruncationsPass
+    : public mlir::PassWrapper<SplitNarrowingTruncationsPass, mlir::OperationPass<mlir::spirv::ModuleOp>> {
+    MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(SplitNarrowingTruncationsPass)
+
+    static std::optional<uint64_t> constantInteger(mlir::Value value) {
+        auto constant = value.getDefiningOp<mlir::spirv::ConstantOp>();
+        if (!constant)
+            return std::nullopt;
+        mlir::Attribute attribute = constant.getValue();
+        if (auto elements = mlir::dyn_cast<mlir::DenseIntElementsAttr>(attribute); elements && elements.isSplat())
+            attribute = elements.getSplatValue<mlir::IntegerAttr>();
+        auto integer = mlir::dyn_cast<mlir::IntegerAttr>(attribute);
+        if (!integer || integer.getValue().getActiveBits() > 64)
+            return std::nullopt;
+        return integer.getValue().getZExtValue();
+    }
+
+    // A value and the constant mask its bits are selected by: `x & mask`, or disjoint such selections of one `x`
+    // joined by `|`, `^` or `+`, which the driver recombines into one mask.
+    static std::optional<std::pair<mlir::Value, uint64_t>> maskedBits(mlir::Operation *operation) {
+        if (!operation || operation->getNumOperands() != 2)
+            return std::nullopt;
+        const mlir::Value left = operation->getOperand(0);
+        const mlir::Value right = operation->getOperand(1);
+        if (mlir::isa<mlir::spirv::BitwiseAndOp>(operation)) {
+            if (std::optional<uint64_t> mask = constantInteger(right))
+                return std::pair{left, *mask};
+            if (std::optional<uint64_t> mask = constantInteger(left))
+                return std::pair{right, *mask};
+            return std::nullopt;
+        }
+        if (!mlir::isa<mlir::spirv::BitwiseOrOp, mlir::spirv::BitwiseXorOp, mlir::spirv::IAddOp>(operation))
+            return std::nullopt;
+        const auto leftBits = maskedBits(left.getDefiningOp());
+        const auto rightBits = maskedBits(right.getDefiningOp());
+        if (!leftBits || !rightBits || leftBits->first != rightBits->first || (leftBits->second & rightBits->second))
+            return std::nullopt;
+        return std::pair{leftBits->first, leftBits->second | rightBits->second};
+    }
+
+    // The truncated value and the number of low bits it keeps.
+    static std::optional<std::pair<mlir::Value, unsigned>> truncation(mlir::Operation *operation) {
+        auto element = mlir::dyn_cast<mlir::IntegerType>(mlir::getElementTypeOrSelf(operation->getResultTypes()[0]));
+        if (!element || element.getWidth() <= 16)
+            return std::nullopt;
+        const mlir::Value left = operation->getOperand(0);
+        const mlir::Value right = operation->getOperand(1);
+        if (const auto masked = maskedBits(operation)) {
+            if (masked->second == 0xFF || masked->second == 0xFFFF)
+                return std::pair{masked->first, static_cast<unsigned>(llvm::popcount(masked->second))};
+        } else if (mlir::isa<mlir::spirv::UModOp>(operation)) {
+            const std::optional<uint64_t> divisor = constantInteger(right);
+            if (divisor == 0x100 || divisor == 0x10000)
+                return std::pair{left, static_cast<unsigned>(llvm::countr_zero(*divisor))};
+        } else if (auto shift = left.getDefiningOp<mlir::spirv::ShiftLeftLogicalOp>();
+                   shift && mlir::isa<mlir::spirv::ShiftRightLogicalOp>(operation)) {
+            const std::optional<uint64_t> amount = constantInteger(right);
+            if (amount && amount < element.getWidth() && constantInteger(shift->getOperand(1)) == amount &&
+                (element.getWidth() - *amount == 8 || element.getWidth() - *amount == 16))
+                return std::pair{shift->getOperand(0), static_cast<unsigned>(element.getWidth() - *amount)};
+        }
+        return std::nullopt;
+    }
+
+    void runOnOperation() override {
+        llvm::SmallVector<std::pair<mlir::Operation *, std::pair<mlir::Value, unsigned>>> truncations;
+        getOperation().walk([&](mlir::Operation *operation) {
+            if (operation->getNumOperands() != 2 || operation->getNumResults() != 1)
+                return;
+            if (std::optional<std::pair<mlir::Value, unsigned>> truncated = truncation(operation))
+                truncations.emplace_back(operation, *truncated);
+        });
+        for (auto [operation, truncated] : truncations) {
+            auto [value, bits] = truncated;
+            mlir::OpBuilder builder(operation);
+            const mlir::Location location = operation->getLoc();
+            const mlir::Type type = operation->getResultTypes()[0];
+            const mlir::Type element = mlir::getElementTypeOrSelf(type);
+            mlir::Attribute high =
+                builder.getIntegerAttr(element, ~llvm::APInt::getLowBitsSet(element.getIntOrFloatBitWidth(), bits));
+            if (auto vector = mlir::dyn_cast<mlir::VectorType>(type))
+                high = mlir::DenseElementsAttr::get(vector, high);
+            mlir::Value highBits = mlir::spirv::BitwiseAndOp::create(
+                builder, location, value, mlir::spirv::ConstantOp::create(builder, location, type, high));
+            operation->replaceAllUsesWith(mlir::spirv::BitwiseXorOp::create(builder, location, value, highBits));
+            llvm::SmallVector<mlir::Operation *> dead = {operation};
+            while (!dead.empty()) {
+                mlir::Operation *next = dead.pop_back_val();
+                llvm::SmallVector<mlir::Value> operands(next->getOperands());
+                next->erase();
+                for (mlir::Value operand : operands)
+                    if (mlir::Operation *selection = operand.getDefiningOp();
+                        selection && selection->use_empty() &&
+                        mlir::isa<mlir::spirv::BitwiseAndOp, mlir::spirv::BitwiseOrOp, mlir::spirv::BitwiseXorOp,
+                                  mlir::spirv::IAddOp>(selection))
+                        dead.push_back(selection);
+            }
+        }
+    }
+};
+
 // Must run after SPIRVUpdateVCE, which rewrites the triple from MLIR's type and op capability interfaces. Those
 // interfaces miss sampled arrayed cube images, and OpImageQuerySizeLod is only materialized after serialization.
 struct RequireImageCapabilitiesPass
@@ -433,6 +542,8 @@ bool compileSpirv(PreparedModule &prepared, const TargetProfile &profile, std::v
         passManager.addNestedPass<mlir::spirv::ModuleOp>(std::make_unique<ForwardCompositeMembersPass>());
         if (target == VERNON_TARGET_DIRECTX)
             passManager.addNestedPass<mlir::spirv::ModuleOp>(std::make_unique<StoreEscapingCompositesPass>());
+        if (target == VERNON_TARGET_OPENGL || target == VERNON_TARGET_OPENGL_ES)
+            passManager.addNestedPass<mlir::spirv::ModuleOp>(std::make_unique<SplitNarrowingTruncationsPass>());
         passManager.addNestedPass<mlir::spirv::ModuleOp>(mlir::spirv::createSPIRVLowerABIAttributesPass());
         passManager.addNestedPass<mlir::spirv::ModuleOp>(mlir::vernon::createVernonDecorateNonWritableStoragePass());
         passManager.addNestedPass<mlir::spirv::ModuleOp>(std::make_unique<AttachSpirvTargetPass>(requireF32AtomicAdd));

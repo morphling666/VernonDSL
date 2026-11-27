@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 
+from ..frontend.locations import without_locations
 from ..frontend.model import ConcreteType
 
 
@@ -60,14 +61,14 @@ class ParsedProgram:
             digest.update(implementation.callee.encode("utf-8"))
             digest.update(implementation.entry.encode("utf-8"))
             digest.update(implementation.kind.encode("utf-8"))
-            digest.update(implementation.mlir.encode("utf-8"))
+            digest.update(without_locations(implementation.mlir).encode("utf-8"))
             for name, value in implementation.host_constants:
                 digest.update(name.encode("utf-8"))
                 digest.update(repr(value).encode("utf-8"))
             for role, entry, mlir, declared in implementation.graphics_stages:
                 digest.update(role.encode("utf-8"))
                 digest.update(entry.encode("utf-8"))
-                digest.update(mlir.encode("utf-8"))
+                digest.update(without_locations(mlir).encode("utf-8"))
                 digest.update(repr(declared).encode("utf-8"))
         return digest.hexdigest()
 

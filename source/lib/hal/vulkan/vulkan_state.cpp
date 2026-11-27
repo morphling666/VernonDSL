@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -26,6 +28,49 @@ bool hasExtension(const std::vector<VkExtensionProperties> &extensions, std::str
     });
 }
 
+constexpr const char *kValidationLayer = "VK_LAYER_KHRONOS_validation";
+
+bool listInstanceExtensions(Driver &api, const char *layer, std::vector<VkExtensionProperties> &extensions,
+                            std::string &error) {
+    uint32_t count = 0;
+    if (!check(api.enumerateInstanceExtensionProperties(layer, &count, nullptr),
+               "vkEnumerateInstanceExtensionProperties", error))
+        return false;
+    extensions.resize(count);
+    return !count || check(api.enumerateInstanceExtensionProperties(layer, &count, extensions.data()),
+                           "vkEnumerateInstanceExtensionProperties", error);
+}
+
+bool findValidationLayer(Driver &api, bool &found, std::string &error) {
+    found = false;
+    uint32_t count = 0;
+    if (!check(api.enumerateInstanceLayerProperties(&count, nullptr), "vkEnumerateInstanceLayerProperties", error))
+        return false;
+    std::vector<VkLayerProperties> layers(count);
+    if (count && !check(api.enumerateInstanceLayerProperties(&count, layers.data()),
+                        "vkEnumerateInstanceLayerProperties", error))
+        return false;
+    found = std::any_of(layers.begin(), layers.end(), [](const VkLayerProperties &layer) {
+        return std::string_view(layer.layerName) == kValidationLayer;
+    });
+    return true;
+}
+
+VKAPI_ATTR VkBool32 VKAPI_CALL recordValidationMessage(VkDebugUtilsMessageSeverityFlagBitsEXT,
+                                                       VkDebugUtilsMessageTypeFlagsEXT,
+                                                       const VkDebugUtilsMessengerCallbackDataEXT *data, void *user) {
+    auto &state = *static_cast<DeviceState *>(user);
+    try {
+        std::lock_guard<std::mutex> guard(state.validationMutex);
+        if (!state.validationMessages.empty())
+            state.validationMessages += '\n';
+        state.validationMessages += data && data->pMessage ? data->pMessage : "(no message text)";
+    } catch (...) {
+        // Out of memory while recording: the message is lost, and the allocation failure surfaces elsewhere.
+    }
+    return VK_FALSE;
+}
+
 } // namespace
 
 uint32_t physicalDeviceTypeRank(VkPhysicalDeviceType type) {
@@ -43,9 +88,35 @@ uint32_t physicalDeviceTypeRank(VkPhysicalDeviceType type) {
     }
 }
 
-DeviceState::~DeviceState() { shutdown(); }
+DeviceState::~DeviceState() {
+    shutdown();
+    if (validationMessages.empty())
+        return;
+    std::fprintf(stderr, "Vulkan validation while destroying the device:\n%s\n", validationMessages.c_str());
+    std::fflush(stderr);
+    std::abort();
+}
 
-bool DeviceState::initialize(uint32_t deviceIndex, std::string &error) {
+bool DeviceState::takeValidationMessages(std::string &error) {
+    if (!validationMessenger)
+        return true;
+    std::lock_guard<std::mutex> guard(validationMutex);
+    if (validationMessages.empty())
+        return true;
+    error = "Vulkan validation: " + std::exchange(validationMessages, std::string());
+    return false;
+}
+
+bool DeviceState::initialize(uint32_t deviceIndex, uint32_t flags, std::string &error) {
+    if (createInstanceAndDevice(deviceIndex, flags, error))
+        return true;
+    std::lock_guard<std::mutex> guard(validationMutex);
+    if (!validationMessages.empty())
+        error += "; Vulkan validation: " + std::exchange(validationMessages, std::string());
+    return false;
+}
+
+bool DeviceState::createInstanceAndDevice(uint32_t deviceIndex, uint32_t flags, std::string &error) {
     shutdown();
     static std::mutex initializationMutex;
     std::lock_guard<std::mutex> guard(initializationMutex);
@@ -60,15 +131,25 @@ bool DeviceState::initialize(uint32_t deviceIndex, std::string &error) {
     application.pEngineName = "Vernon";
     application.engineVersion = VK_MAKE_API_VERSION(0, 0, 1, 0);
     application.apiVersion = VK_API_VERSION_1_1;
-    uint32_t instanceExtensionCount = 0;
-    if (!check(api.enumerateInstanceExtensionProperties(nullptr, &instanceExtensionCount, nullptr),
-               "vkEnumerateInstanceExtensionProperties", error))
+    std::vector<VkExtensionProperties> instanceExtensionProperties;
+    if (!listInstanceExtensions(api, nullptr, instanceExtensionProperties, error))
         return false;
-    std::vector<VkExtensionProperties> instanceExtensionProperties(instanceExtensionCount);
-    if (instanceExtensionCount && !check(api.enumerateInstanceExtensionProperties(nullptr, &instanceExtensionCount,
-                                                                                  instanceExtensionProperties.data()),
-                                         "vkEnumerateInstanceExtensionProperties", error))
+    // The layer's own extensions (debug utils, layer settings) count as the instance's once it is enabled.
+    bool validationLayer = false;
+    if (flags & VERNON_HAL_DEVICE_VALIDATION) {
+        if (!findValidationLayer(api, validationLayer, error))
+            return false;
+        std::vector<VkExtensionProperties> layerExtensions;
+        if (validationLayer && !listInstanceExtensions(api, kValidationLayer, layerExtensions, error))
+            return false;
+        for (const VkExtensionProperties &extension : layerExtensions)
+            if (!hasExtension(instanceExtensionProperties, extension.extensionName))
+                instanceExtensionProperties.push_back(extension);
+    }
+    if ((flags & VERNON_HAL_DEVICE_REQUIRE_VALIDATION_LAYER) && !validationLayer) {
+        error = std::string(kValidationLayer) + " is not installed";
         return false;
+    }
     std::vector<const char *> instanceExtensions;
     portabilityEnumeration = hasExtension(instanceExtensionProperties, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
     if (portabilityEnumeration)
@@ -76,6 +157,11 @@ bool DeviceState::initialize(uint32_t deviceIndex, std::string &error) {
     const bool debugUtils = hasExtension(instanceExtensionProperties, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
     if (debugUtils)
         instanceExtensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+    validationLayer = validationLayer && debugUtils;
+    const bool layerSettings =
+        validationLayer && hasExtension(instanceExtensionProperties, VK_EXT_LAYER_SETTINGS_EXTENSION_NAME);
+    if (layerSettings)
+        instanceExtensions.push_back(VK_EXT_LAYER_SETTINGS_EXTENSION_NAME);
     const bool surfaces = platformSurfaceExtension &&
                           hasExtension(instanceExtensionProperties, VK_KHR_SURFACE_EXTENSION_NAME) &&
                           hasExtension(instanceExtensionProperties, platformSurfaceExtension);
@@ -83,10 +169,33 @@ bool DeviceState::initialize(uint32_t deviceIndex, std::string &error) {
         instanceExtensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
         instanceExtensions.push_back(platformSurfaceExtension);
     }
+    // Performance and general messages are advice, not misuse, so only validation messages fail operations. The
+    // messenger chained into the instance create info also reports vkCreateInstance and vkDestroyInstance.
+    VkDebugUtilsMessengerCreateInfoEXT messengerInfo{VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
+    messengerInfo.messageSeverity =
+        VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+    messengerInfo.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT;
+    messengerInfo.pfnUserCallback = recordValidationMessage;
+    messengerInfo.pUserData = this;
+    const VkBool32 enabled = VK_TRUE;
+    const std::array<VkLayerSettingEXT, 2> settings{{
+        {kValidationLayer, "validate_sync", VK_LAYER_SETTING_TYPE_BOOL32_EXT, 1, &enabled},
+        {kValidationLayer, "gpuav_enable", VK_LAYER_SETTING_TYPE_BOOL32_EXT, 1, &enabled},
+    }};
+    VkLayerSettingsCreateInfoEXT settingsInfo{VK_STRUCTURE_TYPE_LAYER_SETTINGS_CREATE_INFO_EXT};
+    settingsInfo.settingCount = (flags & VERNON_HAL_DEVICE_GPU_ASSISTED_VALIDATION) ? 2 : 1;
+    settingsInfo.pSettings = settings.data();
+    if (layerSettings)
+        messengerInfo.pNext = &settingsInfo;
     VkInstanceCreateInfo instanceInfo{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     instanceInfo.pApplicationInfo = &application;
     instanceInfo.enabledExtensionCount = static_cast<uint32_t>(instanceExtensions.size());
     instanceInfo.ppEnabledExtensionNames = instanceExtensions.empty() ? nullptr : instanceExtensions.data();
+    if (validationLayer) {
+        instanceInfo.pNext = &messengerInfo;
+        instanceInfo.enabledLayerCount = 1;
+        instanceInfo.ppEnabledLayerNames = &kValidationLayer;
+    }
     if (portabilityEnumeration)
         instanceInfo.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
     if (!check(api.createInstance(&instanceInfo, nullptr, &instance), "vkCreateInstance", error))
@@ -95,6 +204,21 @@ bool DeviceState::initialize(uint32_t deviceIndex, std::string &error) {
         error = api.error;
         shutdown();
         return false;
+    }
+    if (validationLayer) {
+        const auto createMessenger = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(
+            api.getInstanceProcAddr(instance, "vkCreateDebugUtilsMessengerEXT"));
+        destroyDebugUtilsMessenger = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(
+            api.getInstanceProcAddr(instance, "vkDestroyDebugUtilsMessengerEXT"));
+        messengerInfo.pNext = nullptr;
+        if (!createMessenger || !destroyDebugUtilsMessenger ||
+            !check(createMessenger(instance, &messengerInfo, nullptr, &validationMessenger),
+                   "vkCreateDebugUtilsMessengerEXT", error)) {
+            if (error.empty())
+                error = "the validation layer has no debug utils messenger";
+            shutdown();
+            return false;
+        }
     }
     if (debugUtils) {
         cmdBeginDebugUtilsLabel = reinterpret_cast<PFN_vkCmdBeginDebugUtilsLabelEXT>(
@@ -354,6 +478,10 @@ void DeviceState::shutdown() {
     submittedSerial = 0;
     completedSerial = 0;
     deviceLost = false;
+    if (validationMessenger && destroyDebugUtilsMessenger)
+        destroyDebugUtilsMessenger(instance, validationMessenger, nullptr);
+    validationMessenger = VK_NULL_HANDLE;
+    destroyDebugUtilsMessenger = nullptr;
     if (instance && api.destroyInstance)
         api.destroyInstance(instance, nullptr);
     queue = VK_NULL_HANDLE;
@@ -389,7 +517,7 @@ void DeviceState::shutdown() {
 bool DeviceState::synchronize(std::string &error) {
     if (!flushUploads(error) || !device || !check(driver().deviceWaitIdle(device), "vkDeviceWaitIdle", error))
         return false;
-    return retireCommandFrames(submittedSerial, error);
+    return retireCommandFrames(submittedSerial, error) && takeValidationMessages(error);
 }
 
 bool DeviceState::createCommandFrame(CommandFrame &frame, std::string &error) {
@@ -641,7 +769,7 @@ bool DeviceState::submitCommands(VkCommandBuffer command, uint64_t &serial, std:
     recordingCommandFrames.erase(found);
     bool prologue = false;
     if (!check(api.endCommandBuffer(command), "vkEndCommandBuffer", error) ||
-        !recordLayoutPrologue(frame, prologue, error)) {
+        !recordLayoutPrologue(frame, prologue, error) || !takeValidationMessages(error)) {
         recycleCommandFrame(std::move(frame));
         return false;
     }
@@ -717,7 +845,7 @@ bool DeviceState::submitRecorded(VkCommandBuffer command, const std::unordered_m
                    recordPrologue(frame, barriers, error);
         prologue = !barriers.empty();
     }
-    if (!recorded) {
+    if (!recorded || !takeValidationMessages(error)) {
         recycleCommandFrame(std::move(frame));
         return false;
     }
@@ -797,7 +925,7 @@ bool DeviceState::waitForSerial(uint64_t serial, std::string &error) {
         error = "Vulkan device was lost";
         return false;
     }
-    return true;
+    return takeValidationMessages(error);
 }
 
 bool DeviceState::pollSerial(uint64_t serial, bool &completed, std::string &error) {
@@ -809,7 +937,7 @@ bool DeviceState::pollSerial(uint64_t serial, bool &completed, std::string &erro
     if (!retireCommandFrames(0, error))
         return false;
     completed = serial <= completedSerial;
-    return true;
+    return takeValidationMessages(error);
 }
 
 void DeviceState::abandonCommands(VkCommandBuffer command) {

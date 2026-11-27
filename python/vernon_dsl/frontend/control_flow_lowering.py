@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Callable
 from typing import Protocol
 
 from ..language.ast_utils import assigned_names
@@ -178,20 +179,18 @@ def lower_conditional_expression(emitter: ControlFlowEmitter, node: ast.IfExp) -
 
 
 def emit_source_block(emitter: ControlFlowEmitter, statements: list[ast.stmt]) -> None:
-    needs_guard = False
-    for statement in statements:
+    for index, statement in enumerate(statements):
         typed = emitter.typed_statements.get(id(statement))
         if typed is None:
-            break
-        if needs_guard:
-            control_name = emitter.loop_controls[-1] if emitter.loop_controls else None
-            emit_guarded_statement(emitter, typed, control_name)
-        else:
-            emitter._statement(typed)
-        if contains_return(typed) or (emitter.loop_controls and contains_loop_exit(typed, typed.loop_depth)):
-            needs_guard = True
+            return
+        emitter._statement(typed)
         if typed.termination is not Termination.FALLTHROUGH:
-            break
+            return
+        if contains_return(typed) or (emitter.loop_controls and contains_loop_exit(typed, typed.loop_depth)):
+            tail = statements[index + 1 :]
+            control_name = emitter.loop_controls[-1] if emitter.loop_controls else None
+            emit_guarded_tail(emitter, tail, control_name, lambda rest: emit_source_block(emitter, rest))
+            return
 
 
 def contains_loop_exit(statement: TypedStatement, target_depth: int) -> bool:
@@ -218,23 +217,29 @@ def return_state_items(emitter: ControlFlowEmitter) -> list[tuple[str, DslType]]
     return items
 
 
-def emit_guarded_statement(
+_UNCARRIED_KINDS = frozenset({"sampler", "tensor_storage", "tensor_view", "texture"})
+
+
+def emit_guarded_tail(
     emitter: ControlFlowEmitter,
-    typed: TypedStatement,
+    tail: list[ast.stmt],
     control_name: str | None,
+    emit_tail: Callable[[list[ast.stmt]], None],
 ) -> None:
+    """Emits the statements after one that may return or leave the loop under a single condition that it did not,
+    so values the tail computes keep their definitions inside one region; validation's index and uniformity proofs
+    follow definitions, not branch results. Views, textures and samplers bound in the tail stay inside it."""
+    typed_tail = [typed for statement in tail if (typed := emitter.typed_statements.get(id(statement))) is not None]
+    if not typed_tail:
+        return
     outer = emitter.environment.copy()
-    assigned = assigned_names([typed.source])
-    lvalue_types = {value.name: value.type for value in typed.lvalues if value.kind == "local"}
+    assigned = assigned_names(tail)
+    lvalue_types = {value.name: value.type for typed in typed_tail for value in typed.lvalues if value.kind == "local"}
     for name in sorted(assigned - outer.keys()):
         value_type = lvalue_types.get(name)
-        if value_type is not None:
-            outer[name] = emitter._default_value(typed.source, value_type)
-    carried_names = [
-        name
-        for name in sorted(assigned & outer.keys())
-        if outer[name].type.kind not in {"sampler", "tensor_storage", "tensor_view", "texture"}
-    ]
+        if value_type is not None and value_type.kind not in _UNCARRIED_KINDS:
+            outer[name] = emitter._default_value(typed_tail[0].source, value_type)
+    carried_names = [name for name in sorted(assigned & outer.keys()) if outer[name].type.kind not in _UNCARRIED_KINDS]
     for name in emitter.loop_controls:
         if name in outer and name not in carried_names:
             carried_names.append(name)
@@ -261,21 +266,22 @@ def emit_guarded_statement(
             emitter._line(f"{combined} = arith.andi {active.name}, {not_returned} : i1")
             active = Value(combined, DslType("scalar", "bool"))
     if active is None:
-        emitter._statement(typed)
+        emit_tail(tail)
         return
 
+    anchor = typed_tail[0].source
     outer_lines = emitter.lines
     outer_indent = emitter.indent
     emitter.lines = []
     emitter.indent = outer_indent + 1
     emitter.environment = outer.copy()
-    emitter._statement(typed)
-    yield_values(emitter, typed.source, carried_names, carried_types)
+    emit_tail(tail)
+    yield_values(emitter, anchor, carried_names, carried_types)
     then_lines = emitter.lines
 
     emitter.lines = []
     emitter.environment = outer.copy()
-    yield_values(emitter, typed.source, carried_names, carried_types)
+    yield_values(emitter, anchor, carried_names, carried_types)
     else_lines = emitter.lines
 
     results = [emitter._fresh() for _ in carried_names]
@@ -317,19 +323,19 @@ def emit_loop_body(
     control_name: str,
     target_depth: int,
 ) -> None:
-    needs_guard = False
-    for source in statements:
+    for index, source in enumerate(statements):
         typed = emitter.typed_statements.get(id(source))
         if typed is None:
-            break
-        if needs_guard:
-            emit_guarded_statement(emitter, typed, control_name)
-        else:
-            emitter._statement(typed)
-        if contains_loop_exit(typed, target_depth) or contains_return(typed):
-            needs_guard = True
+            return
+        emitter._statement(typed)
         if typed.termination is not Termination.FALLTHROUGH:
-            break
+            return
+        if contains_loop_exit(typed, target_depth) or contains_return(typed):
+            tail = statements[index + 1 :]
+            emit_guarded_tail(
+                emitter, tail, control_name, lambda rest: emit_loop_body(emitter, rest, control_name, target_depth)
+            )
+            return
 
 
 def lower_bool_op(emitter: ControlFlowEmitter, node: ast.BoolOp) -> Value:

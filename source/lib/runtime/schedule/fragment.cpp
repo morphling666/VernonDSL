@@ -208,11 +208,6 @@ Result<void, std::string> Fragment::validate() const {
             count.fills() > 1)
             return failCheck("fragment TensorView metadata is incomplete or duplicated");
     }
-    for (const ConstantAddress &address : constantAddresses) {
-        if (!inRecord(address.recordOffset, sizeof(uint64_t), recordSize) || address.constant >= constants.size())
-            return failCheck("fragment constant address lies outside its record or constants");
-        ranges.push_back({address.recordOffset, address.recordOffset + sizeof(uint64_t)});
-    }
     std::vector<MetadataCounts> transientCounts;
     transientCounts.reserve(transients.size());
     for (const Transient &transient : transients) {
@@ -267,26 +262,13 @@ Result<void, std::string> Fragment::validate() const {
         if ((!pass.internals.empty() && pass.internals.size() != pass.parameters.size()) ||
             (!pass.internalExtents.empty() && pass.internalExtents.size() != pass.parameters.size()) ||
             (!pass.attachments.empty() && pass.attachments.size() != pass.parameters.size()) ||
-            (!pass.zeroed.empty() && pass.zeroed.size() != pass.parameters.size()) ||
-            (!pass.launches.empty() && pass.launches.size() != pass.parameters.size()))
+            (!pass.zeroed.empty() && pass.zeroed.size() != pass.parameters.size()))
             return false;
         for (size_t parameter = 0; parameter < pass.parameters.size(); ++parameter) {
             const hal::InternalBuffer *internal = pass.internals.empty() ? nullptr : pass.internals[parameter].get();
             const uint64_t attachment = pass.attachments.empty() ? UINT64_MAX : pass.attachments[parameter].renderPass;
             if (internal && attachment != UINT64_MAX)
                 return false;
-            if (!pass.launches.empty() && pass.launches[parameter]) {
-                const hal::ComputeGrid &launch = *pass.launches[parameter];
-                if (internal || attachment != UINT64_MAX || pass.parameters[parameter] != UINT64_MAX ||
-                    launch.linearized || (!pass.zeroed.empty() && pass.zeroed[parameter]))
-                    return false;
-                for (size_t axis = 0; axis < 3; ++axis)
-                    if (launch.argument[axis] != UINT64_MAX &&
-                        (!graphicsSite(launch.argument[axis], VERNON_SCHEDULE_SLOT_ARGUMENT) ||
-                         (launch.scalarBytes[axis] != 4 && launch.scalarBytes[axis] != 8)))
-                        return false;
-                continue;
-            }
             // A zeroed parameter reads its buffer from an ARGUMENT slot.
             if (!pass.zeroed.empty() && pass.zeroed[parameter] && (internal || attachment != UINT64_MAX))
                 return false;
@@ -311,9 +293,9 @@ Result<void, std::string> Fragment::validate() const {
     };
     for (const Dispatch &dispatch : operations) {
         for (const ResultUse &result : dispatch.results) {
-            if (result.slot != kNoSlot &&
-                (result.slot >= slots.size() || slots[result.slot].kind != VERNON_SCHEDULE_SLOT_BUFFER))
-                return failCheck("fragment result commits to no buffer slot");
+            if (result.address != UINT64_MAX &&
+                (!result.reduction || result.address > recordSize || sizeof(uint64_t) > recordSize - result.address))
+                return failCheck("fragment result adds to no gradient buffer of its record");
             for (const runtime::ValueByteCopy &copy : result.copies)
                 if (copy.physicalOffset > dispatch.resultsSize ||
                     copy.size > dispatch.resultsSize - copy.physicalOffset)
@@ -385,10 +367,8 @@ Result<void, std::string> Fragment::validate() const {
         }
         // A record address lies in the dispatch's arguments and points at a scalar slot's bytes or a repeat of them.
         for (const hal::RecordAddress &address : dispatch.recordAddresses) {
-            // A by-pointer Value's bytes start at a scalar; a kernel's launch metadata holds one in its three counts.
-            const auto holdsScalar = [&](uint64_t offset) {
-                return offset >= address.target && offset - address.target < 3 * sizeof(uint32_t);
-            };
+            // A by-pointer Value's bytes start at a scalar.
+            const auto holdsScalar = [&](uint64_t offset) { return offset == address.target; };
             const bool pointsAtScalar =
                 std::any_of(slots.begin(), slots.end(),
                             [&](const VernonScheduleSlot &slot) {
@@ -402,13 +382,6 @@ Result<void, std::string> Fragment::validate() const {
                 sizeof(uint64_t) > dispatch.argumentsSize - (address.at - dispatch.argumentsOffset))
                 return failCheck("fragment record address is malformed");
         }
-        for (const InvocationExtent &extent : dispatch.invocationExtents)
-            if (dispatch.kind != OperationKind::Dispatch || !extent.workgroupVolume ||
-                (extent.size != sizeof(uint32_t) && extent.size != sizeof(uint64_t)) ||
-                extent.offset < dispatch.argumentsOffset ||
-                extent.offset - dispatch.argumentsOffset > dispatch.argumentsSize ||
-                extent.size > dispatch.argumentsSize - (extent.offset - dispatch.argumentsOffset))
-                return failCheck("fragment invocation extent is malformed");
         if (dispatch.tape.present()) {
             const TapeUse &tape = dispatch.tape;
             const auto inArguments = [&](uint64_t offset, uint64_t bytes) {
@@ -509,7 +482,7 @@ Result<ReflectedKernel, std::string> reflectKernel(runtime::ReflectedEntry refle
                 argument.physical.offset > parsed.packedResults->size ||
                 argument.physical.size > parsed.packedResults->size - argument.physical.offset)
                 return fail("kernel result '" + argument.sourceName + "' has no layout a schedule copies");
-            ResultUse result{argument.index, kNoSlot, argument.physical.offset, argument.physical.size};
+            ResultUse result{argument.index, UINT64_MAX, argument.physical.offset, argument.physical.size};
             result.copies = argument.resultCopies;
             for (runtime::ValueByteCopy &copy : result.copies)
                 copy.physicalOffset += argument.physical.offset;
@@ -579,7 +552,6 @@ Result<ReflectedKernel, std::string> reflectKernel(runtime::ReflectedEntry refle
             fragment.extents.emplace_back();
         }
         fragment.slotArguments.push_back(argument.index);
-        fragment.slotLaunchMetadata.push_back(argument.autodiffRole == "launch_metadata");
         const DeviceTapeCarrier tapeCarrier = argument.autodiffRole == "tape"             ? DeviceTapeCarrier::Data
                                               : argument.autodiffRole == "replay_segment" ? DeviceTapeCarrier::Segments
                                               : argument.autodiffRole == "replay_status"  ? DeviceTapeCarrier::Status
@@ -594,10 +566,6 @@ Result<ReflectedKernel, std::string> reflectKernel(runtime::ReflectedEntry refle
         fragment.slotTapeCarrier.push_back(tapeCarrier);
         fragment.slotLeafOffset.push_back(argument.storageLeaves.empty() ? 0
                                                                          : argument.storageLeaves.front().byteOffset);
-        const std::string &carrier = argument.autodiffCarrier;
-        if (!carrier.empty() && (carrier != "invocation_linear" || argument.kind != "tensor" || slot.rank < 1))
-            return fail("kernel argument '" + argument.sourceName + "' has an autodiff carrier that is not linked yet");
-        fragment.slotInvocationCarrier.push_back(!carrier.empty());
         if (byPointer && (!argument.tensorElementSize || slot.size % argument.tensorElementSize))
             return fail("kernel Value '" + argument.sourceName + "' is not a whole number of its elements");
         kernel.byPointerElement.push_back(byPointer ? argument.tensorElementSize : 0);
@@ -808,15 +776,9 @@ std::string readString(const nlohmann::json *value) {
 }
 
 // A node's argument, resolved: the slot or transient it binds.
-// What a kernel slot of a node binds: a slot of the fragment, a transient, or (`constant`) the bytes at `index` of the
-// fragment's constants.
 struct Bound {
     bool transient{};
     uint32_t index{};
-    bool constant{};
-    // A constant whose bytes lie in the record at `index` rather than in the constant buffer, as a kernel's launch
-    // metadata does when the caller passes its grid; the dispatch takes their device address (hal::RecordAddress).
-    bool record{};
     // A carrier of the node's autodiff tape, whose fields the executor writes from the tape (TapeUse::fields).
     DeviceTapeCarrier tapeCarrier{};
 };
@@ -861,8 +823,8 @@ public:
                 return failBuild("Program storages are not numbered in order");
         }
         // Tape plans need no check of their own: a tape Storage is opaque, so a kernel binding one fails in
-        // bindKernelSlot unless it binds the tape's launch metadata, which is a constant. A kernel keeping a tape
-        // reaches it through the tape slot of the Storage its node initializes or reads (bindTape).
+        // bindKernelSlot. A kernel keeping a tape reaches it through the tape slot of the Storage its node initializes
+        // or reads (bindTape).
         const nlohmann::json *graph = nullptr;
         for (const nlohmann::json &candidate : *graphs)
             if (readString(member(candidate, "name")) == graphName)
@@ -875,7 +837,6 @@ public:
         allocationRank_.assign(storages_->size(), kNoSlot);
         outputStorage_.assign(storages_->size(), false);
         valueSlot_.assign(values_->size(), kNoSlot);
-        resultSlot_.assign(values_->size(), kNoSlot);
         resultLeaves_.assign(values_->size(), {});
         if (auto slots = addSlots(*abi, *graph, graphName, exposed); slots.isErr())
             return failBuild(std::move(slots).error());
@@ -1016,11 +977,8 @@ private:
             const std::string category = readString(member(row, "category"));
             const bool output = readString(member(row, "direction")) == "output";
             if (category == "value") {
-                if (output) {
-                    if (auto added = addResultSlot(index, valueId, row); added.isErr())
-                        return added;
-                    continue;
-                }
+                if (output)
+                    return failCheck("Program Value outputs are not linked yet");
                 fragment_.slots[index].kind = VERNON_SCHEDULE_SLOT_SCALAR;
                 valueSlot_[valueId] = static_cast<uint32_t>(index);
                 continue;
@@ -1084,32 +1042,6 @@ private:
             valueSlot_[scalarCaptures[index]] = static_cast<uint32_t>(slot);
             slotValue_[slot] = scalarCaptures[index];
         }
-        return Checked{ok()};
-    }
-
-    // A gradient of a scalar or Struct Value: a kernel result, which the caller passes as a buffer of one element, its
-    // Value's canonical bytes, that the result's dispatch copies its frame to (ResultUse).
-    Checked addResultSlot(size_t index, uint32_t valueId, const nlohmann::json &row) {
-        if (readString(member(row, "role")) != "gradient")
-            return failCheck("scalar Program outputs are not linked yet");
-        const nlohmann::json *layout = member(*value(valueId), "value_layout");
-        const nlohmann::json *leaves = layout ? member(*layout, "leaves") : nullptr;
-        uint32_t elementSize = 0;
-        if (!leaves || !leaves->is_array() || leaves->empty() || !readUint(member(*layout, "byte_size"), elementSize) ||
-            !elementSize)
-            return failCheck("scalar Program gradient has no value layout");
-        const std::optional<VernonDataType> dtype =
-            runtime::pipelineDataType(readString(member(leaves->front(), "dtype")));
-        if (!dtype)
-            return failCheck("scalar Program gradient has an unknown element type");
-        VernonScheduleSlot &slot = fragment_.slots[index];
-        slot.kind = VERNON_SCHEDULE_SLOT_BUFFER;
-        slot.size = sizeof(void *);
-        slot.dtype = static_cast<uint32_t>(*dtype);
-        slot.element_size = elementSize;
-        slot.access = VERNON_SCHEDULE_ACCESS_WRITE;
-        typed_[index] = true;
-        resultSlot_[valueId] = static_cast<uint32_t>(index);
         return Checked{ok()};
     }
 
@@ -1426,29 +1358,6 @@ private:
         return Checked{ok()};
     }
 
-    // A GPU kernel sums the lanes' share of a scalar Program gradient into a buffer of one element: the gradient's
-    // slot, which the call zeroes before the first node that adds to it. Several nodes may add to one gradient.
-    Checked bindGradientBuffer(const VernonScheduleSlot &declared, const nlohmann::json &binding, Bound &bound) {
-        const nlohmann::json *projections = member(binding, "projections");
-        uint32_t valueId = 0;
-        if (!projections || !projections->is_array() || projections->size() != 1 ||
-            readString(member((*projections)[0], "direction")) != "result" ||
-            !readUint(member((*projections)[0], "value"), valueId) || valueId >= resultSlot_.size() ||
-            resultSlot_[valueId] == kNoSlot)
-            return failCheck("kernel results other than scalar Program gradients are not linked yet");
-        const uint32_t slotIndex = resultSlot_[valueId];
-        VernonScheduleSlot &slot = fragment_.slots[slotIndex];
-        if (declared.rank != 0 || declared.dtype != slot.dtype || declared.element_size != slot.element_size)
-            return failCheck("kernel gradient buffer disagrees with its scalar Program gradient");
-        slot.access = VERNON_SCHEDULE_ACCESS_READ_WRITE;
-        std::vector<bool> &leaves = resultLeaves_[valueId];
-        leaves.assign(member(*member(*value(valueId), "value_layout"), "leaves")->size(), true);
-        slotZeroed_[slotIndex] = true;
-        addSlotFill(slotIndex);
-        bound = {false, slotIndex};
-        return Checked{ok()};
-    }
-
     Checked bindKernelSlot(const Fragment &kernel, size_t kernelSlot, const nlohmann::json &node, Bound &bound,
                            std::vector<Carrier> &carriers) {
         const VernonScheduleSlot &declared = kernel.slots[kernelSlot];
@@ -1465,8 +1374,6 @@ private:
         if (!binding)
             return failCheck("Program node leaves a kernel argument unbound");
         const std::string tag = readString(member(*binding, "tag"));
-        if (tag == "value" && declared.kind == VERNON_SCHEDULE_SLOT_BUFFER)
-            return bindGradientBuffer(declared, *binding, bound);
         if (declared.kind == VERNON_SCHEDULE_SLOT_SCALAR) {
             const nlohmann::json *projections = member(*binding, "projections");
             uint32_t valueId = 0;
@@ -1503,13 +1410,8 @@ private:
         const std::string accessTag = readString(member((*accesses)[accessIndex], "tag"));
         if ((declared.access & VERNON_SCHEDULE_ACCESS_WRITE) ? accessTag != "write" : accessTag != "read")
             return failCheck("Program node access disagrees with its kernel");
-        if (kernel.slotLaunchMetadata[kernelSlot])
-            return bindLaunchMetadata(declared, (*accesses)[accessIndex], storageId, bound);
-        // A carrier's leading axis is the dispatch's (addNode), so the Program's view has one axis fewer.
-        const uint32_t carrier = kernel.slotInvocationCarrier[kernelSlot] ? 1 : 0;
-        const uint32_t rank = declared.rank - carrier;
-        const std::vector<int64_t> kernelShape(kernel.shapes[kernelSlot].begin() + carrier,
-                                               kernel.shapes[kernelSlot].end());
+        const uint32_t rank = declared.rank;
+        const std::vector<int64_t> &kernelShape = kernel.shapes[kernelSlot];
         // The Storage's element, which a kernel taking one leaf of it does not declare.
         VernonScheduleSlot element = declared;
         hal::LeafCopy copy;
@@ -1559,8 +1461,6 @@ private:
         }
         if (!projected || (copy.carrierElement == copy.storageElement && copy.carrierOffset == copy.storageOffset))
             return Checked{ok()};
-        if (carrier)
-            return failCheck("autodiff carriers of Struct leaves are not linked yet");
         copy.rank = rank;
         Carrier added{bound, static_cast<uint32_t>(fragment_.transients.size())};
         added.gather = bound.transient || (fragment_.slots[bound.index].access & VERNON_SCHEDULE_ACCESS_READ);
@@ -1624,144 +1524,6 @@ private:
             return failCheck("Program node reads its workgroup counts from an allocation that is no u32");
         }
         return tighten(transient.extents[0], 3);
-    }
-
-    // A constant's view is the whole of its static shape, so its metadata goes into the record template; its address
-    // is the executor's.
-    Checked placeConstantField(const VernonScheduleField &field, const std::vector<int64_t> &shape,
-                               std::vector<hal::RecordAddress> *recordAddresses = nullptr) {
-        int64_t value = 0;
-        switch (field.kind) {
-        case VERNON_SCHEDULE_FIELD_ADDRESS:
-            if (field.size != sizeof(uint64_t))
-                return failCheck("constant address field is not 8 bytes");
-            if (recordAddresses)
-                recordAddresses->push_back({field.offset, field.slot});
-            else
-                fragment_.constantAddresses.push_back({field.offset, field.slot});
-            return Checked{ok()};
-        case VERNON_SCHEDULE_FIELD_OFFSET:
-            value = 0;
-            break;
-        case VERNON_SCHEDULE_FIELD_EXTENT:
-            if (field.dimension >= shape.size() || shape[field.dimension] < 0)
-                return failCheck("constant has no static shape");
-            value = shape[field.dimension];
-            break;
-        case VERNON_SCHEDULE_FIELD_STRIDE:
-            value = 1;
-            for (size_t dimension = field.dimension + 1; dimension < shape.size(); ++dimension)
-                value *= shape[dimension];
-            break;
-        case VERNON_SCHEDULE_FIELD_CAPACITY:
-            value = 1;
-            for (int64_t extent : shape)
-                value *= extent;
-            break;
-        default:
-            return failCheck("constant has a field of an unknown kind");
-        }
-        return writeImage(field, value);
-    }
-
-    // Writes a field whose value the link fixes into the record template.
-    Checked writeImage(const VernonScheduleField &field, int64_t value) {
-        if (field.offset + field.size > image_.size())
-            return failCheck("fixed field lies outside its record");
-        if (field.size == sizeof(int32_t)) {
-            if (value < std::numeric_limits<int32_t>::min() || value > std::numeric_limits<int32_t>::max())
-                return failCheck("fixed field value exceeds its field");
-            const auto narrowed = static_cast<int32_t>(value);
-            std::memcpy(image_.data() + field.offset, &narrowed, sizeof(narrowed));
-        } else if (field.size == sizeof(int64_t)) {
-            std::memcpy(image_.data() + field.offset, &value, sizeof(value));
-        } else {
-            return failCheck("fixed field is neither 4 nor 8 bytes");
-        }
-        return Checked{ok()};
-    }
-
-    // A GPU backward kernel replays its forward's invocation ids from the forward grid, which a Program fixes per
-    // node; the tape Storage the forward node initializes carries it, so it becomes a constant of three u32 counts.
-    Checked bindLaunchMetadata(const VernonScheduleSlot &declared, const nlohmann::json &access, uint32_t storageId,
-                               Bound &bound) {
-        const nlohmann::json *descriptor = member(*storage(storageId), "descriptor");
-        if (!descriptor || readString(member(*descriptor, "tag")) != "opaque" ||
-            readString(member(*descriptor, "contract")) != "vernon.ad_tape")
-            return failCheck("kernel launch metadata binds no autodiff tape");
-        if (declared.rank != 1 || declared.element_size != sizeof(uint32_t) ||
-            (declared.access & VERNON_SCHEDULE_ACCESS_WRITE))
-            return failCheck("kernel launch metadata is not three read-only 32-bit counts");
-        uint32_t valueId = 0;
-        uint32_t nodeId = 0;
-        const nlohmann::json *origin =
-            readUint(member(access, "value"), valueId) && value(valueId) ? member(*value(valueId), "origin") : nullptr;
-        if (!origin || readString(member(*origin, "tag")) != "node_result" ||
-            !readUint(member(*origin, "node"), nodeId))
-            return failCheck("autodiff tape has no forward node");
-        const std::string graphName = readString(member(*origin, "graph"));
-        const nlohmann::json *workgroups = nullptr;
-        for (const nlohmann::json &graph : *member(program_, "graphs")) {
-            if (readString(member(graph, "name")) != graphName)
-                continue;
-            if (const nlohmann::json *nodes = member(graph, "nodes"); nodes && nodes->is_array())
-                for (const nlohmann::json &node : *nodes) {
-                    uint32_t id = 0;
-                    if (readUint(member(node, "id"), id) && id == nodeId)
-                        workgroups = member(*member(node, "operation"), "workgroups");
-                }
-        }
-        uint32_t grid[3]{};
-        uint32_t gridSlot[3]{kNoSlot, kNoSlot, kNoSlot};
-        if (!workgroups || !workgroups->is_array() || workgroups->size() != 3)
-            return failCheck("autodiff tape's forward node has no grid");
-        for (unsigned axis = 0; axis < 3; ++axis) {
-            if (readUint(&(*workgroups)[axis], grid[axis]))
-                continue;
-            const nlohmann::json *control = member((*workgroups)[axis], "control");
-            uint32_t source = 0;
-            if (!control || !readUint(member(*control, "value"), source) || source >= valueSlot_.size() ||
-                valueSlot_[source] == kNoSlot)
-                return failCheck("launch metadata of grids computed from Values other than Program arguments is not "
-                                 "linked yet");
-            gridSlot[axis] = valueSlot_[source];
-            VernonScheduleSlot &slot = fragment_.slots[gridSlot[axis]];
-            if (!typed_[gridSlot[axis]]) {
-                slot.dtype = VERNON_DATA_U32;
-                slot.size = slot.element_size = sizeof(uint32_t);
-                typed_[gridSlot[axis]] = true;
-            } else if (slot.size != sizeof(uint32_t)) {
-                return failCheck("Program grid argument is not a 32-bit integer");
-            }
-        }
-        if (gridSlot[0] == kNoSlot && gridSlot[1] == kNoSlot && gridSlot[2] == kNoSlot) {
-            const uint64_t at = alignUp(fragment_.constants.size(), 16);
-            fragment_.constants.resize(at + 16, 0);
-            std::memcpy(fragment_.constants.data() + at, grid, sizeof(grid));
-            bound = {false, static_cast<uint32_t>(at), true};
-            return Checked{ok()};
-        }
-        // The caller's grid changes per call, so the counts live in the record: a fixed axis in its template, a
-        // caller's axis as its grid slot's bytes.
-        const uint64_t at = alignUp(end_, 16);
-        end_ = at + 16;
-        image_.resize(end_, 0);
-        std::memcpy(image_.data() + at, grid, sizeof(grid));
-        for (unsigned axis = 0; axis < 3; ++axis) {
-            const uint32_t slot = gridSlot[axis];
-            if (slot == kNoSlot)
-                continue;
-            const uint64_t count = at + axis * sizeof(uint32_t);
-            if (!placed_[slot]) {
-                fragment_.slots[slot].offset = count;
-                placed_[slot] = true;
-            } else {
-                fragment_.fields.push_back(
-                    {slot, VERNON_SCHEDULE_FIELD_VALUE, 0, static_cast<uint32_t>(sizeof(uint32_t)), count});
-            }
-        }
-        bound = {false, static_cast<uint32_t>(at), true, true};
-        return Checked{ok()};
     }
 
     // A slot no node binds still takes its argument, and a captured Storage still sizes the allocations and gradients
@@ -1843,10 +1605,11 @@ private:
         touched_[transient] = true;
     }
 
-    // Binds a kernel result to scalar gradient slots. A kernel reflects a result either as one entry copying the whole
-    // Value its binding projects into, or as one entry per physical leaf (physical leaf `ordinal` of `count` entries
-    // sharing the result's index); each leaf's projection names the Value and the leaf it lands in.
-    Checked bindResult(const nlohmann::json &node, ResultUse &result, size_t ordinal, size_t count) {
+    // Binds a kernel gradient result to the Storage of one element it adds to, `target`. A kernel reflects a result
+    // either as one entry copying the whole Value its binding projects into, or as one entry per physical leaf
+    // (physical leaf `ordinal` of `count` entries sharing the result's index); each leaf's projection names the
+    // gradient version and the leaf it lands in.
+    Checked bindResult(const nlohmann::json &node, ResultUse &result, size_t ordinal, size_t count, Bound &target) {
         const nlohmann::json *bindings = member(node, "bindings");
         const nlohmann::json *projections = nullptr;
         if (bindings && bindings->is_array())
@@ -1859,13 +1622,55 @@ private:
             }
         if (!projections || !projections->is_array() || projections->empty())
             return failCheck("Program node leaves a kernel result unbound");
+        if (!result.reduction)
+            return failCheck("kernel results other than gradients are not linked yet");
         const auto leavesOf = [&](uint32_t valueId) -> const nlohmann::json * {
             const nlohmann::json *layout = value(valueId) ? member(*value(valueId), "value_layout") : nullptr;
             const nlohmann::json *leaves = layout ? member(*layout, "leaves") : nullptr;
             return leaves && leaves->is_array() && !leaves->empty() ? leaves : nullptr;
         };
-        const auto gradientSlot = [&](uint32_t valueId) {
-            return valueId < resultSlot_.size() ? resultSlot_[valueId] : kNoSlot;
+        uint32_t elementSize = 0;
+        // The buffer of the gradient Storage of one element whose version `valueId` is, typed as its element.
+        const auto bindTarget = [&](uint32_t valueId) -> Checked {
+            const nlohmann::json *layout = value(valueId) ? member(*value(valueId), "value_layout") : nullptr;
+            const nlohmann::json *leaves = leavesOf(valueId);
+            uint32_t storageId = 0;
+            if (!leaves || !readUint(member(*layout, "byte_size"), elementSize) || !elementSize ||
+                !readUint(member(*value(valueId), "storage"), storageId) || storageId >= storageSlot_.size())
+                return failCheck("kernel results other than Program gradients are not linked yet");
+            const std::optional<VernonDataType> dtype =
+                runtime::pipelineDataType(readString(member(leaves->front(), "dtype")));
+            if (!dtype)
+                return failCheck("Program gradient has an unknown element type");
+            if (storageSlot_[storageId] != kNoSlot) {
+                target = {false, storageSlot_[storageId]};
+                VernonScheduleSlot &slot = fragment_.slots[target.index];
+                if (slot.kind != VERNON_SCHEDULE_SLOT_BUFFER || slot.rank != 0)
+                    return failCheck("kernel gradient result lands in a Storage of more than one element");
+                if (!typed_[target.index]) {
+                    slot.dtype = static_cast<uint32_t>(*dtype);
+                    slot.element_size = elementSize;
+                    typed_[target.index] = true;
+                } else if (slot.element_size != elementSize) {
+                    return failCheck("kernel gradient result disagrees with its Storage's element");
+                }
+                return Checked{ok()};
+            }
+            if (storageTransient_[storageId] == kNoSlot)
+                return failCheck("kernel gradient result lands in a Storage that is neither an argument nor an "
+                                 "allocation");
+            target = {true, storageTransient_[storageId]};
+            Transient &transient = fragment_.transients[target.index];
+            if (!transient.extents.empty())
+                return failCheck("kernel gradient result lands in a Storage of more than one element");
+            if (!transientTyped_[target.index]) {
+                transient.dtype = *dtype;
+                transient.elementSize = elementSize;
+                transientTyped_[target.index] = true;
+            } else if (transient.elementSize != elementSize) {
+                return failCheck("kernel gradient result disagrees with its Storage's element");
+            }
+            return Checked{ok()};
         };
         const auto claim = [&](uint32_t valueId, uint32_t leaf) {
             std::vector<bool> &bound = resultLeaves_[valueId];
@@ -1892,15 +1697,14 @@ private:
                     return failCheck("a kernel result copied whole projects into several Values");
                 valueId = projected;
             }
-            if (gradientSlot(valueId) == kNoSlot || !leavesOf(valueId))
-                return failCheck("kernel results other than scalar Program gradients are not linked yet");
+            if (auto bound = bindTarget(valueId); bound.isErr())
+                return bound;
             if (leavesOf(valueId)->size() != projections->size())
                 return failCheck("a kernel result copied whole writes part of its Value");
             for (uint32_t leaf = 0; leaf < projections->size(); ++leaf)
                 if (!claim(valueId, leaf))
-                    return failCheck("two kernel results write one leaf of a scalar Program gradient");
-            result.slot = gradientSlot(valueId);
-            if (!fits(0, fragment_.slots[result.slot].element_size))
+                    return failCheck("two kernel results write one leaf of a Program gradient");
+            if (!fits(0, elementSize))
                 return failCheck("kernel result is larger than its Program gradient");
             return Checked{ok()};
         }
@@ -1918,8 +1722,8 @@ private:
         if (!projection || !readUint(member(*projection, "value"), valueId) ||
             (member(*projection, "leaf") && !readUint(member(*projection, "leaf"), leaf)))
             return failCheck("a kernel result leaf has no projection");
-        if (gradientSlot(valueId) == kNoSlot || !leavesOf(valueId))
-            return failCheck("kernel results other than scalar Program gradients are not linked yet");
+        if (auto bound = bindTarget(valueId); bound.isErr())
+            return bound;
         const nlohmann::json *leaves = leavesOf(valueId);
         if (leaf >= leaves->size())
             return failCheck("a kernel result projects into no leaf of its Value");
@@ -1929,16 +1733,15 @@ private:
         const std::optional<VernonDataType> dtype = runtime::pipelineDataType(readString(member(row, "dtype")));
         if (!readUint(member(row, "byte_offset"), byteOffset) || !readUint(member(row, "scalar_count"), scalars) ||
             !dtype)
-            return failCheck("a scalar Program gradient leaf has no layout");
+            return failCheck("a Program gradient leaf has no layout");
         if (!claim(valueId, leaf))
-            return failCheck("two kernel results write one leaf of a scalar Program gradient");
-        result.slot = gradientSlot(valueId);
+            return failCheck("two kernel results write one leaf of a Program gradient");
         // A leaf entry's copies are in the leaf's own bytes; they land at the leaf's offset in its Value.
         if (!fits(0, uint64_t{scalars} * scalarBytes(*dtype)))
             return failCheck("kernel result is larger than its Program gradient leaf");
         for (runtime::ValueByteCopy &copy : result.copies)
             copy.canonicalOffset += byteOffset;
-        if (!fits(0, fragment_.slots[result.slot].element_size))
+        if (!fits(0, elementSize))
             return failCheck("kernel result is larger than its Program gradient");
         return Checked{ok()};
     }
@@ -1972,7 +1775,6 @@ private:
                 return failCheck("Program grid argument is not a 32-bit integer");
             }
         }
-        const bool callerGrid = gridSlot[0] != kNoSlot || gridSlot[1] != kNoSlot || gridSlot[2] != kNoSlot;
         const std::string stage = readString(member(node, "stage"));
         const auto found = stages_.find(stage);
         if (found == stages_.end())
@@ -1998,8 +1800,23 @@ private:
                 return failCheck("Program node sizes an autodiff tape or a result by its device workgroup counts");
         }
 
+        std::vector<ResultUse> results = kernel.operations.front().results;
+        std::vector<Bound> resultTargets(results.size());
+        for (size_t index = 0; index < results.size(); ++index) {
+            const auto sameResult = [&](const ResultUse &other) { return other.result == results[index].result; };
+            // Physical leaves are numbered in frame order, which need not be the order the kernel reflects them in.
+            const auto ordinal =
+                static_cast<size_t>(std::count_if(results.begin(), results.end(), [&](const ResultUse &other) {
+                    return sameResult(other) && other.frameOffset < results[index].frameOffset;
+                }));
+            const auto count = static_cast<size_t>(std::count_if(results.begin(), results.end(), sameResult));
+            if (auto bound = bindResult(node, results[index], ordinal, count, resultTargets[index]); bound.isErr())
+                return bound;
+        }
+
         // A zeroed transient is filled just before the node that first uses it, a carrier's Storage before the gather.
         std::vector<Bound> filled = bound;
+        filled.insert(filled.end(), resultTargets.begin(), resultTargets.end());
         for (const Carrier &carrier : carriers)
             filled.push_back(carrier.storage);
         if (counts)
@@ -2030,8 +1847,6 @@ private:
         end_ = base + kernel.recordSize;
         image_.resize(end_, 0);
         std::copy(kernel.recordTemplate.begin(), kernel.recordTemplate.end(), image_.begin() + base);
-        std::vector<hal::RecordAddress> recordAddresses;
-        std::vector<InvocationExtent> invocationExtents;
         for (size_t index = 0; index < kernel.slots.size(); ++index) {
             const VernonScheduleSlot &declared = kernel.slots[index];
             const uint64_t at = base + declared.offset;
@@ -2039,14 +1854,6 @@ private:
             if (target.tapeCarrier != DeviceTapeCarrier::None) {
                 tape.fields.push_back(
                     {target.tapeCarrier, {0, VERNON_SCHEDULE_FIELD_ADDRESS, 0, sizeof(uint64_t), at}});
-                continue;
-            }
-            if (target.record) {
-                recordAddresses.push_back({at, target.index});
-                continue;
-            }
-            if (target.constant) {
-                fragment_.constantAddresses.push_back({at, target.index});
                 continue;
             }
             if (target.transient) {
@@ -2072,35 +1879,6 @@ private:
                 moved.slot = 0;
                 tape.fields.push_back({target.tapeCarrier, moved});
                 continue;
-            }
-            if (target.constant) {
-                if (auto placed = placeConstantField(moved, kernel.shapes[field.slot],
-                                                     target.record ? &recordAddresses : nullptr);
-                    placed.isErr())
-                    return placed;
-                continue;
-            }
-            if (kernel.slotInvocationCarrier[field.slot] &&
-                (field.kind == VERNON_SCHEDULE_FIELD_EXTENT || field.kind == VERNON_SCHEDULE_FIELD_STRIDE)) {
-                if (field.dimension == 0) {
-                    if (counts)
-                        return failCheck("Program node sizes an autodiff carrier by its device workgroup counts");
-                    const uint32_t *workgroup = kernel.executables.front().workgroup;
-                    const uint64_t volume = uint64_t{workgroup[0]} * workgroup[1] * workgroup[2];
-                    if (callerGrid && field.kind == VERNON_SCHEDULE_FIELD_EXTENT) {
-                        if (moved.size != sizeof(uint32_t) && moved.size != sizeof(uint64_t))
-                            return failCheck("autodiff carrier extent is neither 4 nor 8 bytes");
-                        invocationExtents.push_back({moved.offset, moved.size, volume});
-                        continue;
-                    }
-                    const uint64_t invocations = uint64_t{grid[0]} * grid[1] * grid[2] * volume;
-                    const int64_t value =
-                        field.kind == VERNON_SCHEDULE_FIELD_EXTENT ? static_cast<int64_t>(invocations) : 0;
-                    if (auto written = writeImage(moved, value); written.isErr())
-                        return written;
-                    continue;
-                }
-                --moved.dimension;
             }
             (target.transient ? fragment_.transientFields : fragment_.fields).push_back(moved);
         }
@@ -2133,24 +1911,30 @@ private:
             dispatch.counts.strideBytes = 8;
             std::copy_n(dispatch.unitGridAxes, 3, dispatch.counts.unitAxes);
         }
-        for (ResultUse &result : dispatch.results) {
-            const auto sameResult = [&](const ResultUse &other) { return other.result == result.result; };
-            // Physical leaves are numbered in frame order, which need not be the order the kernel reflects them in.
-            const auto ordinal = static_cast<size_t>(
-                std::count_if(dispatch.results.begin(), dispatch.results.end(), [&](const ResultUse &other) {
-                    return sameResult(other) && other.frameOffset < result.frameOffset;
-                }));
-            const auto count =
-                static_cast<size_t>(std::count_if(dispatch.results.begin(), dispatch.results.end(), sameResult));
-            if (auto bound = bindResult(node, result, ordinal, count); bound.isErr())
-                return bound;
+        // A node names each Storage its results add to by one address field, since a slot's first use places it;
+        // the leaves of one Struct gradient share it.
+        for (size_t index = 0; index < results.size(); ++index) {
+            const Bound &target = resultTargets[index];
+            const auto earlier =
+                std::find_if(resultTargets.begin(), resultTargets.begin() + index, [&](const Bound &b) {
+                    return b.transient == target.transient && b.index == target.index;
+                });
+            if (earlier != resultTargets.begin() + index) {
+                results[index].address = results[earlier - resultTargets.begin()].address;
+                continue;
+            }
+            const uint64_t at = alignUp(end_, alignof(uint64_t));
+            end_ = at + sizeof(uint64_t);
+            image_.resize(end_, 0);
+            (target.transient ? fragment_.transientFields : fragment_.fields)
+                .push_back({target.index, VERNON_SCHEDULE_FIELD_ADDRESS, 0, 8, at});
+            results[index].address = at;
         }
-        // A constant is only read and never written, so it orders nothing; a tape orders its forward and backward
-        // dispatches by schedule order alone, as a CPU tape does.
+        dispatch.results = std::move(results);
+        // A tape orders its forward and backward dispatches by schedule order alone, as a CPU tape does.
         dispatch.accesses.erase(std::remove_if(dispatch.accesses.begin(), dispatch.accesses.end(),
                                                [&](const BufferAccess &access) {
-                                                   return bound[access.index].constant ||
-                                                          bound[access.index].tapeCarrier != DeviceTapeCarrier::None;
+                                                   return bound[access.index].tapeCarrier != DeviceTapeCarrier::None;
                                                }),
                                 dispatch.accesses.end());
         for (BufferAccess &access : dispatch.accesses) {
@@ -2160,8 +1944,12 @@ private:
             if (target.transient)
                 touch(target.index);
         }
-        for (const ResultUse &result : dispatch.results)
-            dispatch.accesses.push_back({false, result.slot, VERNON_SCHEDULE_ACCESS_WRITE});
+        // A result adds to its Storage, so it reads what earlier nodes wrote there.
+        for (const Bound &target : resultTargets) {
+            dispatch.accesses.push_back({target.transient, target.index, VERNON_SCHEDULE_ACCESS_READ_WRITE});
+            if (target.transient)
+                touch(target.index);
+        }
         if (counts) {
             dispatch.accesses.push_back({counts->transient, counts->index, VERNON_SCHEDULE_ACCESS_READ});
             if (counts->transient)
@@ -2201,8 +1989,6 @@ private:
             address.at += base;
             address.target += base;
         }
-        dispatch.recordAddresses.insert(dispatch.recordAddresses.end(), recordAddresses.begin(), recordAddresses.end());
-        dispatch.invocationExtents = std::move(invocationExtents);
         if (tape.present()) {
             if (tape.device && std::none_of(tape.fields.begin(), tape.fields.end(), [](const DeviceTapeField &field) {
                     return field.carrier == DeviceTapeCarrier::Data;
@@ -2312,14 +2098,6 @@ private:
             if (readString(member(output, "tag")) != "user_output" || !readUint(member(output, "value"), valueId) ||
                 !value(valueId))
                 return failCheck("Program outputs other than published Storages are not linked yet");
-            if (resultSlot_[valueId] != kNoSlot) {
-                const std::vector<bool> &bound = resultLeaves_[valueId];
-                if (bound.empty())
-                    return failCheck("no kernel result writes a scalar Program gradient");
-                if (std::find(bound.begin(), bound.end(), false) != bound.end())
-                    return failCheck("kernel results write part of a scalar Program gradient");
-                continue;
-            }
             if (!readUint(member(*value(valueId), "storage"), storageId) || storageId >= storageSlot_.size() ||
                 storageSlot_[storageId] == kNoSlot)
                 return failCheck("Program outputs other than published Storages are not linked yet");
@@ -2339,9 +2117,7 @@ private:
     std::vector<uint32_t> allocationRank_;
     std::vector<bool> outputStorage_;
     std::vector<uint32_t> valueSlot_;
-    // Per Value, the slot of the scalar gradient kernel results commit to, or kNoSlot, and which of its leaves they
-    // write (empty until one does).
-    std::vector<uint32_t> resultSlot_;
+    // Per gradient version, which of its leaves kernel results write (empty until one does).
     std::vector<std::vector<bool>> resultLeaves_;
     std::vector<bool> placed_;
     std::vector<bool> typed_;

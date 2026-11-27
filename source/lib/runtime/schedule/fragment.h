@@ -94,24 +94,16 @@ struct TapeUse {
 };
 
 // A CPU kernel's result at `frameOffset` of the dispatch's zeroed results frame: a gradient (`reduction` its scalar
-// type) is the sum of every lane's, anything else the last lane's. After the dispatch its `copies` move it to the
-// buffer of `slot`, the Program output the node binds it to: `result` is its endpoint index, and once a node binds it,
-// `slot` is set.
+// type) is the sum of every lane's, anything else the last lane's. `result` is its endpoint index. Once a node binds
+// it to the gradient Storage of one element it accumulates into, the record's 8 bytes at `address` hold that Storage's
+// buffer, to which its `copies` add it after the dispatch.
 struct ResultUse {
     uint32_t result{};
-    uint32_t slot{kNoSlot};
+    uint64_t address{UINT64_MAX};
     uint64_t frameOffset{};
     uint64_t size{};
     std::optional<VernonDataType> reduction;
     std::vector<runtime::ValueByteCopy> copies;
-};
-
-// A record field each call sets to its dispatch's invocation count: the caller's grid times `workgroupVolume`, as
-// the leading extent of a GPU backward kernel's invocation-linear cotangent carrier.
-struct InvocationExtent {
-    uint64_t offset{};
-    uint32_t size{};
-    uint64_t workgroupVolume{};
 };
 
 // An operation's arguments and grid are ranges of the fragment's record.
@@ -130,7 +122,6 @@ struct Dispatch {
     // The (axis, scalar slot) pairs of a Program node's grid Values on axes its kernel runs one workgroup on: each
     // call fails unless the slot's u32 is 1.
     std::vector<std::pair<uint32_t, uint32_t>> unitGridSlots;
-    std::vector<InvocationExtent> invocationExtents;
     TapeUse tape;
     uint64_t resultsSize{};
     std::vector<ResultUse> results;
@@ -162,12 +153,6 @@ constexpr uint32_t kTransientFieldBytes = 100;
 // parameter at its offset.
 constexpr uint32_t kTapeFieldArgument = 101;
 
-// A record field holding the device address of `constant` bytes into the schedule's constants, 8 bytes wide.
-struct ConstantAddress {
-    uint64_t recordOffset{};
-    uint64_t constant{};
-};
-
 struct Fragment {
     std::vector<hal::ExecutableSource> executables;
     std::vector<Dispatch> operations;
@@ -189,11 +174,6 @@ struct Fragment {
     std::vector<std::pair<uint32_t, uint32_t>> boundarySlots;
     std::vector<Transient> transients;
     std::vector<VernonScheduleField> transientFields;
-    // Device bytes fixed at link time, which the executor uploads once and kernels only read: the launch metadata
-    // of a backward kernel, which is the grid of the forward node it differentiates. A constant's view metadata is
-    // in the record template; only its address is written per call.
-    std::vector<uint8_t> constants;
-    std::vector<ConstantAddress> constantAddresses;
     uint64_t recordSize{};
     // The record's initial bytes, recordSize of them: constants of the ABI that no slot or field writes.
     std::vector<uint8_t> recordTemplate;
@@ -202,15 +182,10 @@ struct Fragment {
     // For a kernel's fragment: whether it is a Program built-in (copy, add) that runs one invocation per element of
     // its first TensorView argument, whatever grid its node records.
     bool elementGrid{};
-    // For a kernel's fragment: the reflection argument index of each slot, and whether the slot is a backward
-    // kernel's GPU launch metadata (`__vernon_ad_launch`, three u32 workgroup counts of the forward grid).
+    // For a kernel's fragment: the reflection argument index of each slot.
     std::vector<uint32_t> slotArguments;
-    std::vector<bool> slotLaunchMetadata;
     // Per slot, the byte offset in its element of a TensorView's first storage leaf.
     std::vector<uint64_t> slotLeafOffset;
-    // Whether the slot is a GPU backward kernel's invocation-linear cotangent carrier: the Program's view with a
-    // leading axis of one element per invocation of the dispatch, with stride 0.
-    std::vector<bool> slotInvocationCarrier;
     // Per slot, which carrier of a GPU kernel's autodiff tape it is, which a Program node binds to its tape Storage.
     std::vector<DeviceTapeCarrier> slotTapeCarrier;
 

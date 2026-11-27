@@ -28,6 +28,40 @@ would Vulkan's validation layers. Without it, sections 2 to 4 apply.
 HAL-level validation (handles, ranges, scope rules) does not depend on the
 mode, since it is not a driver round trip.
 
+### 1.1 Validation layers
+
+`VALIDATION` also enables the platform's validation layer where one is
+installed: `VK_LAYER_KHRONOS_validation` with synchronization validation on
+Vulkan, and the debug layer on DirectX 12. Validation messages of warning
+severity or above fail the next submission, taken before submitting so a
+rejected recording never runs, or the next wait. Messages raised while a
+device is destroyed go to stderr and abort, since no call is left to fail.
+`REQUIRE_VALIDATION_LAYER` makes Vulkan and DirectX 12 device creation fail
+without a layer; `GPU_ASSISTED_VALIDATION` adds Vulkan GPU-AV or D3D12
+GPU-based validation, which is much slower and meant for scheduled runs.
+Metal's layer is enabled by the process environment (`MTL_DEBUG_LAYER`), so
+the HAL does nothing for it; macOS CI sets it.
+
+The environment variable `VERNON_HAL_VALIDATION` adds flags to every device
+a process creates, so tests, Python and the engine share one switch: `1` adds
+`VALIDATION`, `require` adds `REQUIRE_VALIDATION_LAYER` and `gpu` adds
+`GPU_ASSISTED_VALIDATION`, each with `VALIDATION`. CTest
+(`VERNON_TEST_HAL_VALIDATION`, default `1`) and the pytest suite set `1`.
+Tests on a fake GL driver check the behavior of exact flags, so adopting a
+context ignores the variable.
+
+The D3D12 info queue denies the clear-value performance hints (message IDs
+820 and 821): passes clear to the value each one asks for, so no clear value
+given at creation can match them all.
+
+Nothing is installed for this: without a layer, `1` validates what the HAL
+can and still passes, and with validation off the cost is one null check per
+submission and wait (PlanetWalker frame and host time unchanged on DirectX
+12, Vulkan and OpenGL). Linking SPIRV-Tools to validate every emitted SPIR-V
+module was rejected because it adds a dependency and compile time to every
+build; DXC already validates the DXIL it emits, since the compiler does not
+pass `-Vd`.
+
 ## 2. OpenGL errors without validation
 
 - When the host grants the device its context's debug output

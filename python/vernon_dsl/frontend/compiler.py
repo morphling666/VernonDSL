@@ -5,7 +5,7 @@ from pathlib import Path
 
 from ..ad import ProgramTransformSpec
 from ..diagnostics import CompileError, SourceLocation
-from ..language.ast_utils import clone_tree, detach_shared_nodes, dotted_name, strip_docstrings
+from ..language.ast_utils import clone_tree, detach_shared_nodes, dotted_name, is_shared_function, strip_docstrings
 from ..language.stage_registry import ENTRY_DECORATORS, GRAPHICS_STAGES, STAGE_BY_DECORATOR
 from ..module_graph import clear_project_cache, load_project
 from ..struct_methods import normalize_struct_methods
@@ -91,6 +91,10 @@ class Compiler:
             )
             for name, fields in sorted(context.structs.items())
         )
+        # Inference reads each function's kind from its single decorator.
+        for node in module.body:
+            if isinstance(node, ast.FunctionDef):
+                self._decorator(node, context)
         self._validate_entry_annotations(module, context)
         module = infer_and_monomorphize_helpers(
             module,
@@ -150,6 +154,7 @@ class Compiler:
             structs=context.structs,
             emit_function=emit_function,
             error=context.error,
+            locations=context.locations,
             program_transform=program_transform,
             autodiff_profiles=self._autodiff_profiles,
         )
@@ -357,9 +362,7 @@ class Compiler:
         for node in module.body:
             if isinstance(node, ast.ClassDef):
                 decorators = {
-                    (
-                        dotted_name(decorator.func) if isinstance(decorator, ast.Call) else dotted_name(decorator) or ""
-                    ).split(".")[-1]
+                    (dotted_name(decorator.func if isinstance(decorator, ast.Call) else decorator) or "").split(".")[-1]
                     for decorator in node.decorator_list
                 }
                 if "struct" not in decorators:
@@ -410,7 +413,7 @@ class Compiler:
         for node in module.body:
             if not isinstance(node, ast.FunctionDef):
                 continue
-            shared = Compiler._is_shared_function(node)
+            shared = is_shared_function(node)
             if shared:
                 context.shared_functions.add(node.name)
             if (
@@ -448,18 +451,6 @@ class Compiler:
                     raise context.error(node.returns, f"shared function '{node.name}' uses a device-only result")
             context.signatures[node.name] = FunctionSignature(tuple(arguments), result)
             context.result_annotations[node.name] = result_annotation
-
-    @staticmethod
-    def _is_shared_function(node: ast.FunctionDef) -> bool:
-        if len(node.decorator_list) != 1:
-            return False
-        decorator = node.decorator_list[0]
-        if not isinstance(decorator, ast.Call) or (dotted_name(decorator.func) or "").split(".")[-1] != "func":
-            return False
-        return any(
-            keyword.arg == "shared" and isinstance(keyword.value, ast.Constant) and keyword.value.value is True
-            for keyword in decorator.keywords
-        )
 
     @staticmethod
     def _decorator(node: ast.FunctionDef, context: ModuleContext) -> tuple[str | None, tuple[int, int, int] | None]:

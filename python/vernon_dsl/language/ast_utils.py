@@ -131,6 +131,19 @@ def decorator_name(node: ast.expr) -> str:
     return (dotted_name(target) or "").split(".")[-1]
 
 
+def is_shared_function(node: ast.FunctionDef) -> bool:
+    """Whether the function is declared `@func(shared=True)`, callable from host and device code."""
+    return any(
+        isinstance(decorator, ast.Call)
+        and decorator_name(decorator) == "func"
+        and any(
+            keyword.arg == "shared" and isinstance(keyword.value, ast.Constant) and keyword.value.value is True
+            for keyword in decorator.keywords
+        )
+        for decorator in node.decorator_list
+    )
+
+
 def subscript_items(node: ast.Subscript) -> list[ast.AST]:
     return list(node.slice.elts) if isinstance(node.slice, ast.Tuple) else [node.slice]
 

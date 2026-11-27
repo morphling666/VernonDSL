@@ -45,26 +45,9 @@ enum class CarrierSemantic {
     Tape,
 };
 
-enum class ViewAxisSource {
-    LogicalAxis,
-    Constant,
-    InvocationLinearCarrier,
-};
-
 enum class DispatchMapping {
     StaticGrid,
     FirstTensorElementCount,
-};
-
-struct ViewAxisTransform {
-    ViewAxisSource source{ViewAxisSource::LogicalAxis};
-    uint32_t logicalAxis{};
-    uint64_t constantExtent{1};
-    bool zeroStride{};
-};
-
-struct ViewTransform {
-    std::vector<ViewAxisTransform> axes;
 };
 
 struct ProgramProjection {
@@ -120,7 +103,6 @@ struct TargetBinding {
     std::string imageFormat;
     VernonImageSampleResultClass imageSampleResultClass{VERNON_IMAGE_SAMPLE_NONE};
     std::string builtin;
-    std::optional<ViewTransform> viewTransform;
     std::optional<CanonicalValueType> valueType;
     std::optional<vernon::program::SemanticType> endpointType;
     shape::DeclaredShape shape;

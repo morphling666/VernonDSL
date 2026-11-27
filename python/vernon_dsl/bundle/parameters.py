@@ -115,7 +115,6 @@ def reflected_parameters(
                 "binding_role": row.get("binding_role"),
                 "autodiff_role": row.get("vernon.autodiff_role"),
                 "autodiff_source": row.get("vernon.autodiff_source"),
-                "autodiff_carrier": row.get("vernon.autodiff_carrier"),
                 "sample_result_class": row.get("sample_result_class"),
                 "exact_storage_format": row.get("exact_storage_format"),
             }
@@ -293,7 +292,6 @@ def merge_parameter_uses(name: str, uses: Sequence[Mapping[str, Any]]) -> dict[s
             "element_layout",
             "autodiff_role",
             "autodiff_source",
-            "autodiff_carrier",
         ):
             use.pop(key, None)
     return {key: value for key, value in parameter.items() if value is not None}

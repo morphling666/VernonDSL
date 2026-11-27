@@ -353,6 +353,14 @@ def _lower_forward_function(
         ]
         if any(control != "-1" for control in grid_controls):
             compute_attributes.append(("vernon_program.grid_control_arguments", _i64_array(grid_controls)))
+        overwritten = {parameter.name for parameter in node.parameters if parameter.overwritten}
+        if overwritten & set(result_names):
+            compute_attributes.append(
+                (
+                    "vernon_program.overwritten_results",
+                    _string_array(tuple(name for name in result_names if name in overwritten)),
+                )
+            )
         # The counts follow the arguments, as the one operand `operand_names` leaves unnamed.
         counts = () if node.counts is None else (("counts", f"%v{node.counts}"),)
         operations.append(

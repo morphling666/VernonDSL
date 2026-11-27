@@ -280,8 +280,7 @@ class ValueUpdateGradientTests(unittest.TestCase):
         _, pullback = updated_objective_vjp(np.float32(2.0), output, grid=(1, 1, 1))
         # s^2 + 5s, then s^2 + 4s twice, then 2s^2.
         np.testing.assert_allclose(output.to_numpy(), [14.0, 12.0, 12.0, 8.0])
-        cotangent = np.zeros((1, 1, 4, 4), dtype=np.float32)
-        cotangent[0, 0, np.arange(4), np.arange(4)] = 1.0
+        cotangent = np.ones(4, dtype=np.float32)
         # 2s + 5, 2s + 4, 2s + 4 and 4s at s = 2.
         np.testing.assert_allclose(pullback(cotangent)["scale"], np.array(33.0, dtype=np.float32))
 
@@ -291,8 +290,7 @@ class ValueUpdateGradientTests(unittest.TestCase):
         _, pullback = sliced_objective_vjp(np.float32(2.0), output, grid=(1, 1, 1))
         # s + 2s^2, 5s^2, 8s^2, and 4s + 4s^2 where the window clamps to start 2.
         np.testing.assert_allclose(output.to_numpy(), [10.0, 20.0, 32.0, 24.0])
-        cotangent = np.zeros((1, 1, 4, 4), dtype=np.float32)
-        cotangent[0, 0, np.arange(4), np.arange(4)] = 1.0
+        cotangent = np.ones(4, dtype=np.float32)
         # 1 + 4s, 10s, 16s and 4 + 8s at s = 2.
         np.testing.assert_allclose(pullback(cotangent)["scale"], np.array(81.0, dtype=np.float32))
 

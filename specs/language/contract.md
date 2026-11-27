@@ -535,9 +535,11 @@ Semantic acceptance never depends on enumerating elements or on an
 element-count threshold.
 
 Ordinary `@func` code may carry Storage and Resource effects through explicit
-parameters and may use atomics or barriers where their concrete entry stage
-permits them. Those effects propagate through the call graph and are checked
-against parameter access and the concrete entry stage. Shared
+parameters and may use atomics, barriers or subgroup operations where their
+concrete entry stage permits them. Those effects propagate through the call
+graph and are checked against parameter access and the concrete entry stage;
+uniform control and store ownership are judged at each call, as if the helper
+were written in its caller. Shared
 `@func(shared=True)` code remains host/device-pure and cannot use Storage or
 device-only Resource operations. Kernels and graphics entries may perform
 effects allowed by their stage and parameter access modes. Host runtime

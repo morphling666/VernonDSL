@@ -244,22 +244,6 @@ std::optional<int64_t> ensureProgramResourceAccess(int64_t valueId, bool attachm
     return accessIndex;
 }
 
-bool compatibleProgramBindingShape(llvm::StringRef role, llvm::StringRef carrier, const llvm::json::Array *logical,
-                                   const llvm::json::Array *physical) {
-    if (programAbiShapesCompatible(logical, physical))
-        return true;
-    if (role != "cotangent" || carrier != "invocation_linear" || !logical || !physical ||
-        physical->size() != logical->size() + 1)
-        return false;
-    for (size_t index = 0; index < logical->size(); ++index) {
-        const std::optional<int64_t> expected = (*logical)[index].getAsInteger();
-        const std::optional<int64_t> actual = (*physical)[index + 1].getAsInteger();
-        if (!expected || !actual || (*expected > 0 && *actual > 0 && *expected != *actual))
-            return false;
-    }
-    return true;
-}
-
 bool verifyProgramEndpointAbi(const ProgramEndpointExpectation &expected, const llvm::json::Object &compiled,
                               std::string &error) {
     const llvm::StringRef kind = compiled.getString("kind").value_or("");
@@ -280,8 +264,7 @@ bool verifyProgramEndpointAbi(const ProgramEndpointExpectation &expected, const 
         *expectedLayoutHash == *actualLayoutHash)
         return true;
     const bool shapeMatches = expected.vertexElement ? compatibleAbiShapeSuffix(expected.shape, actualShape)
-                                                     : compatibleProgramBindingShape(expected.role, expected.carrier,
-                                                                                     expected.shape, actualShape);
+                                                     : programAbiShapesCompatible(expected.shape, actualShape);
     if ((expected.dtype && actualDtype && *expected.dtype != *actualDtype) || !shapeMatches) {
         error = "compiled endpoint does not match its Program Value (dtype " + expected.dtype.value_or("<none>").str() +
                 " vs " + actualDtype.value_or("<none>").str() + ", rank " +

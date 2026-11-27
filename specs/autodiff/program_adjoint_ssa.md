@@ -84,6 +84,19 @@ derivative, not a second type system.
    If the interior handle is already that dest and was not accumulated further,
    return it. If DPS add wrote a new dest, that dest is the owner.
 
+### Value gradients
+
+A differentiated Value's interior adjoint is an owned rank-0 Storage of its
+derivative type, `tensor_view<T(v), [], "write">`, not an SSA Value. A kernel
+lane cannot return a Value, and summing Value adjoints across nodes would need
+Values passed between nodes. Each node reading the Value adds its share into
+that Storage by the same DPS add as any TensorView adjoint (rule 3). An adjoint
+that a Program-level Value operation produces is first copied into such a
+Storage (`vernon.builtin.copy` with a Value source), so new Value operators
+need no accumulation rule of their own. The primal Value stays SSA. The
+public pullback still returns the gradient as a Value, keyed by dotted leaf
+path for a Tuple or Struct.
+
 ## 4. Casts
 
 Access-changing `cast` is not the solution. It is an adapter, and most

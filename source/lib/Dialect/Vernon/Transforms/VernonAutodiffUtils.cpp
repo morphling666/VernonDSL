@@ -76,6 +76,17 @@ FailureOr<Type> getAutodiffDerivativeValueType(Type valueType, ModuleOp module) 
     return TupleType::get(valueType.getContext(), leaves);
 }
 
+FailureOr<unsigned> getAutodiffDerivativeMemberIndex(Type valueType, unsigned abiLeafIndex, ModuleOp module) {
+    FailureOr<ValueAbiLayout> layout = getValueStorageLayout(valueType, module);
+    if (failed(layout) || abiLeafIndex >= layout->leaves.size() ||
+        failed(getAutodiffDerivativeScalarType(layout->leaves[abiLeafIndex].scalarType)))
+        return failure();
+    unsigned member = 0;
+    for (unsigned index = 0; index < abiLeafIndex; ++index)
+        member += succeeded(getAutodiffDerivativeScalarType(layout->leaves[index].scalarType));
+    return member;
+}
+
 FailureOr<Type> getAutodiffDerivativeType(Type type, ModuleOp module) {
     if (auto view = dyn_cast<TensorViewType>(type))
         return getAutodiffDerivativeType(type, module, view.getAccess());

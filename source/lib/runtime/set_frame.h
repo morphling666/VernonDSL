@@ -32,10 +32,11 @@ struct MaterializedNodeFrame {
     std::vector<uint8_t> &appendHostEndpointCarrier(size_t byteSize);
 };
 
-// Lowers the set's Values to the Stage arguments of `node`. Stage parameters whose entry in `materializedParameters`
-// is zero get an empty placeholder argument carrying only their slot, so arguments stay index-aligned with the Stage
-// parameters. A device Value the Stage reads in another layout is rejected: lowering it needs a copy on the device.
-bool materializeNodeFrame(const SetValues &values, const program::Program &program, const program::Node &node,
+// Lowers the set's Values to the Stage arguments of a node's plan. Stage parameters whose entry in
+// `materializedParameters` is zero get an empty placeholder argument carrying only their slot, so arguments stay
+// index-aligned with the Stage parameters. A device Value the Stage reads in another layout is rejected: lowering it
+// needs a copy on the device.
+bool materializeNodeFrame(const SetValues &values, const program::Program &program,
                           const program::ResolvedNodePlan &nodePlan, MaterializedNodeFrame &output, std::string &error,
                           const std::vector<char> &materializedParameters);
 

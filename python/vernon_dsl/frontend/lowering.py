@@ -111,6 +111,10 @@ class _FunctionEmitter:
         self.workgroup_size = workgroup_size
         self.planning_policy = planning_policy
         self.lines: list[str] = []
+        # Workgroup allocations are static, so each is emitted at the start of the entry, outside any control flow.
+        self.allocations: list[str] = []
+        # The statement being lowered, which locates the operations it emits.
+        self.location: ast.AST = self.node
         self.indent = 1
         self.next_value = 0
         self.environment: dict[str, Value] = {}
@@ -144,10 +148,12 @@ class _FunctionEmitter:
             raise self.context.error(node, "internal error: expression is missing from the typed semantic model")
         return typed
 
-    def _validate_builtin_contract(self, builtin: str, value_type: DslType, direction: str, label: str) -> None:
+    def _validate_builtin_contract(
+        self, node: ast.AST, builtin: str, value_type: DslType, direction: str, label: str
+    ) -> None:
         contract = BUILTIN_CONTRACTS.get(builtin)
         if contract is None:
-            raise self.context.error(self.node, f"{label} uses unknown builtin '{builtin}'")
+            raise self.context.error(node, f"{label} uses unknown builtin '{builtin}'")
         expected_type = _dsl_type_from_contract(contract.type)
         if not contract.supports(self.stage or "", direction):
             allowed = sorted(contract.uses)
@@ -157,22 +163,24 @@ class _FunctionEmitter:
                 else "one of [" + ", ".join(f"{stage} {use_direction}" for stage, use_direction in allowed) + "]"
             )
             raise self.context.error(
-                self.node,
+                node,
                 f"builtin '{builtin}' requires {requirement}, but {label} is a {self.stage or 'non-entry'} {direction}",
             )
         if value_type != expected_type:
             raise self.context.error(
-                self.node,
+                node,
                 f"builtin '{builtin}' requires type {expected_type.spelling}, "
                 f"but {label} has type {value_type.spelling}",
             )
 
-    def _validate_builtin_annotation(self, annotation: AnnotatedType, direction: str, label: str) -> None:
+    def _validate_builtin_annotation(
+        self, node: ast.AST, annotation: AnnotatedType, direction: str, label: str
+    ) -> None:
         builtins = [str(item.arguments[0]) for item in annotation.metadata if item.kind == "builtin"]
         if len(builtins) > 1:
-            raise self.context.error(self.node, f"{label} has more than one builtin annotation")
+            raise self.context.error(node, f"{label} has more than one builtin annotation")
         if builtins:
-            self._validate_builtin_contract(builtins[0], annotation.type, direction, label)
+            self._validate_builtin_contract(node, builtins[0], annotation.type, direction, label)
 
     def _entry_result_fields(self) -> tuple[tuple[str, AnnotatedType], ...] | None:
         if self.stage not in GRAPHICS_STAGES or self.signature.result is None or self.signature.result.kind != "struct":
@@ -186,7 +194,9 @@ class _FunctionEmitter:
             return tuple((field_name, field.type) for field_name, field in self.context.structs[name])
 
         for field_name, annotation in fields:
-            self._validate_builtin_annotation(annotation, "output", f"output field '{field_name}'")
+            self._validate_builtin_annotation(
+                self.node.returns or self.node, annotation, "output", f"output field '{field_name}'"
+            )
             builtin_values = [str(item.arguments[0]) for item in annotation.metadata if item.kind == "builtin"]
             if self.stage == "fragment" and builtin_values:
                 raise self.context.error(self.node, f"fragment output field '{field_name}' cannot be a builtin")
@@ -272,7 +282,9 @@ class _FunctionEmitter:
         for index, (argument, annotation) in enumerate(
             zip(self.node.args.args, self.argument_annotations, strict=True)
         ):
-            self._validate_builtin_annotation(annotation, "input", f"argument '{argument.arg}'")
+            self._validate_builtin_annotation(
+                argument.annotation or argument, annotation, "input", f"argument '{argument.arg}'"
+            )
             value_type = annotation.type
             typed_parameter = self.typed_function.parameters[index]
             access = typed_parameter.access
@@ -338,10 +350,14 @@ class _FunctionEmitter:
         elif self.signature.result:
             result_metadata = self.result_annotation.metadata if self.result_annotation else ()
             if self.result_annotation is not None:
-                self._validate_builtin_annotation(self.result_annotation, "output", "result")
+                self._validate_builtin_annotation(
+                    self.node.returns or self.node, self.result_annotation, "output", "result"
+                )
             has_result_slot = any(item.kind in {"attribute", "builtin"} for item in result_metadata)
             if self.stage == "vertex" and not has_result_slot:
-                self._validate_builtin_contract("position", self.signature.result, "output", "result")
+                self._validate_builtin_contract(
+                    self.node.returns or self.node, "position", self.signature.result, "output", "result"
+                )
             result_attributes = self._metadata_attributes(
                 result_metadata, stage=self.stage, is_result=True, default_location=0
             )
@@ -379,6 +395,7 @@ class _FunctionEmitter:
         attributes = f" attributes {{{', '.join(function_attributes)}}}" if function_attributes else ""
         visibility = "" if self.stage else " private"
         self.lines.append(f"  func.func{visibility} @{self.node.name}({', '.join(arguments)}){result}{attributes} {{")
+        body_start = len(self.lines)
         if self.use_return_state:
             assert self.return_flag_name is not None
             self.environment[self.return_flag_name] = self._bool_constant(False)
@@ -394,7 +411,8 @@ class _FunctionEmitter:
             if self.signature.result is not None:
                 raise self.context.error(self.node, f"function '{self.node.name}' may exit without returning a value")
             self._line("func.return")
-        self.lines.append("  }")
+        self.lines.append("  }" + self.context.locations.suffix(self.node))
+        self.lines[body_start:body_start] = self.allocations
         return self.lines
 
     def _abi_attributes(self, value_type: DslType) -> list[str]:
@@ -474,7 +492,9 @@ class _FunctionEmitter:
             arguments.append(f"{value.name}: {value.type.mlir} {{{', '.join(attributes)}}}")
 
     def _line(self, text: str) -> None:
-        self.lines.append("  " * self.indent + text)
+        # An operation's location follows its last line, so a line opening a region or a block carries none.
+        location = "" if text.endswith(("{", ":")) else self.context.locations.suffix(self.location)
+        self.lines.append("  " * self.indent + text + location)
 
     def _fresh(self) -> str:
         value = f"%{self.next_value}"
@@ -525,6 +545,12 @@ class _FunctionEmitter:
         return attributes
 
     def _statement(self, typed_statement: TypedStatement) -> None:
+        enclosing = self.location
+        self.location = typed_statement.source
+        self._lower_statement(typed_statement)
+        self.location = enclosing
+
+    def _lower_statement(self, typed_statement: TypedStatement) -> None:
         node = typed_statement.source
         if isinstance(node, ast.Pass):
             return
@@ -967,8 +993,16 @@ class _FunctionEmitter:
         )
         return Value(result, result_type, tuple(values))
 
+    def _permits_compute_operation(self, node: ast.Call, name: str) -> bool:
+        if self.stage is not None:
+            return self.stage == "compute"
+        # Validation judges a helper inlined into each entry that calls it, in that entry's stage.
+        if self.node.name in self.context.shared_functions:
+            raise self.context.error(node, f"shared function '{self.node.name}' uses device-only operation '{name}'")
+        return True
+
     def _subgroup(self, node: ast.Call, name: str, result_type: DslType) -> Value:
-        if self.stage != "compute":
+        if not self._permits_compute_operation(node, name):
             raise self.context.error(node, f"{name} is supported only in compute kernels")
         result = self._fresh()
         if name in {"subgroup_size", "subgroup_lane"}:
@@ -1018,10 +1052,13 @@ class _FunctionEmitter:
             if self.stage != "compute":
                 raise self.context.error(node, "workgroup storage is supported only in compute kernels")
             result = self._fresh()
-            self._line(f'{result} = "vernon.workgroup_alloc"() : () -> {typed_call.type.mlir}')
+            self.allocations.append(
+                f'    {result} = "vernon.workgroup_alloc"() : () -> {typed_call.type.mlir}'
+                + self.context.locations.suffix(node)
+            )
             return Value(result, typed_call.type, access=AccessMode.READ_WRITE)
         if name in {"workgroup_barrier", "storage_barrier"}:
-            if self.stage != "compute":
+            if not self._permits_compute_operation(node, name):
                 raise self.context.error(node, "barriers are supported only in compute kernels")
             scope = "workgroup" if name == "workgroup_barrier" else "device"
             self._line(f'"vernon.barrier"() {{ordering = "acquire_release", scope = "{scope}"}} : () -> ()')
@@ -1049,7 +1086,7 @@ class _FunctionEmitter:
         if name == "Tuple":
             return lower_tuple(self, node, node.args)
         if name in ATOMIC_OPERATION_NAMES:
-            if self.stage != "compute" or len(node.args) != 3:
+            if not self._permits_compute_operation(node, name) or len(node.args) != 3:
                 raise self.context.error(node, f"{name} requires compute storage, index, and value")
             storage = self._expression(node.args[0])
             if storage.type.kind != "tensor_view":

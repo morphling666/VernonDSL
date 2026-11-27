@@ -8,6 +8,7 @@
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Vernon/IR/Vernon.h"
 #include "mlir/Dialect/Vernon/IR/VernonAttrs.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/ScopeExit.h"
@@ -16,6 +17,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <tuple>
 #include <utility>
 
 namespace mlir::vernon {
@@ -92,6 +94,58 @@ func::FuncOp enclosingFunction(Value value) {
     return definition ? definition->getParentOfType<func::FuncOp>() : func::FuncOp();
 }
 
+// Whether every invocation of a launch computes `value` alike: an entry argument other than a builtin, or a
+// region-free pure operation or a device load from a read-only view (which no writable view of the launch may
+// alias) whose operands are. A loop counter is not an entry argument, so no loop-variant value is uniform.
+bool isLaunchUniform(Value value, DenseSet<Value> &visiting) {
+    if (!visiting.insert(value).second)
+        return false;
+    const auto remove = llvm::make_scope_exit([&] { visiting.erase(value); });
+    if (auto argument = dyn_cast<BlockArgument>(value)) {
+        auto function = dyn_cast_or_null<func::FuncOp>(argument.getOwner()->getParentOp());
+        return function && argument.getOwner() == &function.getBody().front() &&
+               !function.getArgAttr(argument.getArgNumber(), kBuiltinAttrName);
+    }
+    Operation *definition = value.getDefiningOp();
+    if (!definition || definition->getNumRegions() != 0)
+        return false;
+    if (auto load = dyn_cast<LoadOp>(definition)) {
+        auto view = dyn_cast<TensorViewType>(load.getStorage().getType());
+        if (!view || view.getAccess() != "read" || view.getAddressSpace() != "device")
+            return false;
+    } else if (!isMemoryEffectFree(definition)) {
+        return false;
+    }
+    return llvm::all_of(definition->getOperands(), [&](Value operand) { return isLaunchUniform(operand, visiting); });
+}
+
+GlobalIdAffineIndex uniformTerm(Value value, IndexOwnershipDomain domain) {
+    GlobalIdAffineIndex result;
+    result.uniformTerms.emplace_back(value, 1);
+    result.domain = domain;
+    return result;
+}
+
+void addUniformTerms(GlobalIdAffineIndex &result, ArrayRef<std::pair<Value, int64_t>> terms, int64_t sign) {
+    for (auto [value, coefficient] : terms) {
+        auto *existing = llvm::find_if(result.uniformTerms, [&](const auto &term) { return term.first == value; });
+        if (existing == result.uniformTerms.end())
+            result.uniformTerms.emplace_back(value, sign * coefficient);
+        else
+            existing->second += sign * coefficient;
+    }
+    llvm::erase_if(result.uniformTerms, [](const auto &term) { return term.second == 0; });
+    llvm::sort(result.uniformTerms, [](const auto &left, const auto &right) {
+        return left.first.getAsOpaquePointer() < right.first.getAsOpaquePointer();
+    });
+}
+
+void scaleUniformTerms(GlobalIdAffineIndex &index, int64_t scale) {
+    for (auto &term : index.uniformTerms)
+        term.second *= scale;
+    llvm::erase_if(index.uniformTerms, [](const auto &term) { return term.second == 0; });
+}
+
 std::optional<GlobalIdAffineIndex> reconstructedGlobalInvocation(Value value) {
     value = transparentIntegerValue(value);
     auto add = value.getDefiningOp<arith::AddIOp>();
@@ -134,6 +188,8 @@ NormalizationResult normalize(Value value, DenseSet<Value> &visiting) {
         return normalize(transparent, visiting);
     if (std::optional<int64_t> constant = constantInteger(value))
         return {GlobalIdAffineIndex{{}, *constant}, false};
+    if (DenseSet<Value> uniformVisiting; isLaunchUniform(value, uniformVisiting))
+        return {uniformTerm(value, IndexOwnershipDomain::Invocation), false};
     if (auto reconstructed = reconstructedGlobalInvocation(value))
         return {*reconstructed, false};
     if (std::optional<BuiltinAxis> builtin = builtinAxis(value, "global_invocation_id")) {
@@ -165,6 +221,7 @@ NormalizationResult normalize(Value value, DenseSet<Value> &visiting) {
         for (unsigned axis = 0; axis < result.coefficients.size(); ++axis)
             result.coefficients[axis] += sign * right.index->coefficients[axis];
         result.constant += sign * right.index->constant;
+        addUniformTerms(result, right.index->uniformTerms, sign);
         result.scalarGlobalId |= right.index->scalarGlobalId;
         return {result, false};
     };
@@ -187,6 +244,7 @@ NormalizationResult normalize(Value value, DenseSet<Value> &visiting) {
         for (int64_t &coefficient : result.index->coefficients)
             coefficient *= *scale;
         result.index->constant *= *scale;
+        scaleUniformTerms(*result.index, *scale);
         return result;
     }
     if (value.getDefiningOp<arith::DivSIOp>() || value.getDefiningOp<arith::FloorDivSIOp>() ||
@@ -194,6 +252,33 @@ NormalizationResult normalize(Value value, DenseSet<Value> &visiting) {
         value.getDefiningOp<arith::RemUIOp>() || value.getDefiningOp<arith::TruncIOp>())
         return {{}, true};
     return {};
+}
+
+std::optional<unsigned> uniqueGlobalIdAxis(const GlobalIdAffineIndex &index);
+
+// `gid[a] // W_a` with the static workgroup extent `W_a` is exactly `workgroup_id[a]`, because
+// `gid[a] = workgroup_id[a] * W_a + local_id[a]` with `0 <= local_id[a] < W_a`.
+std::optional<unsigned> workgroupQuotientAxis(Value value) {
+    Value dividend;
+    Value divisor;
+    if (auto divide = value.getDefiningOp<arith::DivUIOp>())
+        std::tie(dividend, divisor) = std::pair(divide.getLhs(), divide.getRhs());
+    else if (auto divide = value.getDefiningOp<arith::FloorDivSIOp>())
+        std::tie(dividend, divisor) = std::pair(divide.getLhs(), divide.getRhs());
+    else if (auto divide = value.getDefiningOp<arith::DivSIOp>())
+        std::tie(dividend, divisor) = std::pair(divide.getLhs(), divide.getRhs());
+    else
+        return std::nullopt;
+    std::optional<int64_t> extent = constantInteger(divisor);
+    std::optional<GlobalIdAffineIndex> lane = normalizeGlobalIdAffineIndex(dividend);
+    if (!extent || !lane || lane->scalarGlobalId || lane->constant || !lane->uniformTerms.empty())
+        return std::nullopt;
+    std::optional<unsigned> axis = uniqueGlobalIdAxis(*lane);
+    func::FuncOp function = enclosingFunction(value);
+    auto workgroup = function ? function->getAttrOfType<DenseI32ArrayAttr>(kWorkgroupSizeAttrName) : nullptr;
+    if (!axis || lane->coefficients[*axis] != 1 || !workgroup || workgroup.size() != 3 || *extent != workgroup[*axis])
+        return std::nullopt;
+    return axis;
 }
 
 std::optional<unsigned> uniqueGlobalIdAxis(const GlobalIdAffineIndex &index) {
@@ -220,10 +305,18 @@ NormalizationResult normalizeWorkgroup(Value value, DenseSet<Value> &visiting) {
         result.domain = IndexOwnershipDomain::Workgroup;
         return {result, false};
     }
+    if (DenseSet<Value> uniformVisiting; isLaunchUniform(value, uniformVisiting))
+        return {uniformTerm(value, IndexOwnershipDomain::Workgroup), false};
     if (std::optional<BuiltinAxis> builtin = builtinAxis(value, "workgroup_id")) {
         GlobalIdAffineIndex result;
         result.coefficients[builtin->axis] = 1;
         result.scalarGlobalId = builtin->scalar;
+        result.domain = IndexOwnershipDomain::Workgroup;
+        return {result, false};
+    }
+    if (std::optional<unsigned> axis = workgroupQuotientAxis(value)) {
+        GlobalIdAffineIndex result;
+        result.coefficients[*axis] = 1;
         result.domain = IndexOwnershipDomain::Workgroup;
         return {result, false};
     }
@@ -238,6 +331,7 @@ NormalizationResult normalizeWorkgroup(Value value, DenseSet<Value> &visiting) {
         for (unsigned axis = 0; axis < result.coefficients.size(); ++axis)
             result.coefficients[axis] += sign * right.index->coefficients[axis];
         result.constant += sign * right.index->constant;
+        addUniformTerms(result, right.index->uniformTerms, sign);
         result.scalarGlobalId |= right.index->scalarGlobalId;
         return {result, false};
     };
@@ -264,6 +358,7 @@ NormalizationResult normalizeWorkgroup(Value value, DenseSet<Value> &visiting) {
         for (int64_t &coefficient : result.index->coefficients)
             coefficient *= *scale;
         result.index->constant *= *scale;
+        scaleUniformTerms(*result.index, *scale);
         return result;
     }
     if (value.getDefiningOp<arith::DivSIOp>() || value.getDefiningOp<arith::FloorDivSIOp>() ||
@@ -730,8 +825,8 @@ std::optional<ConditionalIndexProof> proveMixedRadixInvocationOwnedIndex(ValueRa
 } // namespace
 
 bool GlobalIdAffineIndex::operator==(const GlobalIdAffineIndex &other) const {
-    return coefficients == other.coefficients && constant == other.constant && dimension == other.dimension &&
-           scalarGlobalId == other.scalarGlobalId && domain == other.domain;
+    return coefficients == other.coefficients && constant == other.constant && uniformTerms == other.uniformTerms &&
+           dimension == other.dimension && scalarGlobalId == other.scalarGlobalId && domain == other.domain;
 }
 
 bool MixedRadixExtent::operator==(const MixedRadixExtent &other) const {

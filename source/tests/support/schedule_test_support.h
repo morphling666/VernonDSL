@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -39,6 +40,34 @@ inline std::vector<ProgramFixtureManifest> programFixtureCases(std::string_view 
             result.push_back(entry);
     return result;
 }
+
+// Hides an environment variable for the guard's lifetime and restores it afterwards.
+class ScopedUnsetEnvironment {
+public:
+    explicit ScopedUnsetEnvironment(const char *name) : name_(name) {
+        if (const char *value = std::getenv(name))
+            saved_ = value;
+        set(nullptr);
+    }
+    ~ScopedUnsetEnvironment() { set(saved_ ? saved_->c_str() : nullptr); }
+    ScopedUnsetEnvironment(const ScopedUnsetEnvironment &) = delete;
+    ScopedUnsetEnvironment &operator=(const ScopedUnsetEnvironment &) = delete;
+
+private:
+    void set(const char *value) const {
+#if defined(_WIN32)
+        (void)_putenv_s(name_, value ? value : "");
+#else
+        if (value)
+            (void)setenv(name_, value, 1);
+        else
+            (void)unsetenv(name_);
+#endif
+    }
+
+    const char *name_;
+    std::optional<std::string> saved_;
+};
 
 inline std::string halError() {
     const VernonStringView error = vernonHalGetLastError();
@@ -134,8 +163,10 @@ public:
         return probeRuntimeBackend(*row, requirements, runtime());
     }
 
-    // Adopts the caller's OpenGL or OpenGL ES context, such as a test's fake driver, instead of creating one.
+    // Adopts the caller's OpenGL or OpenGL ES context, such as a test's fake driver, instead of creating one. A fake
+    // driver checks the behavior of exactly `flags`, so the harness's VERNON_HAL_VALIDATION does not add to them.
     bool adoptOpenGL(VernonRuntimeBackend backend, const VernonOpenGLContextCallbacks &callbacks, uint32_t flags = 0) {
+        const ScopedUnsetEnvironment exactFlags("VERNON_HAL_VALIDATION");
         backend_ = backend;
         adopted_ = callbacks;
         VernonHalDeviceDescriptor descriptor{};

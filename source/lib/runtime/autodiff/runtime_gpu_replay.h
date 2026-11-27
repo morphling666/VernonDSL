@@ -91,9 +91,6 @@ inline bool initializeSegment(VernonLaunchSize grid, VernonLaunchSize workgroup,
     segment.virtualGlobalBase[0] = segment.virtualWorkgroup[0] * workgroup.x;
     segment.virtualGlobalBase[1] = segment.virtualWorkgroup[1] * workgroup.y;
     segment.virtualGlobalBase[2] = segment.virtualWorkgroup[2] * workgroup.z;
-    if (linearGroup > std::numeric_limits<size_t>::max() / workgroupVolume)
-        return false;
-    segment.reserved = linearGroup * workgroupVolume;
     segment.tapeStride = tapeStride;
     segment.capacityBytes = tapeStride * workgroupVolume;
     for (uint64_t coordinate : segment.virtualWorkgroup)

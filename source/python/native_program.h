@@ -129,6 +129,7 @@ std::pair<std::string, std::string> buildProgramBuiltin(const std::string &opera
 
 std::string specializeKernelHostConstants(const std::string &moduleText, const std::string &entry,
                                           const std::vector<std::string> &names, const nb::list &values);
+std::vector<std::string> overwrittenStorageArguments(const std::string &moduleText, const std::string &entry);
 
 struct RuntimeState;
 // Whether the runtime's device is a GPU, whose Tensors live in device buffers rather than host arrays.

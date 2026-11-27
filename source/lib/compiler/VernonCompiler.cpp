@@ -576,9 +576,8 @@ VernonCompileResult *vernonCompilerFinalizeProgramWithShapes(VernonCompilerConte
                         if (llvm::json::Array *dtypes = parameterRow->getArray("vernon.abi_leaf_dtypes");
                             dtypes && *physicalLeaf >= 0 && static_cast<size_t>(*physicalLeaf) < dtypes->size())
                             physicalDtype = (*dtypes)[static_cast<size_t>(*physicalLeaf)].getAsString();
-                    const bool shapeMatches = vernon::compiler::compatibleProgramBindingShape(
-                        role.value_or(""), parameterRow->getString("vernon.autodiff_carrier").value_or(""),
-                        &logicalShape, &physicalShape);
+                    const bool shapeMatches =
+                        vernon::compiler::programAbiShapesCompatible(&logicalShape, &physicalShape);
                     if (!logical || logical->getString("dtype") != physicalDtype || !shapeMatches) {
                         const auto shapeText = [](const llvm::json::Array &shape) {
                             std::string text = "[";
@@ -613,7 +612,7 @@ VernonCompileResult *vernonCompilerFinalizeProgramWithShapes(VernonCompilerConte
                                 expectedDtype = leaf->getString("dtype");
                 llvm::json::Array aggregateExpectedShape;
                 if (expectedStage == "compute" && (!expectedShape || expectedShape->empty()) &&
-                    !value->getInteger("storage"))
+                    !value->getInteger("storage") && !value->getString("type").value_or("").starts_with("tensor_view<"))
                     if (llvm::json::Object *layout = value->getObject("value_layout"))
                         if (llvm::json::Array *leaves = layout->getArray("leaves"); leaves && leaves->size() == 1)
                             if (llvm::json::Object *leaf = (*leaves)[0].getAsObject())
@@ -679,14 +678,8 @@ VernonCompileResult *vernonCompilerFinalizeProgramWithShapes(VernonCompilerConte
                 const bool compiledCanonicalValue =
                     parameterRow->getObject("value_layout") != nullptr && !projectedLeafIndex;
                 const vernon::compiler::ProgramEndpointExpectation expectation{
-                    expectedDtype,
-                    expectedShape,
-                    actualShape,
-                    expectedLayout,
-                    role.value_or(""),
-                    parameterRow->getString("vernon.autodiff_carrier").value_or(""),
-                    false,
-                    compiledCanonicalValue,
+                    expectedDtype, expectedShape,          actualShape, expectedLayout, role.value_or(""),
+                    false,         compiledCanonicalValue,
                 };
                 std::string abiError;
                 if (!vernon::compiler::verifyProgramEndpointAbi(expectation, *parameterRow, abiError)) {

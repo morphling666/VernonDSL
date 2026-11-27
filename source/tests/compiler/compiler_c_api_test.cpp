@@ -49,7 +49,7 @@ TEST(CompilerProgramAbi, RejectsGraphicsDtypeMismatchBeforeRuntime) {
     llvm::json::Array shape{int64_t{2}};
     llvm::json::Object compiled{{"kind", "value"}, {"dtype", "i32"}, {"shape", llvm::json::Array{int64_t{2}}}};
     const vernon::compiler::ProgramEndpointExpectation expected{
-        llvm::StringRef("f32"), &shape, nullptr, nullptr, {}, {}, false, false};
+        llvm::StringRef("f32"), &shape, nullptr, nullptr, {}, false, false};
     std::string error;
     EXPECT_FALSE(vernon::compiler::verifyProgramEndpointAbi(expected, compiled, error));
     EXPECT_NE(error.find("dtype"), std::string::npos);

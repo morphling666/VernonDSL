@@ -107,6 +107,23 @@ VERNON_DSL_CAPI void vernonCompilerDestroySpecializedKernel(VernonPythonSpeciali
 VERNON_DSL_CAPI VernonPythonSpecializedKernelView
 vernonCompilerGetSpecializedKernelView(const VernonPythonSpecializedKernel *result);
 
+typedef struct VernonPythonOverwrittenStorage VernonPythonOverwrittenStorage;
+
+typedef struct VernonPythonOverwrittenStorageView {
+    VernonStatus status;
+    VernonStringView diagnostics;
+    const VernonStringView *arguments;
+    size_t argument_count;
+} VernonPythonOverwrittenStorageView;
+
+/* The source names of the entry's TensorView arguments of which one invocation may store an element over an earlier
+ * write of its own; the structured VJP consumes their output cotangents. */
+VERNON_DSL_CAPI VernonPythonOverwrittenStorage *vernonCompilerFindOverwrittenStorage(VernonStringView module,
+                                                                                     VernonStringView entry);
+VERNON_DSL_CAPI void vernonCompilerDestroyOverwrittenStorage(VernonPythonOverwrittenStorage *result);
+VERNON_DSL_CAPI VernonPythonOverwrittenStorageView
+vernonCompilerGetOverwrittenStorageView(const VernonPythonOverwrittenStorage *result);
+
 typedef struct VernonPythonHostObject VernonPythonHostObject;
 
 typedef struct VernonPythonHostObjectView {

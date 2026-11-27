@@ -732,7 +732,7 @@ def objective(
         loss = vd.storage.zeros(dtype=vd.f32, shape=(1,))
         _, pullback = storage_objective_vjp(values, loss, grid=(4, 1, 1))
         expected = np.array([24.0, 4.0], dtype=np.float32)
-        cotangent = np.ones((1, 1, 4, 1), dtype=np.float32)
+        cotangent = np.ones((1,), dtype=np.float32)
         for _ in range(3):
             np.testing.assert_array_equal(pullback(cotangent)["values"].to_numpy(), expected)
 

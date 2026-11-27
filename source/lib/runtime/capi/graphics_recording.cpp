@@ -246,8 +246,7 @@ bool vernon::runtime::capi::lowerSetFrame(VernonRuntimeContext &context, const R
         const VernonStageExecutable &stage = *pipeline.sourcePlan->stage;
         auto lowered = std::make_shared<RuntimeLoweredSetFrame>();
         if (!vernon::runtime::materializeNodeFrame(*match.values, *executableProgram(*pipeline.source),
-                                                   *pipeline.sourceNode, *pipeline.sourcePlan, lowered->frame, error,
-                                                   match.endpoints))
+                                                   *pipeline.sourcePlan, lowered->frame, error, match.endpoints))
             return false;
         const vernon::runtime::MaterializedNodeFrame &made = lowered->frame;
         // A sealed set's values never change, so its carriers are filled once; nothing would copy a write back.

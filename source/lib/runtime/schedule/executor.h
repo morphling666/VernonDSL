@@ -23,8 +23,6 @@ struct Recording {
     std::vector<uint8_t> record;
     std::unique_ptr<hal::Buffer> arena;
     uint64_t arenaSize{};
-    // The schedule's constants, uploaded when it is recorded.
-    std::unique_ptr<hal::Buffer> constants;
     std::vector<uint64_t> classes;
     std::vector<uint64_t> offsets;
     hal::TimelinePoint lastPoint{};

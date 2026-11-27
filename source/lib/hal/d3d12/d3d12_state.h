@@ -11,6 +11,7 @@
 #include "hal/staging_pool.h"
 
 #include <d3d12.h>
+#include <d3d12sdklayers.h>
 #include <dxgi1_6.h>
 #include <windows.h>
 
@@ -129,8 +130,12 @@ struct DeviceState {
     DeviceState &operator=(const DeviceState &) = delete;
     ~DeviceState();
 
+    // `flags` are VernonHalDeviceFlagBits; VALIDATION enables the debug layer where it is installed.
     bool initialize(uint32_t deviceIndex, uint32_t flags, std::string &error);
     void shutdown();
+    // Fails with the debug layer's messages since the last call, and clears them. Execution takes them before it
+    // executes, so command lists the layer rejected never run, and waits after they wait.
+    bool takeValidationMessages(std::string &error);
 
     // A frame records work outside passes; submitting it executes it after every earlier submission without a host
     // wait. The upload frame instead gathers host writes, which run before anything submitted after them.
@@ -181,9 +186,14 @@ struct DeviceState {
     uint64_t completedValue{};
     bool lost{};
     std::string lostReason;
+    // Null unless VALIDATION enabled the debug layer; it stores only messages of warning severity or above.
+    ID3D12InfoQueue *infoQueue{};
 
 private:
     void markLost();
+    // Moves the info queue's stored messages to `validationMessages_`.
+    void drainInfoQueue();
+    std::string validationMessages_;
     struct DeferredRelease {
         uint64_t value{};
         IUnknown *object{};

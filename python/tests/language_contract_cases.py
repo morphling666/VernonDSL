@@ -3751,6 +3751,18 @@ LANGUAGE_CONTRACT_ACCEPTANCES: Final = (
         oracle=RuntimeOracle(RuntimeOracleKind.FLOAT_BUFFER, (16.0, 16.0), parameter="device", grid=(4, 1, 1)),
     ),
     LanguageContractAcceptance(
+        id="helper_contention",
+        contract_ids=frozenset({"LANG-HELPER-001", "LANG-ATOMIC-002", "LANG-BARRIER-001"}),
+        asset_reference="source/tests/fixtures/language_contract_synchronization_asset.py:helper_asset",
+        requirements=AcceptanceRequirements(
+            compute=True,
+            storage_buffers=True,
+            device_atomics=True,
+            f32_atomic_add=True,
+        ),
+        oracle=RuntimeOracle(RuntimeOracleKind.FLOAT_BUFFER, (16.0, 16.0), parameter="device", grid=(4, 1, 1)),
+    ),
+    LanguageContractAcceptance(
         id="structured_view",
         contract_ids=frozenset(
             {

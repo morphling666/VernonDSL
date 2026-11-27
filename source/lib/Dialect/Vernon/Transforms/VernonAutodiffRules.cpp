@@ -593,6 +593,34 @@ VernonAutodiffRuleRegistry createDefaultAutodiffRuleRegistry() {
                 return operation->emitOpError("clamp VJP requires three matching floating scalar operands");
             return success();
         }));
+    // `min(a, b)` is `a if a < b else b` and `max` the same with `>`, so the seed follows the operand that comparison
+    // picks, also at a tie and a NaN.
+    for (auto [name, predicate] : {std::pair{"min", arith::CmpFPredicate::OLT}, {"max", arith::CmpFPredicate::OGT}}) {
+        add(DifferentiationRule(
+            intrinsicRuleKey(name), 2, 1, {Requirement::operand(0), Requirement::operand(1)},
+            [predicate](Operation *operation, const AutodiffVjpBuildContext &context,
+                        SmallVectorImpl<Value> &results) -> LogicalResult {
+                Value seed = context.resultCotangents[0];
+                Value left = context.getPrimalOperand(0);
+                Value right = context.getPrimalOperand(1);
+                if (failed(requireValues(operation, {left, right})))
+                    return failure();
+                Value picksLeft = arith::CmpFOp::create(context.builder, context.location, predicate, left, right);
+                Value zero = constant(context.builder, context.location, seed.getType(), 0.0);
+                results.append({arith::SelectOp::create(context.builder, context.location, picksLeft, seed, zero),
+                                arith::SelectOp::create(context.builder, context.location, picksLeft, zero, seed)});
+                return success();
+            },
+            {},
+            [name](Operation *operation) -> LogicalResult {
+                if (!isa<IntrinsicOp>(operation) || operation->getNumOperands() != 2 ||
+                    operation->getNumResults() != 1 || !isa<FloatType>(operation->getResult(0).getType()) ||
+                    llvm::any_of(operation->getOperandTypes(),
+                                 [&](Type type) { return type != operation->getResult(0).getType(); }))
+                    return operation->emitOpError() << name << " VJP requires two matching floating scalar operands";
+                return success();
+            }));
+    }
     add(makeRule(math::FloorOp::getOperationName(), 1, {},
                  [](Operation *, const AutodiffVjpBuildContext &context, SmallVectorImpl<Value> &results) {
                      results.push_back(

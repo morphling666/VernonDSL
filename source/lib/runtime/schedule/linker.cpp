@@ -11,8 +11,6 @@ using Linked = Result<LinkedSchedule, std::string>;
 using Checked = Result<void, std::string>;
 
 constexpr uint64_t kNodeAlignment = 16;
-constexpr uint64_t kConstantAlignment = 16;
-
 Checked failCheck(std::string message) { return Checked{err(std::move(message))}; }
 
 uint64_t alignUp(uint64_t value, uint64_t alignment) { return (value + alignment - 1) / alignment * alignment; }
@@ -120,7 +118,7 @@ private:
         return Checked{ok()};
     }
 
-    // Each node's record at the next aligned offset, its executables and constants after the previous node's.
+    // Each node's record at the next aligned offset, its executables after the previous node's.
     Checked layOut() {
         uint64_t end = 0;
         for (const Fragment *node : nodes_) {
@@ -132,10 +130,6 @@ private:
                       linked_.recordTemplate.begin() + static_cast<ptrdiff_t>(offset));
             executableBase_.push_back(static_cast<uint32_t>(linked_.executables.size()));
             linked_.executables.insert(linked_.executables.end(), node->executables.begin(), node->executables.end());
-            const uint64_t constants = alignUp(linked_.constants.size(), kConstantAlignment);
-            constantBase_.push_back(constants);
-            linked_.constants.resize(constants, 0);
-            linked_.constants.insert(linked_.constants.end(), node->constants.begin(), node->constants.end());
             operationBase_.push_back(operationCount_);
             for (const uint32_t operationEnd : node->nodeOperationEnds)
                 linked_.nodeOperationEnds.push_back(operationCount_ + operationEnd);
@@ -285,9 +279,6 @@ private:
                              : static_cast<uint32_t>(VERNON_SCHEDULE_FIELD_ADDRESS),
                          0, static_cast<uint32_t>(declared.size), at});
             }
-            for (const ConstantAddress &address : nodes_[node]->constantAddresses)
-                linked_.constantAddresses.push_back(
-                    {address.recordOffset + base, address.constant + constantBase_[node]});
         }
         return Checked{ok()};
     }
@@ -349,10 +340,6 @@ private:
                         for (hal::InternalExtent &extent : extents)
                             if (extent.argument != UINT64_MAX)
                                 extent.argument += base;
-                    for (std::optional<hal::ComputeGrid> &launch : operation.pass.launches)
-                        for (size_t axis = 0; launch && axis < 3; ++axis)
-                            if (launch->argument[axis] != UINT64_MAX)
-                                launch->argument[axis] += base;
                     for (uint64_t *offset :
                          {&operation.pass.renderPass, &operation.pass.draw, &operation.pass.dynamic,
                           &operation.pass.stream, &operation.pass.table, &operation.pass.grid.argument[0],
@@ -363,10 +350,6 @@ private:
                 std::copy_n(dispatch.unitGridAxes, 3, operation.unitGridAxes);
                 for (const auto &[axis, slot] : dispatch.unitGridSlots)
                     operation.unitGridSlots.emplace_back(axis, classOf(node, slot).slot);
-                for (InvocationExtent extent : dispatch.invocationExtents) {
-                    extent.offset += base;
-                    operation.invocationExtents.push_back(extent);
-                }
                 for (const Extent &extent : dispatch.gridElements) {
                     auto resolved = resolve(node, extent);
                     if (resolved.isErr())
@@ -382,13 +365,10 @@ private:
                 }
                 operation.resultsSize = dispatch.resultsSize;
                 for (const ResultUse &result : dispatch.results) {
-                    if (result.slot == kNoSlot)
+                    if (result.address == UINT64_MAX)
                         return failCheck("kernels with results link only as nodes of a Program");
-                    const Class &owner = classOf(node, result.slot);
-                    if (owner.internal)
-                        return failCheck("kernel results that a later node reads are not linked yet");
                     operation.results.push_back(result);
-                    operation.results.back().slot = owner.slot;
+                    operation.results.back().address += base;
                 }
                 for (const BufferAccess &access : dispatch.accesses) {
                     if (access.transient) {
@@ -460,7 +440,6 @@ private:
     std::vector<Class> classes_;
     std::vector<std::vector<uint32_t>> classOf_;
     std::vector<uint32_t> executableBase_;
-    std::vector<uint64_t> constantBase_;
     std::vector<uint32_t> operationBase_;
     std::vector<uint32_t> transientBase_;
     uint32_t operationCount_{};

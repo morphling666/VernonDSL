@@ -20,7 +20,7 @@ from .diagnostics import (
 )
 from .frontend.abi import attribute_layout
 from .frontend.model import ConcreteType
-from .language.ast_utils import call_name, clone_tree
+from .language.ast_utils import call_name, clone_tree, is_shared_function
 from .language.ast_utils import decorator_name as _decorator_name
 from .language.ast_utils import dotted_name as _dotted_name
 from .language.scalar_types import SCALAR_ALIASES, SCALAR_TYPES
@@ -1992,7 +1992,7 @@ class ModuleGraph:
         calls: dict[str, set[str]] = {name: set() for name in function_sources}
         call_nodes: dict[tuple[str, str], ast.Call] = {}
         function_nodes = {statement.name: statement for statement in body if isinstance(statement, ast.FunctionDef)}
-        shared_functions = {name for name, node in function_nodes.items() if self._is_shared_function(node)}
+        shared_functions = {name for name, node in function_nodes.items() if is_shared_function(node)}
         for statement in body:
             if not isinstance(statement, ast.FunctionDef):
                 continue
@@ -2051,17 +2051,6 @@ class ModuleGraph:
         for name in sorted(calls):
             if states.get(name, 0) == 0:
                 visit(name)
-
-    @staticmethod
-    def _is_shared_function(node: ast.FunctionDef) -> bool:
-        for decorator in node.decorator_list:
-            if not isinstance(decorator, ast.Call) or _decorator_name(decorator) != "func":
-                continue
-            return any(
-                keyword.arg == "shared" and isinstance(keyword.value, ast.Constant) and keyword.value.value is True
-                for keyword in decorator.keywords
-            )
-        return False
 
     def _validate_shared_surface(self, module: _Module, node: ast.FunctionDef) -> None:
         device_only_names = DEVICE_ONLY_TYPE_NAMES | DEVICE_ONLY_OPERATION_NAMES

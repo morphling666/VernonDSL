@@ -97,8 +97,7 @@ struct PythonPullback {
           executableOwner(std::move(executableOwner)), bindings(std::move(bindings)) {}
 
     nb::dict applyGrouped(const nb::object &cotangent, const nb::object &gradientGroups,
-                          const nb::object &cotangentGroups, const nb::object &carrierShape, const nb::object &context,
-                          const nb::callable &admit);
+                          const nb::object &cotangentGroups, const nb::object &context, const nb::callable &admit);
     // The residuals are all a linked pullback's tape, resident from its forward call.
     size_t logicalResidualBytes() const { return linked->residualBytes(); }
     size_t residentBytes() const { return linked->residualBytes(); }

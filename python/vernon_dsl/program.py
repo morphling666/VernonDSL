@@ -528,6 +528,13 @@ class ProgramTemplate:
             entry = frontend.entry
             if entry.storage_activity is None:
                 raise RuntimeError(f"compiled kernel {captured.kernel.__name__!r} has no typed storage activity")
+            from .frontend.structured_vjp import overwritten_storage_arguments
+
+            overwritten = (
+                overwritten_storage_arguments(frontend.mlir, entry.symbol)
+                if entry.storage_activity.writable_roots
+                else frozenset()
+            )
             parameters: list[KernelParameter] = []
             for parameter in entry.parameters:
                 if parameter.name not in parameter_names:
@@ -539,6 +546,7 @@ class ProgramTemplate:
                         parameter.access.value,
                         is_storage and parameter.name in entry.storage_activity.readable_roots,
                         bool(entry.storage_activity.dependencies_for(parameter.name)),
+                        parameter.name in overwritten,
                     )
                 )
             calls.append(
@@ -1887,21 +1895,15 @@ class _LinkedPullback:
         raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
 
     def __call__(self, cotangents: Any = None) -> dict[str, Any]:
-        return self.apply_with_carrier(cotangents, ())
-
-    def apply_with_carrier(self, cotangents: Any, carrier_shape: tuple[int, ...]) -> dict[str, Any]:
-        if not carrier_shape:
-            link = self._specialization.link
-            arguments, gradients = _backward_arguments(
-                link, link.backward_slots, self._inputs, self._published, cotangents
-            )
-            if arguments is not None:
-                try:
-                    if self._call.backward(arguments):
-                        return gradients
-                except ValueError:
-                    pass
-        return self._general_pullback().apply_with_carrier(cotangents, carrier_shape)
+        link = self._specialization.link
+        arguments, gradients = _backward_arguments(link, link.backward_slots, self._inputs, self._published, cotangents)
+        if arguments is not None:
+            try:
+                if self._call.backward(arguments):
+                    return gradients
+            except ValueError:
+                pass
+        return self._general_pullback()(cotangents)
 
     def _general_pullback(self) -> Any:
         if self._general is None:

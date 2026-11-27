@@ -14,11 +14,10 @@ namespace {
 
 // Turns the caller's whole-Value argument into what Stage parameter `parameter` reads: the Stage's slot, the
 // endpoint's access and the Stage's element or whole-Value layout. An element stream of a
-// ranked Value bound without a shape takes the Value's inner shape, with row-major strides; an endpoint's view
-// transform reorders and broadcasts the Value's axes, over the dispatch's `invocations` (0 when it has none) for an
-// axis the dispatch derives. Either points the argument into `view`, which must outlive it.
+// ranked Value bound without a shape takes the Value's inner shape, with row-major strides, which point into `view`,
+// which must outlive the argument.
 Made<void> stageArgument(const runtime::program::Program &program, const VernonStageExecutable &stage,
-                         const runtime::program::ResolvedNodePlan &resolved, size_t parameter, uint64_t invocations,
+                         const runtime::program::ResolvedNodePlan &resolved, size_t parameter,
                          VernonProgramArgument &argument, StagedView &view) {
     if (parameter >= stage.bindingProjection.parameters.size() || parameter >= resolved.projections.size() ||
         resolved.projections[parameter].value >= program.values.size())
@@ -52,46 +51,6 @@ Made<void> stageArgument(const runtime::program::Program &program, const VernonS
         argument.tensor.rank = static_cast<uint32_t>(type.innerShape.size());
         argument.tensor.shape = type.innerShape.data();
         argument.tensor.byte_strides = strides.data();
-    }
-    if (target.viewTransform) {
-        const std::string name = "Stage parameter " + std::to_string(parameter);
-        const std::vector<runtime::program::ViewAxisTransform> &axes = target.viewTransform->axes;
-        if ((argument.tensor.rank && (!argument.tensor.shape || !argument.tensor.byte_strides)) ||
-            stageParameter.shape.size() != axes.size())
-            return Made<void>{err(name + " has a view transform incompatible with its Value")};
-        const std::vector<uint64_t> logicalShape(argument.tensor.shape, argument.tensor.shape + argument.tensor.rank);
-        const std::vector<int64_t> logicalStrides(argument.tensor.byte_strides,
-                                                  argument.tensor.byte_strides + argument.tensor.rank);
-        view.shape.clear();
-        view.strides.clear();
-        for (size_t physicalAxis = 0; physicalAxis < axes.size(); ++physicalAxis) {
-            const runtime::program::ViewAxisTransform &axis = axes[physicalAxis];
-            if (axis.source == runtime::program::ViewAxisSource::Constant) {
-                if (!axis.constantExtent || !axis.zeroStride)
-                    return Made<void>{err(name + " has a constant view axis with no storage mapping")};
-                view.shape.push_back(axis.constantExtent);
-                view.strides.push_back(0);
-                continue;
-            }
-            if (axis.source == runtime::program::ViewAxisSource::InvocationLinearCarrier) {
-                if (!axis.zeroStride || !invocations)
-                    return Made<void>{err(name + " broadcasts over the invocations of no static dispatch")};
-                view.shape.push_back(invocations);
-                view.strides.push_back(0);
-                continue;
-            }
-            if (axis.logicalAxis >= logicalShape.size())
-                return Made<void>{err(name + " has a view axis of no axis of its Value")};
-            const uint64_t physicalExtent = stageParameter.shape[physicalAxis];
-            const uint64_t logicalExtent = logicalShape[axis.logicalAxis];
-            if (physicalExtent && logicalExtent && physicalExtent != logicalExtent)
-                return Made<void>{err(name + " has a view axis whose extent disagrees with its Value")};
-            view.shape.push_back(logicalExtent ? logicalExtent : physicalExtent);
-            view.strides.push_back(axis.zeroStride ? 0 : logicalStrides[axis.logicalAxis]);
-        }
-        argument.tensor.rank = static_cast<uint32_t>(view.shape.size());
-        argument.tensor.shape = view.shape.empty() ? nullptr : view.shape.data();
-        argument.tensor.byte_strides = view.strides.empty() ? nullptr : view.strides.data();
     }
     argument.tensor.element_layout = runtime::pipelineValueLayout(*layout);
     return Made<void>{ok()};
@@ -393,18 +352,6 @@ Made<const InternalBuffers::Internal *> InternalBuffers::internal(const std::sha
     return Made<const Internal *>{ok(&found->second)};
 }
 
-Made<const InternalBuffers::Internal *> InternalBuffers::launch(const std::array<uint32_t, 3> &counts) {
-    if (const auto found = launches_.find(counts); found != launches_.end())
-        return Made<const Internal *>{ok(&found->second)};
-    constexpr uint64_t bytes = sizeof(counts);
-    auto created = allocate(nullptr, bytes);
-    if (created.isErr())
-        return Made<const Internal *>{err(std::move(created).error())};
-    if (auto uploaded = buffers_->upload(*created.value().allocation, counts.data(), bytes); uploaded.isErr())
-        return Made<const Internal *>{err("cannot upload a tape's launch counts: " + uploaded.error())};
-    return Made<const Internal *>{ok(&launches_.emplace(counts, std::move(created).value()).first->second)};
-}
-
 Made<std::vector<const InternalBuffers::Internal *>>
 InternalBuffers::used(const std::vector<DispatchCommand> &commands) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -427,28 +374,6 @@ Made<VernonProgramArgument> InternalBuffers::argument(const PassOffsets &offsets
     if (offsets.parameters[parameter] != UINT64_MAX)
         return Made<VernonProgramArgument>{
             ok(readRecord<VernonProgramArgument>(record, offsets.parameters[parameter]))};
-    if (!offsets.launches.empty() && offsets.launches[parameter]) {
-        auto counts = gridCounts(*offsets.launches[parameter], record);
-        if (counts.isErr())
-            return Made<VernonProgramArgument>{err("a tape's launch: " + counts.error())};
-        std::lock_guard<std::mutex> lock(mutex_);
-        auto found = launch(counts.value());
-        if (found.isErr())
-            return Made<VernonProgramArgument>{err(std::move(found).error())};
-        shape.shape = {3};
-        shape.strides = {sizeof(uint32_t)};
-        VernonProgramArgument argument{};
-        argument.kind = VERNON_PROGRAM_TENSOR;
-        argument.tensor.struct_size = sizeof(argument.tensor);
-        argument.tensor.storage = VERNON_TENSOR_DEVICE_RESOURCE;
-        argument.tensor.resource = found.value()->reference;
-        argument.tensor.access = VERNON_ACCESS_READ;
-        argument.tensor.rank = 1;
-        argument.tensor.shape = shape.shape.data();
-        argument.tensor.byte_strides = shape.strides.data();
-        argument.tensor.byte_size = 3 * sizeof(uint32_t);
-        return Made<VernonProgramArgument>{ok(argument)};
-    }
     if (!offsets.attachments.empty() && offsets.attachments[parameter].renderPass != UINT64_MAX) {
         const AttachmentRead &read = offsets.attachments[parameter];
         const auto *renderPass = readRecord<const VernonRenderPass *>(record, read.renderPass);
@@ -683,27 +608,14 @@ Made<void> PassPlanner::planDispatch(const PassExecutable &executable, const Pas
         return Made<void>{err(name() + counts.error())};
     pass.grid = {counts.value()[0], counts.value()[1], counts.value()[2]};
     const VernonStageExecutable &stage = *executable.source().resolved->stage;
-    // A linearized grid follows the arguments and device counts are read only when the dispatch runs, so a view axis
-    // cannot broadcast over the invocations of either.
-    uint64_t invocations = 0;
-    if (!grid.linearized && grid.device == UINT32_MAX) {
-        invocations = 1;
-        for (uint64_t extent :
-             {uint64_t{pass.grid.x}, uint64_t{pass.grid.y}, uint64_t{pass.grid.z}, uint64_t{stage.workgroupSize.x},
-              uint64_t{stage.workgroupSize.y}, uint64_t{stage.workgroupSize.z}}) {
-            if (!extent || invocations > std::numeric_limits<uint64_t>::max() / extent)
-                return Made<void>{err(name() + "its invocation count overflows")};
-            invocations *= extent;
-        }
-    }
     for (size_t parameter = 0; parameter < pass.arguments.size(); ++parameter) {
         auto argument = internals_.argument(offsets, parameter, record, pass.internalShapes[parameter]);
         if (argument.isErr())
             return Made<void>{err(name() + argument.error())};
         pass.arguments[parameter] = argument.value();
         if (auto adapted = stageArgument(*runtime::capi::executableProgram(*executable.source().executable), stage,
-                                         *executable.source().resolved, parameter, invocations,
-                                         pass.arguments[parameter], pass.views[parameter]);
+                                         *executable.source().resolved, parameter, pass.arguments[parameter],
+                                         pass.views[parameter]);
             adapted.isErr())
             return Made<void>{err(name() + adapted.error())};
     }
@@ -1090,7 +1002,7 @@ Made<void> PassPlanner::planDraw(const std::string &pass, size_t entry, const Ve
                                               frame->lowered->planned[parameter].subresources);
             continue;
         }
-        if (auto adapted = stageArgument(*draw.program, *draw.stage, *draw.resolved, parameter, 0,
+        if (auto adapted = stageArgument(*draw.program, *draw.stage, *draw.resolved, parameter,
                                          draw.arguments[parameter], draw.views[parameter]);
             adapted.isErr())
             return Made<void>{err(entryPrefix(pass, entry) + adapted.error())};

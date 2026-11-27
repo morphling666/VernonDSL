@@ -1,11 +1,13 @@
 #include "mlir/Dialect/Vernon/Transforms/VernonAutodiffAnalysis.h"
 
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Vernon/IR/Vernon.h"
 #include "mlir/Dialect/Vernon/IR/VernonAttrs.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonAutodiffRules.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonAutodiffUtils.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonGlobalIdIndexProof.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/STLExtras.h"
@@ -62,6 +64,125 @@ bool needsInternalStorageAdjoint(const VernonAutodiffAnalysisResult &result, con
         hasActiveStore |= isa<StoreOp, ReduceSumOp, ScatterAddOp, AtomicOp>(effect.operation);
     }
     return hasActiveLoad && hasActiveStore;
+}
+
+// An index as `scale * root + offset`, seen through the casts and constant arithmetic the frontend emits; a constant
+// index has no root. Distinct roots, or a non-unit scale, prove nothing about two indices.
+struct LinearIndex {
+    Value root;
+    int64_t scale{1};
+    int64_t offset{0};
+};
+
+LinearIndex linearIndex(Value value) {
+    LinearIndex result{value};
+    while (Operation *defining = result.root ? result.root.getDefiningOp() : nullptr) {
+        APInt constant;
+        if (matchPattern(result.root, m_ConstantInt(&constant))) {
+            result.offset += result.scale * constant.getSExtValue();
+            result.root = {};
+            break;
+        }
+        if (isa<arith::IndexCastOp, arith::IndexCastUIOp, arith::ExtSIOp, arith::ExtUIOp>(defining)) {
+            result.root = defining->getOperand(0);
+            continue;
+        }
+        if (!isa<arith::AddIOp, arith::SubIOp, arith::MulIOp>(defining))
+            break;
+        APInt left;
+        APInt right;
+        const bool leftConstant = matchPattern(defining->getOperand(0), m_ConstantInt(&left));
+        const bool rightConstant = matchPattern(defining->getOperand(1), m_ConstantInt(&right));
+        if (leftConstant == rightConstant)
+            break;
+        const int64_t operand = (leftConstant ? left : right).getSExtValue();
+        Value variable = defining->getOperand(leftConstant ? 1 : 0);
+        if (isa<arith::MulIOp>(defining)) {
+            if (!operand)
+                break;
+            result.scale *= operand;
+        } else if (isa<arith::AddIOp>(defining)) {
+            result.offset += result.scale * operand;
+        } else if (rightConstant) {
+            result.offset -= result.scale * operand;
+        } else {
+            result.offset += result.scale * operand;
+            result.scale = -result.scale;
+        }
+        result.root = variable;
+    }
+    return result;
+}
+
+bool sameLinearIndex(const LinearIndex &left, const LinearIndex &right) {
+    return left.root == right.root && left.scale == right.scale && left.offset == right.offset;
+}
+
+bool enclosesBoth(Operation *ancestor, Operation *left, Operation *right) {
+    return ancestor->isProperAncestor(left) && ancestor->isProperAncestor(right);
+}
+
+// Whether two writes of one invocation can never write one element: a position holds distinct constants, or a root
+// no enclosing loop changes at distinct offsets, or the writes compute one index in exclusive branches of an `scf.if`
+// (different iterations then differ by the per-store loop check).
+bool writeDistinctElements(Operation *left, Operation *right) {
+    const ValueRange leftIndices = storageIndices(left);
+    const ValueRange rightIndices = storageIndices(right);
+    if (leftIndices.size() != rightIndices.size())
+        return false;
+    bool sameIndices = true;
+    for (auto [leftIndex, rightIndex] : llvm::zip_equal(leftIndices, rightIndices)) {
+        const LinearIndex leftForm = linearIndex(leftIndex);
+        const LinearIndex rightForm = linearIndex(rightIndex);
+        sameIndices &= sameLinearIndex(leftForm, rightForm);
+        if (leftForm.root != rightForm.root || leftForm.scale != rightForm.scale || leftForm.offset == rightForm.offset)
+            continue;
+        if (!leftForm.root)
+            return true;
+        Operation *definition = leftForm.root.getDefiningOp();
+        if (!definition)
+            definition = cast<BlockArgument>(leftForm.root).getOwner()->getParentOp();
+        const auto invariant = [&](Operation *write) {
+            for (Operation *loop = write->getParentOp(); loop && !isa<func::FuncOp>(loop); loop = loop->getParentOp())
+                if (isa<LoopLikeOpInterface, scf::WhileOp>(loop) && loop->isAncestor(definition))
+                    return false;
+            return true;
+        };
+        if (invariant(left) && invariant(right))
+            return true;
+    }
+    if (!sameIndices)
+        return false;
+    for (Operation *ancestor = left->getParentOp(); ancestor; ancestor = ancestor->getParentOp())
+        if (auto branch = dyn_cast<scf::IfOp>(ancestor); branch && enclosesBoth(branch, left, right))
+            return branch.getThenRegion().isAncestor(left->getParentRegion()) !=
+                   branch.getThenRegion().isAncestor(right->getParentRegion());
+    return false;
+}
+
+// Whether a loop's iterations store at distinct elements: some index position depends on its induction variable
+// alone, injectively.
+bool loopIterationsWriteDistinctElements(Operation *loop, StoreOp store) {
+    auto forLoop = dyn_cast<scf::ForOp>(loop);
+    if (!forLoop)
+        return false;
+    return llvm::any_of(store.getIndices(),
+                        [&](Value index) { return linearIndex(index).root == forLoop.getInductionVar(); });
+}
+
+// A store overwrites when an element it writes may hold an earlier write of the invocation: its own in an earlier
+// iteration, or another write's. Additive writes accumulate, so a pair of them never overwrites.
+bool mayOverwrite(ArrayRef<Operation *> writes) {
+    for (auto [index, left] : llvm::enumerate(writes)) {
+        if (auto store = dyn_cast<StoreOp>(left))
+            for (Operation *loop = store->getParentOp(); loop && !isa<func::FuncOp>(loop); loop = loop->getParentOp())
+                if (isa<LoopLikeOpInterface, scf::WhileOp>(loop) && !loopIterationsWriteDistinctElements(loop, store))
+                    return true;
+        for (Operation *right : writes.drop_front(index + 1))
+            if ((isa<StoreOp>(left) || isa<StoreOp>(right)) && !writeDistinctElements(left, right))
+                return true;
+    }
+    return false;
 }
 
 LogicalResult verifyLaneOwnedDeviceAdjoint(const VernonAutodiffAnalysisResult &result,
@@ -1546,6 +1667,32 @@ FailureOr<VernonAutodiffAnalysisResult> analyzeAutodiffFunction(func::FuncOp fun
                                                                 ArrayRef<StringRef> outputPaths,
                                                                 const VernonAutodiffRuleRegistry &registry) {
     return AutodiffAnalysisBuilder(function, wrtPaths, outputPaths, registry).run();
+}
+
+SmallVector<unsigned> getOverwrittenStorageArguments(func::FuncOp function) {
+    if (function.isExternal())
+        return {};
+    llvm::SmallDenseMap<unsigned, SmallVector<Operation *>> writes;
+    Block &entry = function.getBody().front();
+    function.walk([&](Operation *operation) {
+        Value storage;
+        if (auto store = dyn_cast<StoreOp>(operation))
+            storage = store.getStorage();
+        else if (auto reduce = dyn_cast<ReduceSumOp>(operation))
+            storage = reduce.getStorage();
+        else if (auto scatter = dyn_cast<ScatterAddOp>(operation))
+            storage = scatter.getStorage();
+        else if (auto atomic = dyn_cast<AtomicOp>(operation))
+            storage = atomic.getStorage();
+        if (auto argument = dyn_cast_or_null<BlockArgument>(storage); argument && argument.getOwner() == &entry)
+            writes[argument.getArgNumber()].push_back(operation);
+    });
+    SmallVector<unsigned> overwritten;
+    for (auto &[argument, operations] : writes)
+        if (mayOverwrite(operations))
+            overwritten.push_back(argument);
+    llvm::sort(overwritten);
+    return overwritten;
 }
 
 bool isDifferentiableAutodiffLeaf(Type scalarType, StringRef logicalDtype) {

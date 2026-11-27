@@ -106,7 +106,52 @@ def scatter_then_read_across_lanes(
     output[i] = output[i] + output[63 - i]
 
 
+@vd.params
+class Staging:
+    counts: vd.TensorView[vd.u32, (vd.dyn,), vd.read]
+
+
+@vd.kernel(workgroup_size=(64, 1, 1))
+def append_after_a_loaded_base(
+    staging: Staging,
+    values: vd.TensorView[vd.f32, (vd.dyn,), vd.read],
+    output: vd.TensorView[vd.f32, (vd.dyn,), vd.write],
+    gid: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("global_invocation_id")],
+) -> None:
+    i = gid[0]
+    if i < staging.counts[0]:
+        output[staging.counts[1] + i] = values[i]
+
+
+@vd.kernel(workgroup_size=(64, 1, 1))
+def one_value_per_workgroup(
+    output: vd.TensorView[vd.u32, (vd.dyn,), vd.write],
+    gid: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("global_invocation_id")],
+    lid: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("local_invocation_id")],
+) -> None:
+    if lid[0] == 0:
+        output[gid[0] // 64] = gid[0]
+
+
 class ScatterTest(unittest.TestCase):
+    @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
+    def test_stores_the_ownership_proof_accepts_need_no_scatter(self, backend: BackendRow) -> None:
+        """A loaded base shifts every invocation's index alike, and `gid // 64` under a leader guard is the
+        workgroup id, so both are ordinary stores."""
+        count, base = 200, 37
+        values = np.arange(count, dtype=np.float32) + 0.5
+        output = vd.storage.zeros(dtype=vd.f32, shape=(base + count,))
+        append_after_a_loaded_base(
+            Staging(counts=vd.storage.from_numpy(np.array([count, base], dtype=np.uint32))),
+            vd.storage.from_numpy(values),
+            output,
+            grid=((count + 63) // 64, 1, 1),
+        )
+        np.testing.assert_array_equal(output.to_numpy(), np.concatenate([np.zeros(base, np.float32), values]))
+        leaders = vd.storage.zeros(dtype=vd.u32, shape=(5,))
+        one_value_per_workgroup(leaders, grid=(5, 1, 1))
+        np.testing.assert_array_equal(leaders.to_numpy(), np.arange(5, dtype=np.uint32) * 64)
+
     @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
     def test_a_scatter_through_a_permutation_lands_every_value(self, backend: BackendRow) -> None:
         count = 1000

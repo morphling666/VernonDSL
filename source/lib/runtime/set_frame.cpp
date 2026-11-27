@@ -22,35 +22,6 @@ VernonValueAccess valueAccess(const std::string &access) {
     return VERNON_ACCESS_READ_WRITE;
 }
 
-std::optional<shape::DeclaredShape> logicalProjectionShape(const Parameter &parameter,
-                                                           const program::TargetBinding *target) {
-    const shape::DeclaredShape physical = shape::decodeRuntimeContractShape(parameter.shape);
-    if (!target || !target->viewTransform)
-        return physical;
-    const auto &axes = target->viewTransform->axes;
-    if (axes.size() != physical.size())
-        return std::nullopt;
-    std::vector<std::optional<shape::Extent>> logical;
-    for (size_t physicalAxis = 0; physicalAxis < axes.size(); ++physicalAxis) {
-        if (axes[physicalAxis].source != program::ViewAxisSource::LogicalAxis)
-            continue;
-        if (logical.size() <= axes[physicalAxis].logicalAxis)
-            logical.resize(axes[physicalAxis].logicalAxis + 1);
-        auto &extent = logical[axes[physicalAxis].logicalAxis];
-        if (extent && *extent != physical[physicalAxis])
-            return std::nullopt;
-        extent = physical[physicalAxis];
-    }
-    shape::DeclaredShape result;
-    result.reserve(logical.size());
-    for (const auto &extent : logical) {
-        if (!extent)
-            return std::nullopt;
-        result.push_back(*extent);
-    }
-    return result;
-}
-
 size_t frameEffects(const MaterializedNodeFrame &frame) {
     return frame.copiesBefore.size() + frame.copiesAfter.size() + frame.hostEndpointCarrierCount;
 }
@@ -81,7 +52,7 @@ std::vector<uint8_t> &MaterializedNodeFrame::appendHostEndpointCarrier(size_t by
     return carrier;
 }
 
-bool materializeNodeFrame(const SetValues &invocation, const program::Program &program, const program::Node &node,
+bool materializeNodeFrame(const SetValues &invocation, const program::Program &program,
                           const program::ResolvedNodePlan &nodePlan, MaterializedNodeFrame &output, std::string &error,
                           const std::vector<char> &materializedParameters) {
     if (!nodePlan.stage)
@@ -92,26 +63,6 @@ bool materializeNodeFrame(const SetValues &invocation, const program::Program &p
         return error = "resolved Program stage has an invalid endpoint plan", false;
     output.reset(nodePlan.projections.size());
     output.arguments.reserve(nodePlan.projections.size());
-
-    uint64_t dispatchInvocations = 1;
-    if (program::executionKind(node) == program::ExecutionKind::Compute) {
-        for (const program::ControlComponent &control : program::computeOperation(node).workgroups) {
-            auto resolved = invocation.resolveControl(program, control);
-            if (resolved.isErr()) {
-                error = std::move(resolved).error();
-                return false;
-            }
-            const uint64_t extent = resolved.value();
-            if (!extent || dispatchInvocations > std::numeric_limits<uint64_t>::max() / extent)
-                return error = "Program dispatch invocation count overflows", false;
-            dispatchInvocations *= extent;
-        }
-    }
-    for (uint32_t extent : {stage.workgroupSize.x, stage.workgroupSize.y, stage.workgroupSize.z}) {
-        if (!extent || dispatchInvocations > std::numeric_limits<uint64_t>::max() / extent)
-            return error = "Program dispatch invocation count overflows", false;
-        dispatchInvocations *= extent;
-    }
 
     for (size_t parameterIndex = 0; parameterIndex < nodePlan.projections.size(); ++parameterIndex) {
         const Parameter &parameter = stage.bindingProjection.parameters[parameterIndex];
@@ -210,9 +161,7 @@ bool materializeNodeFrame(const SetValues &invocation, const program::Program &p
             return error = "a binding set cannot supply a device Tensor to a uniform endpoint", false;
 
         if (binding.target.semantic == program::CarrierSemantic::Tape) {
-            if (binding.target.tapeCarrier &&
-                (*binding.target.tapeCarrier == program_plan::TapeCarrier::ReplayStatus ||
-                 *binding.target.tapeCarrier == program_plan::TapeCarrier::LaunchMetadata)) {
+            if (binding.target.tapeCarrier == program_plan::TapeCarrier::ReplayStatus) {
                 if (const auto concrete = shape::concrete(binding.target.shape)) {
                     size_t elements = 0;
                     if (!shape::checkedElementCount(*concrete, elements) || !binding.target.elementLayout.byteSize ||
@@ -316,15 +265,15 @@ bool materializeNodeFrame(const SetValues &invocation, const program::Program &p
             const ValueLayout &parameterLayout = *targetTensorLayout;
             materialized.tensor.byte_offset += leaf.byteOffset;
             materialized.tensor.element_layout = pipelineValueLayout(parameterLayout);
-            const auto projectionShape = logicalProjectionShape(parameter, &binding.target);
+            const shape::DeclaredShape projectionShape = shape::decodeRuntimeContractShape(parameter.shape);
             std::vector<uint64_t> projectedShape;
             std::vector<int64_t> projectedStrides;
             std::vector<uint64_t> compactShape;
             std::vector<int64_t> compactStrides;
-            if (!projectionShape || !parameterLayout.byteSize ||
-                !shape::materializeLeafProjection(outputShape, outputStrides, *projectionShape,
-                                                  parameterLayout.byteSize, projectedShape, projectedStrides) ||
-                !shape::materializeCompactProjection(outputShape, *projectionShape, parameterLayout.byteSize,
+            if (!parameterLayout.byteSize ||
+                !shape::materializeLeafProjection(outputShape, outputStrides, projectionShape, parameterLayout.byteSize,
+                                                  projectedShape, projectedStrides) ||
+                !shape::materializeCompactProjection(outputShape, projectionShape, parameterLayout.byteSize,
                                                      compactShape, compactStrides))
                 return error = "aggregate leaf has an incompatible physical shape", false;
             if (slot.shape.empty() && valueLayout.leaves.size() == 1 && leaf.byteOffset == 0 &&
@@ -380,50 +329,6 @@ bool materializeNodeFrame(const SetValues &invocation, const program::Program &p
             materialized.tensor.rank = static_cast<uint32_t>(outputShape.size());
             materialized.tensor.shape = outputShape.empty() ? nullptr : outputShape.data();
             materialized.tensor.byte_strides = outputStrides.empty() ? nullptr : outputStrides.data();
-        }
-
-        if (binding.target.viewTransform) {
-            if (materialized.kind != VERNON_PROGRAM_TENSOR || !materialized.tensor.shape ||
-                !materialized.tensor.byte_strides ||
-                parameter.shape.size() != binding.target.viewTransform->axes.size())
-                return error = "Program view transform has an incompatible logical view", false;
-            const std::vector<uint64_t> logicalShape = outputShape;
-            const std::vector<int64_t> logicalStrides = outputStrides;
-            outputShape.clear();
-            outputStrides.clear();
-            for (size_t physicalAxis = 0; physicalAxis < binding.target.viewTransform->axes.size(); ++physicalAxis) {
-                const auto &axis = binding.target.viewTransform->axes[physicalAxis];
-                if (axis.source == program::ViewAxisSource::Constant) {
-                    if (!axis.constantExtent || !axis.zeroStride)
-                        return error = "constant view axis has no storage mapping", false;
-                    outputShape.push_back(axis.constantExtent);
-                    outputStrides.push_back(0);
-                } else if (axis.source == program::ViewAxisSource::InvocationLinearCarrier) {
-                    if (!axis.zeroStride)
-                        return error = "dispatch-derived view axis must "
-                                       "broadcast",
-                               false;
-                    borrowed = false;
-                    outputShape.push_back(dispatchInvocations);
-                    outputStrides.push_back(0);
-                } else {
-                    if (axis.logicalAxis >= logicalShape.size())
-                        return error = "view transform references an unknown "
-                                       "logical axis",
-                               false;
-                    const uint64_t physicalExtent = parameter.shape[physicalAxis];
-                    const uint64_t logicalExtent = logicalShape[axis.logicalAxis];
-                    if (physicalExtent && logicalExtent && physicalExtent != logicalExtent)
-                        return error = "view transform extent disagrees with "
-                                       "logical Value",
-                               false;
-                    outputShape.push_back(logicalExtent ? logicalExtent : physicalExtent);
-                    outputStrides.push_back(axis.zeroStride ? 0 : logicalStrides[axis.logicalAxis]);
-                }
-            }
-            materialized.tensor.rank = static_cast<uint32_t>(outputShape.size());
-            materialized.tensor.shape = outputShape.data();
-            materialized.tensor.byte_strides = outputStrides.data();
         }
         output.arguments.push_back(materialized);
         output.borrowed.push_back(borrowed && frameEffects(output) == effects);

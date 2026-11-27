@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Annotated
+from typing import Annotated, Any
 
 import numpy as np
 import vernon_dsl as vd
@@ -11,6 +11,7 @@ from backend_test_matrix import BackendRequirements, BackendRow, backend_matrix_
 from language_contract_cases import case_by_id
 from program_asset_fixture import InPlaceScale
 from vernon_dsl._program_assets.capture import capture_program
+from vernon_dsl.testing import check_vjp
 
 from python.tests.storage_vjp_direct_fixture import (
     Particle,
@@ -101,15 +102,6 @@ def program_product(
     output[0] = left[0] * right[0]
 
 
-@vd.kernel(workgroup_size=(1, 1, 1))
-def program_scale(
-    source: vd.TensorView[vd.f32, (1,), vd.read],
-    factor: vd.f32,
-    output: vd.TensorView[vd.f32, (1,), vd.write],
-) -> None:
-    output[0] = source[0] * factor
-
-
 @vd.struct(shared=True)
 class ProgramValueRecord:
     weight: vd.f32
@@ -147,6 +139,45 @@ def program_value_parameters(
     record: ProgramValueRecord,
 ) -> None:
     output[0] = scalar + vector[1] + matrix[1, 0] + pair[0] + pair[1][0] + tensor[1] + record.weight + record.offset[0]  # pyright: ignore[reportIndexIssue]
+
+
+@vd.kernel(workgroup_size=(4, 1, 1))
+def program_array_blend(
+    source: vd.TensorView[vd.f32, (8,), vd.read],
+    scalar: vd.f32,
+    vector: vd.Vector[vd.f32, 2],
+    matrix: vd.Matrix[vd.f32, 2, 2],
+    tensor: vd.Tensor[vd.f32, (2,)],
+    output: vd.TensorView[vd.f32, (8,), vd.write],
+    gid: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("global_invocation_id")],
+) -> None:
+    x = source[gid[0]]
+    phase = x * scalar + vector[0] * matrix[0, 0] + x * vector[1] * matrix[1, 0]
+    shift = (matrix[0, 1] - matrix[1, 1]) * tensor[0] + x * tensor[1]
+    output[gid[0]] = vd.tanh(phase + shift) + x
+
+
+@vd.kernel(workgroup_size=(4, 1, 1))
+def program_aggregate_blend(
+    source: vd.TensorView[vd.f32, (8,), vd.read],
+    pair: vd.Tuple[vd.f32, vd.Vector[vd.f32, 2]],
+    record: ProgramValueRecord,
+    output: vd.TensorView[vd.f32, (8,), vd.write],
+    gid: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("global_invocation_id")],
+) -> None:
+    x = source[gid[0]]
+    weight = x * pair[0] * record.weight  # pyright: ignore[reportIndexIssue]
+    offset = pair[1][0] * record.offset[0] + x * pair[1][1] * record.offset[1]  # pyright: ignore[reportIndexIssue]
+    output[gid[0]] = vd.tanh(weight + offset) + x
+
+
+@vd.kernel(workgroup_size=(4, 1, 1))
+def program_sine(
+    source: vd.TensorView[vd.f32, (8,), vd.read],
+    output: vd.TensorView[vd.f32, (8,), vd.write],
+    gid: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("global_invocation_id")],
+) -> None:
+    output[gid[0]] = vd.sin(source[gid[0]])
 
 
 @dataclass
@@ -249,11 +280,35 @@ class AliasedProduct(vd.Module):
         return output
 
 
-class Scale(vd.Module):
-    def forward(self, source: vd.TensorStorage, factor: vd.f32) -> vd.TensorStorage:
-        output = vd.storage.empty_like(source)
-        program_scale(source, factor, output, grid=(1, 1, 1))
-        return output
+class ValueBlend(vd.Module):
+    """Reads one Value of each kind; `shared` reads each in two nodes, so each Value's gradient sums two."""
+
+    def __init__(self, shared: bool) -> None:
+        super().__init__()
+        self.shared = shared
+
+    def forward(
+        self,
+        source: vd.TensorStorage,
+        scalar: vd.f32,
+        vector: vd.Vector[vd.f32, 2],
+        matrix: vd.Matrix[vd.f32, 2, 2],
+        pair: vd.Tuple[vd.f32, vd.Vector[vd.f32, 2]],
+        tensor: vd.Tensor[vd.f32, (2,)],
+        record: ProgramValueRecord,
+    ) -> AggregateOutputs:
+        hidden = vd.storage.empty_like(source)
+        first = vd.storage.empty_like(source)
+        second = vd.storage.empty_like(source)
+        program_array_blend(source, scalar, vector, matrix, tensor, hidden, grid=(2, 1, 1))
+        program_aggregate_blend(hidden, pair, record, first, grid=(2, 1, 1))
+        if self.shared:
+            refined = vd.storage.empty_like(source)
+            program_array_blend(first, scalar, vector, matrix, tensor, refined, grid=(2, 1, 1))
+            program_aggregate_blend(refined, pair, record, second, grid=(2, 1, 1))
+        else:
+            program_sine(first, second, grid=(2, 1, 1))
+        return AggregateOutputs(first, second)
 
 
 class ValueParameters(vd.Module):
@@ -543,18 +598,6 @@ class ProgramExecutionTests(unittest.TestCase):
         gradient = pullback({"output": np.ones((1,), dtype=np.float32)})["source"]
         np.testing.assert_array_equal(gradient.to_numpy(), np.array([6.0], dtype=np.float32))
 
-    def test_module_vjp_differentiates_scalar_argument(self) -> None:
-        source = vd.storage.from_numpy(np.array([4.0], dtype=np.float32))
-        output, pullback = vd.ad.vjp(
-            Scale(),
-            wrt=("factor",),
-            outputs=("output",),
-        )(source, np.float32(3.0))
-
-        np.testing.assert_array_equal(output.to_numpy(), np.array([12.0], dtype=np.float32))
-        gradient = pullback({"output": np.ones((1,), dtype=np.float32)})["factor"]
-        self.assertEqual(float(np.asarray(gradient)), 4.0)
-
     def test_module_binds_all_abi_stable_value_categories(self) -> None:
         transformed = ValueParameters()
         arguments = (
@@ -811,6 +854,54 @@ class ProgramGpuExecutionTests(unittest.TestCase):
             pullback(None)["source"].to_numpy(),
             np.array([6.0], dtype=np.float32),
         )
+
+    @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True, program_vjp=True))
+    def test_module_vjp_differentiates_every_kind_of_value_argument(self, backend: BackendRow) -> None:
+        wrt = ("source", "scalar", "vector", "matrix", "pair", "tensor", "record")
+        point = {
+            "source": np.linspace(-0.9, 1.3, 8),
+            "scalar": np.float64(0.8),
+            "vector": np.array([0.7, 1.1]),
+            "matrix": np.array([[0.9, 0.2], [0.3, 1.1]]),
+            "pair.0": np.float64(0.6),
+            "pair.1": np.array([0.4, -0.5]),
+            "tensor": np.array([0.4, -0.6]),
+            "record.weight": np.float64(0.7),
+            "record.offset": np.array([1.1, -0.3]),
+        }
+
+        def arguments(at: dict[str, np.ndarray]) -> tuple[Any, ...]:
+            def f32(name: str) -> Any:
+                return np.asarray(at[name], dtype=np.float32)
+
+            return (
+                vd.storage.from_numpy(f32("source")),
+                vd.f32(float(at["scalar"])),
+                vd.Vector(f32("vector").tolist()),
+                vd.Matrix(f32("matrix").tolist()),
+                (vd.f32(float(at["pair.0"])), vd.Vector(f32("pair.1").tolist())),
+                vd.Tensor(f32("tensor").tolist()),
+                ProgramValueRecord(vd.f32(float(at["record.weight"])), vd.Vector(f32("record.offset").tolist())),  # type: ignore[call-arg]
+            )
+
+        for shared in (False, True):
+            with self.subTest(shared=shared):
+                module = ValueBlend(shared)
+
+                def primal(at: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+                    outputs = module(*arguments(at))  # noqa: B023
+                    return {"first": outputs.first.to_numpy(), "second": outputs.second.to_numpy()}
+
+                _, pullback = vd.ad.vjp(module, wrt=wrt, outputs=("first", "second"))(*arguments(point))
+
+                def gradients(cotangent: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+                    supplied = {name: value.astype(np.float32) for name, value in cotangent.items()}
+                    return {
+                        name: np.asarray(value.to_numpy() if hasattr(value, "to_numpy") else value)
+                        for name, value in pullback(supplied).items()  # noqa: B023
+                    }
+
+                check_vjp(primal, gradients, point, step=1.0e-2, rtol=2.0e-2, atol=1.0e-3)
 
     @backend_matrix_test(BackendRequirements(gpu=True, compute=True, storage_buffers=True, program_vjp=True))
     def test_gpu_module_vjp_accumulates_branch_fan_in(self, backend: BackendRow) -> None:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
@@ -251,6 +252,21 @@ class HostProgram:
                     if closer is not None:
                         called.add(closer)
         return tuple(self.externs[name] for name in sorted(called))
+
+
+def reached_nodes(statements: list[ast.stmt]) -> Iterator[ast.AST]:
+    """The nodes of `statements` that inference types: each block ends at its first jump, and what follows has no
+    types."""
+    for statement in statements:
+        yield statement
+        for _, value in ast.iter_fields(statement):
+            children = value if isinstance(value, list) else [value]
+            if children and isinstance(children[0], ast.stmt):
+                yield from reached_nodes(children)
+            else:
+                yield from (node for child in children if isinstance(child, ast.AST) for node in ast.walk(child))
+        if isinstance(statement, (ast.Return, ast.Break, ast.Continue)):
+            return
 
 
 def check_combinable(programs: list[HostProgram]) -> None:

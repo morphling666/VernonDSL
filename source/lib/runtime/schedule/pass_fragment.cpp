@@ -207,39 +207,17 @@ Built graphicsProgramFragment(VernonProgramExecutable &executable, const std::st
             zeroedSlots.insert(slot);
         slotOfStorage.emplace(storageId, slot);
     }
-    // The forward compute node whose launch an autodiff tape records.
-    const auto launchedNode = [&](const program::Value &tape) -> const program::Node * {
-        const program::Graph *forward = tape.origin.kind == program::OriginKind::NodeResult
-                                            ? program::findGraph(*source, tape.origin.graph)
-                                            : nullptr;
-        for (size_t index = 0; forward && index < forward->nodes.size(); ++index)
-            if (forward->nodes[index].id == tape.origin.node &&
-                program::executionKind(forward->nodes[index]) == program::ExecutionKind::Compute)
-                return &forward->nodes[index];
-        return nullptr;
-    };
-    const auto isLaunch = [](const program::NodeEndpointProjection &projection) {
-        return projection.target.semantic == program::CarrierSemantic::Tape &&
-               projection.target.tapeCarrier == vernon::program_plan::TapeCarrier::LaunchMetadata;
-    };
-    // Then an ARGUMENT slot per captured scalar a node reads or takes a workgroup count from, or that counts the
-    // forward launch of a tape it reads, in capture order, as planVjp's scalar boundaries are.
+    // Then an ARGUMENT slot per captured scalar a node reads or takes a workgroup count from, in capture order, as
+    // planVjp's scalar boundaries are.
     std::set<uint32_t> boundValues;
-    const auto bindGrid = [&](const program::Node &node) {
-        for (const program::ControlComponent &control : program::computeOperation(node).workgroups)
-            if (control.kind != program::ControlKind::Static)
-                boundValues.insert(control.reference);
-    };
     for (const program::Node &node : graph->nodes) {
         if (const program::ResolvedNodePlan *resolved = plan->node(*direction, node.id))
-            for (const program::NodeEndpointProjection &projection : resolved->projections) {
+            for (const program::NodeEndpointProjection &projection : resolved->projections)
                 boundValues.insert(projection.value);
-                if (isLaunch(projection) && projection.value < source->values.size())
-                    if (const program::Node *launched = launchedNode(source->values[projection.value]))
-                        bindGrid(*launched);
-            }
         if (program::executionKind(node) == program::ExecutionKind::Compute)
-            bindGrid(node);
+            for (const program::ControlComponent &control : program::computeOperation(node).workgroups)
+                if (control.kind != program::ControlKind::Static)
+                    boundValues.insert(control.reference);
     }
     for (const uint32_t captured : graph->captures)
         if (captured < source->values.size() && !source->values[captured].storage && boundValues.count(captured))
@@ -447,18 +425,6 @@ Built graphicsProgramFragment(VernonProgramExecutable &executable, const std::st
                     return failBuild(name + ": " + carried.error());
                 continue;
             }
-            if (isLaunch(projection)) {
-                const program::Node *launched = launchedNode(read);
-                if (!launched)
-                    return failBuild(name + " reads the launch of a tape that has no forward compute node");
-                hal::ComputeGrid launch;
-                if (const std::optional<std::string> failed = gridOf(*launched, launch))
-                    return failBuild(name + ": " + *failed);
-                pass.pass.launches.resize(resolved->projections.size());
-                pass.pass.launches[parameter] = launch;
-                pass.pass.parameters.push_back(UINT64_MAX);
-                continue;
-            }
             if (projection.target.semantic == program::CarrierSemantic::Tape) {
                 const std::optional<uint32_t> storage = storageOf(projection.value);
                 const auto tape = storage ? tapeSlotOfStorage.find(*storage) : tapeSlotOfStorage.end();
@@ -571,8 +537,6 @@ Built graphicsProgramFragment(VernonProgramExecutable &executable, const std::st
                     pass.pass.internalExtents.resize(entry + 1);
                 if (!pass.pass.attachments.empty())
                     pass.pass.attachments.resize(entry + 1);
-                if (!pass.pass.launches.empty())
-                    pass.pass.launches.resize(entry + 1);
                 pass.pass.grid.device = static_cast<uint32_t>(entry);
             }
             // The executor sizes a tape's carriers from the grid before the pass's arguments are planned.

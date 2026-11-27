@@ -112,9 +112,8 @@ private:
     std::vector<std::shared_ptr<const RuntimeBindingSetMatch>> retained_;
 };
 
-// The extents and byte strides a Stage argument points into when the Stage reads a view of the caller's Value.
+// The byte strides a Stage argument points into when the Stage reads a view of the caller's Value.
 struct StagedView {
-    std::vector<uint64_t> shape;
     std::vector<int64_t> strides;
 };
 
@@ -144,8 +143,7 @@ struct PlannedDraw {
     std::vector<PlannedDebug> debug;
 };
 
-// The extents and byte strides of an internal buffer whose size follows the call, or of a tape's launch counts, as one
-// call's argument names them.
+// The extents and byte strides of an internal buffer whose size follows the call, as one call's argument names them.
 struct InternalShape {
     std::vector<uint64_t> shape;
     std::vector<int64_t> strides;
@@ -314,15 +312,11 @@ private:
     Made<Internal> allocate(std::shared_ptr<const InternalBuffer> buffer, uint64_t bytes);
     // Called with mutex_ held; grows the entry to at least `bytes`.
     Made<const Internal *> internal(const std::shared_ptr<const InternalBuffer> &buffer, uint64_t bytes);
-    // Called with mutex_ held; the buffer holding a tape's launch counts.
-    Made<const Internal *> launch(const std::array<uint32_t, 3> &counts);
 
     DeviceBuffers *buffers_;
     std::mutex mutex_;
     std::map<const InternalBuffer *, Internal> internals_;
     std::vector<Internal> outgrown_;
-    // Written once when created, since a recording in flight may read it; a schedule launches few distinct grids.
-    std::map<std::array<uint32_t, 3>, Internal> launches_;
 };
 
 void addWords(std::vector<uint64_t> &key, const void *data, size_t size);

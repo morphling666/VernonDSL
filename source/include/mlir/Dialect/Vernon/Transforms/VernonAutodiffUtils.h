@@ -13,6 +13,9 @@ FailureOr<Type> getAutodiffDerivativeScalarType(Type scalarType);
 // tensor, vector) keep their constructor and map the element. Products and
 // scalars map differentiable ABI leaves. `module` resolves named structs.
 FailureOr<Type> getAutodiffDerivativeValueType(Type valueType, ModuleOp module = {});
+// The member of a product Value's derivative that differentiates ABI leaf `abiLeafIndex` of the Value: the leaves
+// before it that have a derivative. Fails for a leaf without one.
+FailureOr<unsigned> getAutodiffDerivativeMemberIndex(Type valueType, unsigned abiLeafIndex, ModuleOp module = {});
 // TensorView envelope around a payload derivative. Shape stays; `access` is the
 // resource ABI (`read` for cotangents, `write` for gradient dests).
 Type wrapAutodiffDerivativeTensorView(TensorViewType view, Type payload, StringRef access);

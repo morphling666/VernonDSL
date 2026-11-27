@@ -685,8 +685,7 @@ class ParamsVjpTests(unittest.TestCase):
         output = vd.storage.zeros(dtype=vd.f32, shape=(3,))
         _, pullback = transformed(self._affine_terms(), output, grid=(3, 1, 1))
         np.testing.assert_allclose(output.to_numpy(), [12.5, 24.5, 36.5])
-        cotangent = np.zeros((1, 1, 3, 3), dtype=np.float32)
-        cotangent[0, 0, np.arange(3), np.arange(3)] = 1.0
+        cotangent = np.ones(3, dtype=np.float32)
         gradients = {
             path: np.asarray(value.to_numpy() if hasattr(value, "to_numpy") else value)
             for path, value in pullback(cotangent).items()
@@ -703,8 +702,7 @@ class ParamsVjpTests(unittest.TestCase):
         )
         output = vd.storage.zeros(dtype=vd.f32, shape=(3,))
         _, pullback = transformed(self._affine_terms(), output, grid=(3, 1, 1))
-        cotangent = np.zeros((1, 1, 3, 3), dtype=np.float32)
-        cotangent[0, 0, np.arange(3), np.arange(3)] = 1.0
+        cotangent = np.ones(3, dtype=np.float32)
         raw = pullback(cotangent)
         self.assertIsInstance(raw["terms.lookup.weights"], vd.TensorStorage)
         self.assertIsInstance(raw["terms.bias"], vd.TensorStorage)
@@ -730,8 +728,7 @@ class ParamsVjpTests(unittest.TestCase):
             bias=vd.storage.from_numpy(np.array([10.0, 20.0, 30.0], dtype=np.float32)),
         )
         _, pullback = transformed(terms, output, grid=(3, 1, 1))
-        cotangent = np.zeros((1, 1, 3, 3), dtype=np.float32)
-        cotangent[0, 0, np.arange(3), np.arange(3)] = 1.0
+        cotangent = np.ones(3, dtype=np.float32)
         gradients = {
             path: np.asarray(value.to_numpy() if hasattr(value, "to_numpy") else value)
             for path, value in pullback(cotangent).items()

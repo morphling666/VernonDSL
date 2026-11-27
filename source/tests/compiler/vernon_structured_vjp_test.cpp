@@ -115,7 +115,15 @@ module {
         EXPECT_EQ(capture.getInt(), index);
     }
     EXPECT_FALSE(backward.getArgAttrOfType<IntegerAttr>(2, program::kCaptureForwardValueAttr));
-    EXPECT_EQ(backward.getBody().front().getOperations().size(), 3u);
+    // Each adjoint scales the cotangent by a retained operand; neither recomputes the product.
+    SmallVector<arith::MulFOp> products;
+    backward.walk([&](arith::MulFOp operation) { products.push_back(operation); });
+    ASSERT_EQ(products.size(), 2u);
+    for (arith::MulFOp product : products) {
+        const llvm::SmallDenseSet<Value> operands = {product.getLhs(), product.getRhs()};
+        EXPECT_TRUE(operands.contains(backward.getArgument(2)));
+        EXPECT_TRUE(operands.contains(backward.getArgument(0)) || operands.contains(backward.getArgument(1)));
+    }
 }
 
 TEST_F(VernonStructuredVjpTest, ProgramVjpStopsAtStorageAllocIntrinsics) {
@@ -431,6 +439,15 @@ module {
     ASSERT_EQ(backward.getNumArguments(), 1u);
     EXPECT_EQ(accumulations.front().getLhs(), backward.getArgument(0));
     EXPECT_EQ(accumulations.front().getRhs(), backward.getArgument(0));
+    // The summed Value adjoint moves into the gradient, a Storage of one element, by the Storage copy.
+    auto gradient = dyn_cast<TensorViewType>(backward.getResultTypes().front());
+    ASSERT_TRUE(gradient);
+    EXPECT_TRUE(gradient.getShape().empty());
+    EXPECT_EQ(gradient.getElementType(), accumulations.front().getType());
+    auto copy = backward.getBody().front().getTerminator()->getOperand(0).getDefiningOp<program::ComputeOp>();
+    ASSERT_TRUE(copy);
+    EXPECT_EQ(copy.getCallee(), "vernon.builtin.copy");
+    EXPECT_EQ(copy->getOperand(0), accumulations.front().getResult());
 }
 
 TEST_F(VernonStructuredVjpTest, ProgramVjpScalarizesCanonicalAggregateDerivativeLeaves) {
@@ -473,9 +490,12 @@ module {
     ASSERT_TRUE(succeeded(program::buildProgramVjp(primal, programVjpOptions({0}))));
     auto backward = module->lookupSymbol<func::FuncOp>("backward");
     ASSERT_TRUE(backward);
-    // Shaped Values keep the tensor constructor; the struct payload maps to ABI
-    // leaves. Do not flatten the [2] tensor of Pair into four scalar results.
-    auto derivative = dyn_cast<TensorType>(backward.getResultTypes().front());
+    // The gradient is a Storage of one element of the derivative type. Shaped Values keep the tensor constructor and
+    // the struct payload maps to ABI leaves, so the [2] tensor of Pair does not flatten into four scalar results.
+    auto storage = dyn_cast<TensorViewType>(backward.getResultTypes().front());
+    ASSERT_TRUE(storage);
+    EXPECT_TRUE(storage.getShape().empty());
+    auto derivative = dyn_cast<TensorType>(storage.getElementType());
     ASSERT_TRUE(derivative);
     EXPECT_EQ(llvm::ArrayRef<int64_t>(derivative.getShape()), llvm::ArrayRef<int64_t>({2}));
     auto payload = dyn_cast<TupleType>(derivative.getElementType());
@@ -484,7 +504,7 @@ module {
     for (Type leaf : payload.getTypes())
         EXPECT_EQ(leaf, Float32Type::get(&context));
     unsigned adds = 0;
-    backward.walk([&](IntrinsicOp operation) { adds += operation.getName() == "add"; });
+    backward.walk([&](program::ComputeOp operation) { adds += operation.getCallee() == "vernon.builtin.add"; });
     EXPECT_EQ(adds, 1u);
     EXPECT_TRUE(succeeded(verify(*module)));
     PassManager executable(&context);
@@ -589,23 +609,11 @@ TEST_F(VernonStructuredVjpTest, NoTapeProfileUsesExplicitPrimalArguments) {
     manager.addPass(createVernonLowerGPUAutodiffPass());
     ASSERT_TRUE(succeeded(manager.run(*module)));
     EXPECT_EQ(result->forward.getNumArguments(), forwardArguments);
-    EXPECT_EQ(result->backward.getNumArguments(), backwardArguments + 4);
+    // Only the two gradient resources: a no-Tape backward reads its cotangent as the output it is shaped like.
+    EXPECT_EQ(result->backward.getNumArguments(), backwardArguments + 2);
     EXPECT_EQ(result->backward.getNumResults(), 0u);
     EXPECT_EQ(
         std::distance(result->backward.getOps<ReduceSumOp>().begin(), result->backward.getOps<ReduceSumOp>().end()), 2);
-    unsigned launchMetadata = 0;
-    unsigned physicalGlobalIds = 0;
-    for (unsigned index = backwardArguments + 2; index < result->backward.getNumArguments(); ++index) {
-        if (auto role = result->backward.getArgAttrOfType<StringAttr>(index, "vernon.autodiff_role");
-            role && role.getValue() == "launch_metadata")
-            ++launchMetadata;
-        if (auto builtin = result->backward.getArgAttrOfType<StringAttr>(index, "vernon.builtin");
-            builtin && builtin.getValue() == "global_invocation_id" &&
-            isa<RankedTensorType>(result->backward.getArgument(index).getType()))
-            ++physicalGlobalIds;
-    }
-    EXPECT_EQ(launchMetadata, 1u);
-    EXPECT_EQ(physicalGlobalIds, 1u);
     EXPECT_TRUE(llvm::none_of(result->forward.getArguments(), [&](BlockArgument argument) {
         auto source = result->forward.getArgAttrOfType<StringAttr>(argument.getArgNumber(), "vernon.source_name");
         return source && source.getValue().starts_with("__vernon_ad_");
@@ -706,7 +714,7 @@ module {
     ASSERT_TRUE(succeeded(verify(*module)));
     EXPECT_EQ(result->backward.getNumResults(), 0u);
     unsigned gradientResources = 0;
-    unsigned carriedCotangents = 0;
+    unsigned cotangents = 0;
     for (unsigned index = 0; index < result->backward.getNumArguments(); ++index) {
         auto role = result->backward.getArgAttrOfType<StringAttr>(index, "vernon.autodiff_role");
         auto view = dyn_cast<TensorViewType>(result->backward.getArgument(index).getType());
@@ -715,17 +723,14 @@ module {
         if (role.getValue() == "gradient") {
             ++gradientResources;
             EXPECT_TRUE(view.getShape().empty());
-            EXPECT_FALSE(result->backward.getArgAttr(index, "vernon.autodiff_carrier"));
             EXPECT_EQ(result->backward.getArgAttrOfType<StringAttr>(index, "vernon.autodiff_source").getValue(), "x");
         } else if (role.getValue() == "cotangent") {
-            ++carriedCotangents;
-            EXPECT_EQ(view.getShape(), (ArrayRef<int64_t>{-1, 1}));
-            EXPECT_EQ(result->backward.getArgAttrOfType<StringAttr>(index, "vernon.autodiff_carrier").getValue(),
-                      "invocation_linear");
+            ++cotangents;
+            EXPECT_EQ(view.getShape(), (ArrayRef<int64_t>{1}));
         }
     }
     EXPECT_EQ(gradientResources, 1u);
-    EXPECT_EQ(carriedCotangents, 1u);
+    EXPECT_EQ(cotangents, 1u);
     EXPECT_EQ(
         std::distance(result->backward.getOps<ReduceSumOp>().begin(), result->backward.getOps<ReduceSumOp>().end()), 1);
     for (LoadOp load : result->backward.getOps<LoadOp>())
@@ -734,7 +739,7 @@ module {
                                   cast<BlockArgument>(load.getStorage()).getArgNumber(), "vernon.autodiff_role")
                             : StringAttr{};
             role && role.getValue() == "cotangent")
-            EXPECT_EQ(load.getIndices().size(), 2u);
+            EXPECT_EQ(load.getIndices().size(), 1u);
     for (func::FuncOp function : {result->forward, result->backward}) {
         EXPECT_TRUE(llvm::none_of(function.getArgumentTypes(), containsLogicalAutodiffHandle));
         bool hasLogicalTape = false;

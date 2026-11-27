@@ -31,7 +31,8 @@ if keep:
 
 ## Rules
 
-- **Compute kernels only**, and device-only: a host call raises `TypeError`.
+- **Compute kernels only**, and device-only: a host call raises `TypeError`. A `@func` helper may use them when
+  every entry that calls it is a compute kernel; the rules below apply at each call.
 - **Every invocation of the workgroup reaches a collective operation** (add, min, max, shuffle, both counts). They
   sit in workgroup-uniform control flow, with the same check and diagnostic as `workgroup_barrier()` ("subgroup
   operation is nested under a lane-varying condition"). A subgroup operation under a branch that splits a

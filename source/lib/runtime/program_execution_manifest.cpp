@@ -1478,8 +1478,7 @@ static bool parseProgram(const nlohmann::json &value, Program &program, Diagnost
             !parseTapeCarriers(row["optional_carriers"], plan.optionalCarriers) ||
             plan.requiredCarriers != std::vector<program_plan::TapeCarrier>{program_plan::TapeCarrier::TapeData,
                                                                             program_plan::TapeCarrier::ReplaySegment} ||
-            plan.optionalCarriers != std::vector<program_plan::TapeCarrier>{program_plan::TapeCarrier::LaunchMetadata,
-                                                                            program_plan::TapeCarrier::ReplayStatus})
+            plan.optionalCarriers != std::vector<program_plan::TapeCarrier>{program_plan::TapeCarrier::ReplayStatus})
             return fail(diagnostic, "PROGRAM_ABI_MISMATCH", "parse", path, "invalid typed tape plan");
         uint64_t valueMinimumStride = 0;
         if (!uint64Value(value["values"][plan.value]["minimum_tape_stride_bytes"], valueMinimumStride) ||
@@ -1994,8 +1993,7 @@ static bool parseArtifactSystemImpl(const nlohmann::json &target, const nlohmann
                         return fail(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "parse", endpointPath + "/layout",
                                     "invalid sampler endpoint layout");
                 } else if (!exactObject(layout, {"tag", "view_rank", "element_layout_hash", "minimum_alignment"},
-                                        {"shape", "descriptor", "autodiff_carrier"}, diagnostic,
-                                        endpointPath + "/layout") ||
+                                        {"shape", "descriptor"}, diagnostic, endpointPath + "/layout") ||
                            !layout["tag"].is_string() || layout["tag"] != "buffer" ||
                            !uint32Value(layout["view_rank"], endpoint.viewRank) ||
                            !digestValue(layout["element_layout_hash"]) ||
@@ -2005,12 +2003,6 @@ static bool parseArtifactSystemImpl(const nlohmann::json &target, const nlohmann
                 }
                 endpoint.viewDescriptor =
                     !image && !sampler && (!layout.contains("descriptor") || layout["descriptor"] == true);
-                if (!image && !sampler && layout.contains("autodiff_carrier")) {
-                    if (!layout["autodiff_carrier"].is_string() || layout["autodiff_carrier"] != "invocation_linear")
-                        return fail(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "parse",
-                                    endpointPath + "/layout/autodiff_carrier", "invalid autodiff carrier");
-                    endpoint.autodiffCarrier = layout["autodiff_carrier"].get<std::string>();
-                }
                 if (layout.contains("descriptor") && !layout["descriptor"].is_boolean())
                     return fail(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "parse", endpointPath + "/layout/descriptor",
                                 "invalid descriptor marker");

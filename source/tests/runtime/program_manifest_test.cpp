@@ -786,6 +786,31 @@ TEST(ProgramExecutionManifest, ResolvesCanonicalComputePrograms) {
     vernon::runtime::program::ResolvedProgram inPlaceResolved = std::move(inPlaceResolvedResult).value();
     EXPECT_TRUE(inPlaceResolved.program.abi.publication.targets.empty());
 
+    // The scheduler orders nodes by their edges' accesses, so a `read` edge into a stage that writes the operand
+    // would drop the write's hazards.
+    for (const char *reflectedAccess : {"read_write", "write"}) {
+        nlohmann::json writingReflection = reflection;
+        writingReflection["endpoints"][0]["access"] = reflectedAccess;
+        const std::string writingContract =
+            nlohmann::json{{"operation", "compute"}, {"reflection", writingReflection}}.dump(-1, ' ', false);
+        const std::string writingHash = vernon::runtime::sha256Hex(writingContract.data(), writingContract.size());
+        nlohmann::json writingManifest = manifest;
+        writingManifest["stages"]["scale"]["contract_hash"] = writingHash;
+        nlohmann::json writingSystem = artifactSystem;
+        writingSystem["artifacts"]["scale"]["contract_hash"] = writingHash;
+        writingSystem["artifacts"]["scale"]["reflection"] = writingReflection;
+        auto writingProgram = vernon::runtime::program::parse(writingManifest, diagnostic);
+        ASSERT_TRUE(writingProgram.isOk()) << diagnostic.message;
+        auto writingArtifacts = vernon::runtime::program::parseArtifactSystem(target, blobs, writingSystem, diagnostic);
+        ASSERT_TRUE(writingArtifacts.isOk()) << diagnostic.message;
+        EXPECT_TRUE(
+            vernon::runtime::program::resolve(std::move(writingProgram).value(), writingArtifacts.value(), diagnostic)
+                .isErr())
+            << reflectedAccess;
+        EXPECT_EQ(diagnostic.code, "PROGRAM_BINDING_MISMATCH") << diagnostic.message;
+        EXPECT_EQ(diagnostic.path, "/graphs/0/nodes/0/bindings/0");
+    }
+
     nlohmann::json namedCounts = manifest;
     namedCounts["graphs"][0]["nodes"][0]["operation"]["workgroup_counts"] = "x";
     EXPECT_TRUE(vernon::runtime::program::parse(namedCounts, diagnostic).isErr());

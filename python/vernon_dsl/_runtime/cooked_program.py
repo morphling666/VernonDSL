@@ -34,7 +34,6 @@ class _CookedProgramPullback:
     native: Any
     gradient_groups: tuple[DerivativeGroup, ...]
     cotangent_groups: tuple[DerivativeGroup, ...]
-    carrier_shape: tuple[int, ...]
     context: _InvocationContext
     # A linked pullback's residuals point into the memory of its forward call's inputs, which a later write leaves to
     # the pullback.
@@ -48,7 +47,6 @@ class _CookedProgramPullback:
                     cotangent,
                     self.gradient_groups,
                     self.cotangent_groups,
-                    self.carrier_shape,
                     context,
                     lambda requests: _DispatchBorrowLease(list(requests), context),
                 )
@@ -231,17 +229,10 @@ class CookedProgram:
         )
         if not groups or {group.role for group in groups} != {"gradient", "cotangent"}:
             raise RuntimeError("cooked Program has no validated derivative groups")
-        if grid is None:
-            carrier_shape = ()
-        else:
-            workgroup = tuple(getattr(native, "workgroup_size", (1, 1, 1)))
-            extent = tuple(count * size for count, size in zip(grid, workgroup, strict=True))
-            carrier_shape = () if extent == (1, 1, 1) else tuple(reversed(extent))
         return {}, _CookedProgramPullback(
             native_pullback,
             tuple(group for group in groups if group.role == "gradient"),
             tuple(group for group in groups if group.role == "cotangent"),
-            carrier_shape,
             context,
             preserved,
         )

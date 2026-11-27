@@ -291,21 +291,10 @@ class ProgramNativePullback:
         self._cotangent_groups = tuple(group for group in derivative_groups if group.role == "cotangent")
 
     def __call__(self, cotangents: Any = None) -> dict[str, Any]:
-        return self.apply_with_carrier(cotangents, ())
-
-    def apply_with_carrier(
-        self,
-        cotangents: Any,
-        carrier_shape: tuple[int, ...],
-    ) -> dict[str, Any]:
         with _use_invocation_context(self._context):
-            return self._apply_with_carrier(cotangents, carrier_shape)
+            return self._apply(cotangents)
 
-    def _apply_with_carrier(
-        self,
-        cotangents: Any,
-        carrier_shape: tuple[int, ...],
-    ) -> dict[str, Any]:
+    def _apply(self, cotangents: Any) -> dict[str, Any]:
         paths = tuple(row["path"] for row in self._signature["cotangents"])
         if cotangents is None:
             if len(paths) != 1:
@@ -335,7 +324,6 @@ class ProgramNativePullback:
                 supplied,
                 self._gradient_groups,
                 self._cotangent_groups,
-                carrier_shape,
                 context,
                 lambda requests: _admit_pullback_accesses(requests, context),
             )

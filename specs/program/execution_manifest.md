@@ -1494,7 +1494,7 @@ Cotangents project from forward outputs and gradients project from forward
 inputs. Each `!vernon.ad_tape` Value has exactly one ordered `tape_plans`
 record describing its forward producer, backward consumer, required carriers
 `["tape_data","replay_segment"]`, and optional carriers
-`["launch_metadata","replay_status"]`. The record also contains required
+`["replay_status"]`. The record also contains required
 positive `minimum_tape_stride_bytes`, equal to the tape Value field. Runtime
 uses it as the initial per-lane lower bound and may grow it only through the
 checked overflow/replay contract.

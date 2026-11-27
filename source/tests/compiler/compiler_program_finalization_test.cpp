@@ -468,22 +468,6 @@ TEST(CompilerProgramFinalization, ExpandsLogicalTapeBindingIntoPhysicalCarrierBu
     EXPECT_TRUE(hasParameter(requestBindings, "__vernon_ad_status"));
 }
 
-TEST(CompilerProgramFinalization, AcceptsOnlyDeclaredCotangentInvocationCarrierShape) {
-    llvm::json::Value logical = parse(R"([-1, -1])");
-    llvm::json::Value direct = parse(R"([-1, -1])");
-    llvm::json::Value broadcast = parse(R"([-1, -1, -1])");
-    EXPECT_TRUE(
-        vernon::compiler::compatibleProgramBindingShape("cotangent", "", logical.getAsArray(), direct.getAsArray()));
-    EXPECT_FALSE(
-        vernon::compiler::compatibleProgramBindingShape("cotangent", "", logical.getAsArray(), broadcast.getAsArray()));
-    EXPECT_TRUE(vernon::compiler::compatibleProgramBindingShape("cotangent", "invocation_linear", logical.getAsArray(),
-                                                                broadcast.getAsArray()));
-    EXPECT_FALSE(vernon::compiler::compatibleProgramBindingShape("gradient", "invocation_linear", logical.getAsArray(),
-                                                                 broadcast.getAsArray()));
-    EXPECT_FALSE(vernon::compiler::compatibleProgramBindingShape("primal", "invocation_linear", logical.getAsArray(),
-                                                                 broadcast.getAsArray()));
-}
-
 TEST(CompilerProgramFinalization, ResolvesRootValueLeafWithoutSyntheticPath) {
     llvm::json::Value layout = parse(R"({
   "leaves": [

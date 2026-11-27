@@ -39,7 +39,6 @@ struct LinkedDispatch {
     std::vector<Extent> gridElements;
     // Their slots are linked slots.
     std::vector<std::pair<uint32_t, uint32_t>> unitGridSlots;
-    std::vector<InvocationExtent> invocationExtents;
     TapeUse tape;
     uint64_t resultsSize{};
     // Their slots are linked slots.
@@ -76,8 +75,6 @@ struct LinkedSchedule {
     std::vector<std::vector<VernonScheduleField>> extentFields;
     std::vector<Transient> transients;
     std::vector<VernonScheduleField> transientFields;
-    std::vector<uint8_t> constants;
-    std::vector<ConstantAddress> constantAddresses;
     uint64_t recordSize{};
     std::vector<uint8_t> recordTemplate;
     bool callerGrid{};

@@ -134,9 +134,6 @@ struct PassOffsets {
     // Empty, or per parameter whether the call zeroes the buffer range its argument names before its first pass: a
     // residual Storage the Program owns, which the caller allocates and the pass reads from its argument.
     std::vector<uint8_t> zeroed;
-    // Empty, or per parameter the grid of the forward dispatch whose autodiff tape launch metadata the parameter reads
-    // (its three uint32_t workgroup counts, passed as a host Tensor); such a parameter has the offset UINT64_MAX.
-    std::vector<std::optional<ComputeGrid>> launches;
     uint64_t renderPass{UINT64_MAX};
     uint64_t draw{UINT64_MAX};
     uint64_t dynamic{UINT64_MAX};
@@ -162,13 +159,15 @@ struct DispatchTape {
     bool present() const { return tapeOffset != UINT64_MAX; }
 };
 
-// After a CPU dispatch with a results frame, `size` bytes from `frameOffset` of the frame go to `bufferOffset` of the
-// buffer whose address is the record's 8 bytes at `addressOffset`.
+// After a CPU dispatch with a results frame, the `dtype` (f32 or f64) scalars of `size` bytes from `frameOffset` of
+// the frame add to those at `bufferOffset` of the buffer whose address is the record's 8 bytes at `addressOffset`: a
+// kernel's gradient result accumulates into its gradient Storage as a GPU kernel's reduction does.
 struct ResultCommit {
     uint64_t addressOffset{};
     uint64_t frameOffset{};
     uint64_t bufferOffset{};
     uint64_t size{};
+    uint32_t dtype{};
 };
 
 // A range of a CPU results frame that is a gradient: each lane writes a frame of its own, and the range is the sum of

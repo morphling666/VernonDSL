@@ -41,6 +41,7 @@ option(VERNON_ENABLE_PYTHON_BINDINGS "Build the nanobind Python module" ON)
 option(VERNON_BUILD_BENCHMARKS "Configure opt-in Vernon benchmarks" OFF)
 option(VERNON_INSTALL_GIT_HOOK "Install the staged-file formatting hook" ON)
 option(VERNON_ENABLE_SANITIZERS "Build Vernon targets with AddressSanitizer" OFF)
+option(VERNON_ENABLE_FUZZER "Build libFuzzer targets (needs a compiler with -fsanitize=fuzzer)" OFF)
 
 # Every native artifact in a wheel is installed into vernon_dsl. Make that layout relocatable by default instead of
 # configuring each target separately.

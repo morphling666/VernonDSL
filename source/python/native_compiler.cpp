@@ -123,6 +123,7 @@ void bindNativeCompiler(nb::module_ &module) {
                nb::arg("rank"), nb::arg("leaf_dtypes"));
     module.def("_specialize_kernel_constants", &specializeKernelHostConstants, nb::arg("module"), nb::arg("entry"),
                nb::arg("names"), nb::arg("values"));
+    module.def("_overwritten_storage_arguments", &overwrittenStorageArguments, nb::arg("module"), nb::arg("entry"));
     nb::class_<Compiler>(module, "Compiler")
         .def(nb::init<>())
         .def("verify_program_result", &verifyProgramResult, nb::arg("mlir"))
@@ -319,7 +320,7 @@ void bindNativeCompiler(nb::module_ &module) {
              nb::rv_policy::reference_internal);
     nb::class_<PythonPullback>(module, "Pullback")
         .def("apply_grouped", &PythonPullback::applyGrouped, nb::arg("cotangent").none(), nb::arg("gradient_groups"),
-             nb::arg("cotangent_groups"), nb::arg("carrier_shape"), nb::arg("context"), nb::arg("admit"))
+             nb::arg("cotangent_groups"), nb::arg("context"), nb::arg("admit"))
         .def_prop_ro("logical_residual_bytes", &PythonPullback::logicalResidualBytes)
         .def_prop_ro("resident_bytes", &PythonPullback::residentBytes)
         .def_prop_ro("allocated_bytes", &PythonPullback::allocatedBytes)

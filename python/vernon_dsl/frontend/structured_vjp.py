@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from functools import lru_cache
+from importlib import import_module
 from types import MappingProxyType
 from typing import Any
 
@@ -33,6 +35,13 @@ class StructuredVjpBuild:
     cost_components: Mapping[str, int]
     selected_policy: str
     whole_dispatch_retention_permitted: bool
+
+
+@lru_cache(maxsize=256)
+def overwritten_storage_arguments(mlir: str, entry: str) -> frozenset[str]:
+    """The entry's TensorView arguments of which one invocation may store an element over an earlier write of its
+    own; a VJP consumes their output cotangents, on a copy."""
+    return frozenset(import_module("vernon_dsl._native")._overwritten_storage_arguments(mlir, entry))
 
 
 def _validate_nonoverlapping_paths(paths: tuple[str, ...], role: str) -> None:
@@ -171,6 +180,7 @@ def build_structured_vjp(
         str(transformed.selected_policy),
         bool(transformed.whole_dispatch_retention_permitted),
         frontend.entry_workgroup_size or (1, 1, 1),
+        overwritten_storage_arguments(frontend.mlir, entry.symbol),
     )
     profiles = MappingProxyType(dict(transformed.profiles(plan.identity)))
     storage_kinds = {

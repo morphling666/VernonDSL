@@ -1,6 +1,7 @@
 #include "mlir/Dialect/Vernon/Transforms/VernonValidation.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonAttributeAbi.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonGlobalIdIndexProof.h"
+#include "mlir/Dialect/Vernon/Transforms/VernonInlineHelpers.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonLowerAccumulation.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -9,6 +10,8 @@
 #include "mlir/Dialect/Vernon/IR/VernonAttrs.h"
 #include "mlir/Dialect/Vernon/IR/VernonValueAbi.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Diagnostics.h"
+#include "mlir/Interfaces/LoopLikeInterface.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/ScopeExit.h"
@@ -18,8 +21,7 @@
 #include <optional>
 #include <set>
 #include <string>
-#include <tuple>
-#include <vector>
+#include <utility>
 
 namespace mlir::vernon {
 namespace {
@@ -104,7 +106,52 @@ private:
         return std::nullopt;
     }
 
+    // Which of an scf.for's carried values every invocation holds alike in each iteration.
+    std::optional<SmallVector<bool>> carriedUniformity(scf::ForOp loop, const DenseMap<Value, bool> &outer) {
+        if (outer.empty())
+            if (const auto known = forLoops.find(loop); known != forLoops.end())
+                return known->second;
+        if (!inProgress.insert(loop).second)
+            return std::nullopt;
+        std::optional<SmallVector<bool>> uniformity = computeCarriedUniformity(loop, outer);
+        inProgress.erase(loop);
+        if (outer.empty())
+            forLoops[loop] = uniformity;
+        return uniformity;
+    }
+
+    std::optional<SmallVector<bool>> computeCarriedUniformity(scf::ForOp loop, const DenseMap<Value, bool> &outer) {
+        auto yield = cast<scf::YieldOp>(loop.getBody()->getTerminator());
+        SmallVector<bool> carried;
+        carried.reserve(loop.getInitArgs().size());
+        DenseMap<Value, bool> outerKnown;
+        DenseMap<Value, bool> &initialKnown = outer.empty() ? unassumed : outerKnown;
+        for (Value initial : loop.getInitArgs())
+            carried.push_back(isUniform(initial, outer, initialKnown));
+        // Each iteration only clears flags, so the fixpoint is reached within count + 1 iterations.
+        for (size_t iteration = 0; iteration <= carried.size(); ++iteration) {
+            DenseMap<Value, bool> assumptions = outer;
+            for (auto [argument, uniform] : llvm::zip_equal(loop.getRegionIterArgs(), carried))
+                assumptions[argument] = uniform;
+            SmallVector<bool> next;
+            next.reserve(carried.size());
+            DenseMap<Value, bool> bodyKnown;
+            for (auto [previous, value] : llvm::zip_equal(carried, yield.getOperands()))
+                next.push_back(previous && isUniform(value, assumptions, bodyKnown));
+            if (next == carried)
+                return carried;
+            carried = std::move(next);
+        }
+        return std::nullopt;
+    }
+
+    bool hasUniformBounds(scf::ForOp loop, const DenseMap<Value, bool> &assumptions, DenseMap<Value, bool> &known) {
+        return isUniform(loop.getLowerBound(), assumptions, known) &&
+               isUniform(loop.getUpperBound(), assumptions, known) && isUniform(loop.getStep(), assumptions, known);
+    }
+
     DenseMap<Operation *, std::optional<LoopUniformity>> loops;
+    DenseMap<Operation *, std::optional<SmallVector<bool>>> forLoops;
     DenseSet<Operation *> inProgress;
     // Results without assumptions. Every other query keeps its results only while its assumptions hold.
     DenseMap<Value, bool> unassumed;
@@ -150,9 +197,10 @@ private:
             }
             if (auto forOp = dyn_cast_or_null<scf::ForOp>(argument.getOwner()->getParentOp())) {
                 if (argument == forOp.getInductionVar())
-                    return isUniform(forOp.getLowerBound(), assumptions, known) &&
-                           isUniform(forOp.getUpperBound(), assumptions, known) &&
-                           isUniform(forOp.getStep(), assumptions, known);
+                    return hasUniformBounds(forOp, assumptions, known);
+                const std::optional<SmallVector<bool>> carried = carriedUniformity(forOp, assumptions);
+                const unsigned index = argument.getArgNumber() - forOp.getNumInductionVars();
+                return carried && index < carried->size() && (*carried)[index];
             }
             if (auto whileOp = dyn_cast_or_null<scf::WhileOp>(argument.getOwner()->getParentOp())) {
                 const std::optional<LoopUniformity> uniformity = loopUniformity(whileOp, assumptions);
@@ -167,10 +215,10 @@ private:
         Operation *definition = value.getDefiningOp();
         if (isa_and_nonnull<WorkgroupUniformOp>(definition))
             return true;
-        if (auto call = dyn_cast_or_null<func::CallOp>(definition))
-            return isUniformCallResult(call, cast<OpResult>(value).getResultNumber(), assumptions, known);
-        // A subgroup result is alike within one subgroup only, and a workgroup may hold several.
-        if (!definition || isa<LoadOp, PhysicalLoadOp, SubgroupLaneOp>(definition) || isSubgroupCollective(definition))
+        // A subgroup result is alike within one subgroup only, and a workgroup may hold several. Entries are judged
+        // with their helpers inlined, so a call left behind is unknown.
+        if (!definition || isa<LoadOp, PhysicalLoadOp, SubgroupLaneOp, func::CallOp>(definition) ||
+            isSubgroupCollective(definition))
             return false;
         if (auto result = dyn_cast<OpResult>(value)) {
             if (auto ifOp = dyn_cast<scf::IfOp>(definition)) {
@@ -183,45 +231,21 @@ private:
                 return isUniform(ifOp.getCondition(), assumptions, known) && isUniform(thenValue, assumptions, known) &&
                        isUniform(elseValue, assumptions, known);
             }
+            // A loop's result is alike only when every invocation also leaves the loop on the same iteration.
+            if (auto forOp = dyn_cast<scf::ForOp>(definition)) {
+                const std::optional<SmallVector<bool>> carried = carriedUniformity(forOp, assumptions);
+                return carried && (*carried)[result.getResultNumber()] && hasUniformBounds(forOp, assumptions, known);
+            }
+            if (auto whileOp = dyn_cast<scf::WhileOp>(definition)) {
+                const std::optional<LoopUniformity> uniformity = loopUniformity(whileOp, assumptions);
+                return uniformity && uniformity->condition && uniformity->after[result.getResultNumber()];
+            }
         }
         if (definition->getNumRegions())
             return false;
         return llvm::all_of(definition->getOperands(),
                             [&](Value operand) { return isUniform(operand, assumptions, known); });
     }
-
-    // Validation runs before helpers are inlined, so a helper's result is judged inside the helper, with its
-    // parameters as uniform as the call's operands. Recursion is only rejected by inlining, after validation, so a
-    // helper reached again while it is judged is lane-varying.
-    bool isUniformCallResult(func::CallOp call, unsigned index, const DenseMap<Value, bool> &assumptions,
-                             DenseMap<Value, bool> &known) {
-        auto callee = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(call, call.getCalleeAttr());
-        if (!callee || callee.isExternal() || !callee.getBody().hasOneBlock())
-            return false;
-        auto returned = dyn_cast<func::ReturnOp>(callee.front().getTerminator());
-        if (!returned || index >= returned.getNumOperands())
-            return false;
-        std::vector<bool> operandsUniform;
-        operandsUniform.reserve(call.getNumOperands());
-        for (Value operand : call.getOperands())
-            operandsUniform.push_back(isUniform(operand, assumptions, known));
-        auto key = std::make_tuple(callee.getOperation(), index, std::move(operandsUniform));
-        if (const auto cached = helperResults.find(key); cached != helperResults.end())
-            return cached->second;
-        if (!helpersInProgress.insert(callee).second)
-            return false;
-        DenseMap<Value, bool> parameters;
-        for (auto [parameter, uniform] : llvm::zip_equal(callee.getArguments(), std::get<2>(key)))
-            parameters[parameter] = uniform;
-        DenseMap<Value, bool> calleeKnown;
-        const bool uniform = isUniform(returned.getOperand(index), parameters, calleeKnown);
-        helpersInProgress.erase(callee);
-        helperResults.emplace(std::move(key), uniform);
-        return uniform;
-    }
-    DenseSet<Operation *> helpersInProgress;
-    // A helper result's uniformity depends only on its parameters' uniformity, so call sites share it.
-    std::map<std::tuple<Operation *, unsigned, std::vector<bool>>, bool> helperResults;
 };
 
 LogicalResult verifyUniformControl(Operation *anchor, WorkgroupUniformityAnalysis &analysis) {
@@ -271,12 +295,29 @@ Operation *ancestorInBlock(Operation *operation, Block *block) {
     return operation;
 }
 
+// Sibling branches never both run on one path, unless a loop around the branch runs it again and an iteration takes
+// each.
+bool exclusiveBranches(Operation *branch) {
+    if (!isa<scf::IfOp, scf::IndexSwitchOp>(branch))
+        return false;
+    for (Operation *parent = branch->getParentOp(); parent && !isa<func::FuncOp>(parent);
+         parent = parent->getParentOp())
+        if (isa<LoopLikeOpInterface>(parent))
+            return false;
+    return true;
+}
+
+// Whether `first` runs before `second` on every path that runs both; nullopt when their placement leaves the order
+// open, as across a loop's regions or in branches a loop repeats.
 std::optional<bool> structuredBefore(Operation *first, Operation *second) {
     for (Block *block = first->getBlock(); block;) {
         Operation *firstAnchor = ancestorInBlock(first, block);
         Operation *secondAnchor = ancestorInBlock(second, block);
         if (firstAnchor && secondAnchor && firstAnchor != secondAnchor)
             return firstAnchor->isBeforeInBlock(secondAnchor);
+        if (firstAnchor && firstAnchor == secondAnchor && firstAnchor != first && firstAnchor != second &&
+            exclusiveBranches(firstAnchor))
+            return false;
         Operation *parent = block->getParentOp();
         block = parent ? parent->getBlock() : nullptr;
     }
@@ -398,6 +439,9 @@ public:
                           })));
         function->setAttr(kDispatchContractAttrName, DictionaryAttr::get(function.getContext(), contract));
 
+        // A lone invocation reads only its own writes or other workgroups' ones, as without a barrier.
+        if (unitWorkgroup)
+            return success();
         for (const DeviceMemoryEffect &writer : effects) {
             if (!writer.writes)
                 continue;
@@ -409,18 +453,24 @@ public:
                 // workgroup barriers alone, the read must be the writer's own element.
                 bool separated = false;
                 bool storageOrdered = false;
+                Operation *separatingBarrier = nullptr;
                 for (BarrierOp barrier : barriers) {
                     Operation *barrierOperation = barrier.getOperation();
                     std::optional<bool> writeBeforeBarrier = structuredBefore(writer.operation, barrierOperation);
                     std::optional<bool> barrierBeforeRead = structuredBefore(barrierOperation, reader.operation);
                     if ((writeBeforeBarrier && !*writeBeforeBarrier) || (barrierBeforeRead && !*barrierBeforeRead))
                         continue;
-                    if (!writeBeforeBarrier || !barrierBeforeRead)
-                        return reader.operation->emitError(
+                    if (!writeBeforeBarrier || !barrierBeforeRead) {
+                        InFlightDiagnostic diagnostic = reader.operation->emitError(
                             "device TensorView communication around a barrier has unsupported structured placement; "
                             "split this communication into a multi-kernel graph");
+                        diagnostic.attachNote(writer.operation->getLoc()) << "the write";
+                        diagnostic.attachNote(barrierOperation->getLoc()) << "the barrier";
+                        return diagnostic;
+                    }
                     separated = true;
                     storageOrdered |= barrier.getScope() == "device";
+                    separatingBarrier = barrierOperation;
                 }
                 if (!separated || storageOrdered || writer.singleInvocationConstrained)
                     continue;
@@ -440,10 +490,13 @@ public:
                     readTuple = std::move(normalizedRead);
                 if (writer.ownershipProof && readTuple && writer.ownershipProof->normalizedIndices == *readTuple)
                     continue;
-                return reader.operation->emitError(
+                InFlightDiagnostic diagnostic = reader.operation->emitError(
                     "device TensorView write followed by a workgroup barrier and a cross-lane or unproven read; "
                     "a storage_barrier() makes the workgroup's device writes visible to its lanes, and other "
                     "workgroups' writes need a multi-kernel graph");
+                diagnostic.attachNote(writer.operation->getLoc()) << "the write";
+                diagnostic.attachNote(separatingBarrier->getLoc()) << "the barrier";
+                return diagnostic;
             }
         }
         return success();
@@ -816,13 +869,41 @@ struct VernonValidatePass : public PassWrapper<VernonValidatePass, OperationPass
                                   /*isResult=*/true);
         }
 
-        for (func::FuncOp function : module.getOps<func::FuncOp>()) {
+        module.walk([&](Operation *operation) {
+            if (operation->hasAttr("physical_index")) {
+                operation->emitError("retired 'physical_index' attribute is not part of the Vernon IR contract");
+                invalid = true;
+            }
+            if (isa<PhysicalLoadOp, PhysicalStoreOp, PhysicalAtomicOp>(operation)) {
+                operation->emitError("physical TensorView operations are reserved for internal lowering");
+                invalid = true;
+            }
+        });
+
+        // Synchronization, uniform control, and memory phases depend on the entry a helper runs in, so they are
+        // judged on a copy with every helper inlined. A helper no entry calls never runs.
+        OwningOpRef<ModuleOp> inlined;
+        ModuleOp execution = module;
+        if (module.walk([](func::CallOp) { return WalkResult::interrupt(); }).wasInterrupted()) {
+            inlined = cast<ModuleOp>(module->clone());
+            execution = *inlined;
+        }
+        // A helper called from several sites reports the same diagnostic from each inlined copy.
+        std::set<std::pair<const void *, std::string>> reported;
+        ScopedDiagnosticHandler deduplicate(module.getContext(), [&](Diagnostic &diagnostic) {
+            return success(inlined &&
+                           !reported.emplace(diagnostic.getLocation().getAsOpaquePointer(), diagnostic.str()).second);
+        });
+        if (inlined && failed(inlineVernonHelpers(execution)))
+            return signalPassFailure();
+
+        for (func::FuncOp function : execution.getOps<func::FuncOp>()) {
             if (!function->hasAttr(kEntryAttrName))
                 continue;
             auto stage = function->getAttrOfType<StringAttr>(kStageAttrName);
             if (!stage || stage.getValue() != "compute")
                 continue;
-            const WorkgroupStorageUse storage = measureWorkgroupStorage(function, module, kMaxWorkgroupStorageLimit);
+            const WorkgroupStorageUse storage = measureWorkgroupStorage(function, execution, kMaxWorkgroupStorageLimit);
             for (Operation *allocation : storage.unplanned)
                 allocation->emitError("workgroup allocation has an invalid physical storage plan");
             for (Operation *allocation : storage.overLimit)
@@ -832,18 +913,17 @@ struct VernonValidatePass : public PassWrapper<VernonValidatePass, OperationPass
             KernelMemoryPhaseAnalysis memoryPhases;
             if (failed(memoryPhases.verify(function)))
                 invalid = true;
+            if (inlined) {
+                auto original = module.lookupSymbol<func::FuncOp>(function.getSymName());
+                if (Attribute contract = function->getAttr(kDispatchContractAttrName))
+                    original->setAttr(kDispatchContractAttrName, contract);
+                else
+                    original->removeAttr(kDispatchContractAttrName);
+            }
         }
 
         WorkgroupUniformityAnalysis uniformity;
-        getOperation().walk([&](Operation *operation) {
-            if (operation->hasAttr("physical_index")) {
-                operation->emitError("retired 'physical_index' attribute is not part of the Vernon IR contract");
-                invalid = true;
-            }
-            if (isa<PhysicalLoadOp, PhysicalStoreOp, PhysicalAtomicOp>(operation)) {
-                operation->emitError("physical TensorView operations are reserved for internal lowering");
-                invalid = true;
-            }
+        execution.walk([&](Operation *operation) {
             bool workgroupStorage = isa<WorkgroupAllocOp>(operation);
             if (isa<LoadOp, StoreOp>(operation)) {
                 auto view = dyn_cast<TensorViewType>(operation->getOperand(isa<StoreOp>(operation) ? 1 : 0).getType());
@@ -854,11 +934,9 @@ struct VernonValidatePass : public PassWrapper<VernonValidatePass, OperationPass
             if (!workgroupStorage && !subgroup && !isa<AtomicOp, BarrierOp, ReduceSumOp, ScatterAddOp>(operation))
                 return;
             func::FuncOp function = operation->getParentOfType<func::FuncOp>();
-            // A helper reaches workgroup storage only through a parameter, which a compute entry's allocation binds,
-            // so its loads and stores need no entry of their own.
-            if (isa<LoadOp, StoreOp>(operation) && function && !function->hasAttr(kEntryAttrName))
+            if (!function || !function->hasAttr(kEntryAttrName))
                 return;
-            auto stage = function ? function->getAttrOfType<StringAttr>(kStageAttrName) : nullptr;
+            auto stage = function->getAttrOfType<StringAttr>(kStageAttrName);
             if (!stage || stage.getValue() != "compute") {
                 operation->emitError(subgroup ? "subgroup operations require a compute entry"
                                               : "workgroup storage, atomics, barriers, and accumulation require a "

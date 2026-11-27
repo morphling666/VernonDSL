@@ -567,6 +567,8 @@ TEST_F(VernonAutodiffRulesTest, RegistryMatchesFrontendPureRuleInventoryAndPrima
         {"vernon.intrinsic.cross", {Requirement::operand(0), Requirement::operand(1)}},
         {"vernon.intrinsic.dot", {Requirement::operand(0), Requirement::operand(1)}},
         {"vernon.intrinsic.matmul", {Requirement::operand(0), Requirement::operand(1)}},
+        {"vernon.intrinsic.max", {Requirement::operand(0), Requirement::operand(1)}},
+        {"vernon.intrinsic.min", {Requirement::operand(0), Requirement::operand(1)}},
         {"vernon.intrinsic.normalize", {Requirement::operand(0)}},
         {"vernon.intrinsic.reflect", {Requirement::operand(0), Requirement::operand(1)}},
     };

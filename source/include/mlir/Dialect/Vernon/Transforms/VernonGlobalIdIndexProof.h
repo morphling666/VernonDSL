@@ -10,6 +10,7 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <utility>
 
 namespace mlir::vernon {
 
@@ -22,6 +23,9 @@ enum class IndexOwnershipDomain {
 struct GlobalIdAffineIndex {
     std::array<int64_t, 3> coefficients{};
     int64_t constant{};
+    // Launch-uniform values with their nonzero coefficients, sorted by value: every invocation of a launch adds the
+    // same amount, so they shift the index without deciding injectivity, and two indices agree only with equal terms.
+    SmallVector<std::pair<Value, int64_t>, 1> uniformTerms;
     unsigned dimension{};
     bool scalarGlobalId{};
     IndexOwnershipDomain domain{IndexOwnershipDomain::Invocation};

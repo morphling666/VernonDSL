@@ -186,6 +186,11 @@ FailureOr<VernonAutodiffAnalysisResult> analyzeAutodiffFunction(func::FuncOp fun
                                                                 ArrayRef<StringRef> outputPaths,
                                                                 const VernonAutodiffRuleRegistry &registry);
 
+/// The entry arguments, by number, whose element one invocation may store over an earlier write of its own. Such an
+/// argument's output cotangent is consumed by its last store, so a VJP binds it writable, on a copy. A false positive
+/// costs only that copy.
+SmallVector<unsigned> getOverwrittenStorageArguments(func::FuncOp function);
+
 bool isDifferentiableAutodiffLeaf(Type scalarType, StringRef logicalDtype = {});
 AutodiffEffectKind classifyAutodiffEffect(Operation *operation);
 StringRef stringifyAutodiffEffect(AutodiffEffectKind effect);

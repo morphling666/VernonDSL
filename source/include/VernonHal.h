@@ -43,15 +43,28 @@ typedef enum VernonHalStatus {
 /*
  * VALIDATION checks native errors around every operation that can raise one and fails that operation, at the cost of a
  * driver round trip per check; it implies LABELS. Without it a native error fails the next submission waited for.
- * LABELS sends debug groups and markers to the native API, for capture tools. OPENGL_OWNS_DEBUG_OUTPUT lets the device
- * install the context's KHR_debug callback, which then receives every error of the context, including the host's.
- * FORCE_SOFTWARE selects a software adapter where the backend has one.
+ * On Vulkan and DirectX 12 it also enables the API's validation layer where one is installed (Khronos validation with
+ * synchronization validation, the D3D12 debug layer): a message of warning severity or above fails the next
+ * submission or wait of the device, and one raised while the device is destroyed, which no operation can return, is
+ * written to stderr and aborts the process. REQUIRE_VALIDATION_LAYER makes Vulkan and DirectX 12 device creation fail
+ * where VALIDATION finds no layer to enable; the other backends have no layer and ignore it. GPU_ASSISTED_VALIDATION
+ * adds the layer's shader instrumentation (Vulkan GPU-AV, D3D12 GPU-based validation), which finds out-of-bounds and
+ * uninitialized descriptor accesses at a large cost in speed; both need VALIDATION. LABELS sends debug groups and
+ * markers to the native API, for capture tools. OPENGL_OWNS_DEBUG_OUTPUT lets the device install the context's
+ * KHR_debug callback, which then receives every error of the context, including the host's. FORCE_SOFTWARE selects a
+ * software adapter where the backend has one.
+ *
+ * The environment variable VERNON_HAL_VALIDATION adds flags to every device the process creates. It is a
+ * comma-separated list: `1` adds VALIDATION, `require` adds VALIDATION and REQUIRE_VALIDATION_LAYER, and `gpu` adds
+ * VALIDATION and GPU_ASSISTED_VALIDATION; `0` or an empty value adds none.
  */
 typedef enum VernonHalDeviceFlagBits {
     VERNON_HAL_DEVICE_VALIDATION = 1u << 0,
     VERNON_HAL_DEVICE_LABELS = 1u << 1,
     VERNON_HAL_DEVICE_OPENGL_OWNS_DEBUG_OUTPUT = 1u << 2,
-    VERNON_HAL_DEVICE_FORCE_SOFTWARE = 1u << 3
+    VERNON_HAL_DEVICE_FORCE_SOFTWARE = 1u << 3,
+    VERNON_HAL_DEVICE_REQUIRE_VALIDATION_LAYER = 1u << 4,
+    VERNON_HAL_DEVICE_GPU_ASSISTED_VALIDATION = 1u << 5
 } VernonHalDeviceFlagBits;
 
 typedef struct VernonHalDeviceDescriptor {

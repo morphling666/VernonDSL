@@ -116,6 +116,23 @@ std::pair<std::string, std::string> buildProgramBuiltin(const std::string &opera
     return {entry, module};
 }
 
+std::vector<std::string> overwrittenStorageArguments(const std::string &moduleText, const std::string &entry) {
+    VernonPythonOverwrittenStorage *result =
+        vernonCompilerFindOverwrittenStorage({moduleText.data(), moduleText.size()}, {entry.data(), entry.size()});
+    if (!result)
+        throw std::bad_alloc();
+    const VernonPythonOverwrittenStorageView view = vernonCompilerGetOverwrittenStorageView(result);
+    std::vector<std::string> arguments;
+    for (size_t index = 0; index < view.argument_count; ++index)
+        arguments.push_back(nativeStringView(view.arguments[index]));
+    const std::string diagnostics = nativeStringView(view.diagnostics);
+    const VernonStatus status = view.status;
+    vernonCompilerDestroyOverwrittenStorage(result);
+    if (status != VERNON_STATUS_OK)
+        throw std::invalid_argument(diagnostics.empty() ? "overwritten Storage analysis failed" : diagnostics);
+    return arguments;
+}
+
 std::string specializeKernelHostConstants(const std::string &moduleText, const std::string &entry,
                                           const std::vector<std::string> &names, const nb::list &values) {
     if (names.size() != values.size())

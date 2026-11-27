@@ -26,9 +26,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <memory>
 #include <new>
 #include <string>
+#include <string_view>
 
 namespace {
 
@@ -59,6 +61,29 @@ template <typename Body> VernonHalStatus boundary(Body &&body) noexcept {
     }
 }
 
+// The flags VERNON_HAL_VALIDATION adds to every device; read at each creation, so a process may set it at any time.
+// An unknown word still adds VALIDATION, so a misspelled setting checks more rather than less.
+uint32_t environmentFlags() {
+    const char *value = std::getenv("VERNON_HAL_VALIDATION");
+    if (!value)
+        return 0;
+    uint32_t flags = 0;
+    std::string_view rest(value);
+    while (!rest.empty()) {
+        const size_t comma = rest.find(',');
+        const std::string_view word = rest.substr(0, comma);
+        rest = comma == std::string_view::npos ? std::string_view() : rest.substr(comma + 1);
+        if (word.empty() || word == "0")
+            continue;
+        flags |= VERNON_HAL_DEVICE_VALIDATION;
+        if (word == "require")
+            flags |= VERNON_HAL_DEVICE_REQUIRE_VALIDATION_LAYER;
+        else if (word == "gpu")
+            flags |= VERNON_HAL_DEVICE_GPU_ASSISTED_VALIDATION;
+    }
+    return flags;
+}
+
 std::string runtimeError(const VernonRuntimeContext *context, const char *what) {
     std::string message = what;
     const VernonStringView detail = vernonRuntimeGetLastError(context);
@@ -77,7 +102,7 @@ VernonHalStatus createVulkanDevice(const VernonHalDeviceDescriptor &descriptor, 
     {
         std::lock_guard<std::mutex> guard(state->mutex);
         std::string error;
-        if (!state->initialize(descriptor.device_index, error))
+        if (!state->initialize(descriptor.device_index, descriptor.flags, error))
             return report(VERNON_HAL_UNSUPPORTED, "cannot create the device: " + error);
     }
     device.resources = vernon::hal::createVulkanResources(state);
@@ -226,13 +251,20 @@ extern "C" {
 
 VernonStringView vernonHalGetLastError(void) { return VernonStringView{lastError.data(), lastError.size()}; }
 
-VernonHalStatus vernonHalCreateDevice(const VernonHalDeviceDescriptor *descriptor, VernonHalDevice **output) {
+VernonHalStatus vernonHalCreateDevice(const VernonHalDeviceDescriptor *requested, VernonHalDevice **output) {
     return boundary([&] {
         if (!output)
             return invalid("the device has no output");
         *output = nullptr;
-        if (!descriptor || descriptor->struct_size < sizeof(*descriptor))
+        if (!requested || requested->struct_size < sizeof(*requested))
             return invalid("the device descriptor is invalid");
+        VernonHalDeviceDescriptor effective = *requested;
+        effective.flags |= environmentFlags();
+        const VernonHalDeviceDescriptor *descriptor = &effective;
+        if ((descriptor->flags &
+             (VERNON_HAL_DEVICE_REQUIRE_VALIDATION_LAYER | VERNON_HAL_DEVICE_GPU_ASSISTED_VALIDATION)) &&
+            !(descriptor->flags & VERNON_HAL_DEVICE_VALIDATION))
+            return invalid("REQUIRE_VALIDATION_LAYER and GPU_ASSISTED_VALIDATION need VALIDATION");
         auto device = std::make_unique<VernonHalDevice>();
         device->backend = descriptor->backend;
         if (descriptor->backend == VERNON_RUNTIME_CPU) {

@@ -22,6 +22,7 @@ struct Driver {
     bool available{};
     PFN_vkGetInstanceProcAddr getInstanceProcAddr{};
     PFN_vkEnumerateInstanceExtensionProperties enumerateInstanceExtensionProperties{};
+    PFN_vkEnumerateInstanceLayerProperties enumerateInstanceLayerProperties{};
     PFN_vkCreateInstance createInstance{};
     PFN_vkDestroyInstance destroyInstance{};
     PFN_vkEnumeratePhysicalDevices enumeratePhysicalDevices{};

@@ -35,10 +35,19 @@ module attributes {vernon.compiler_contract_version = 1 : i64, vernon.program_ve
 
 // -----
 
+// A helper is judged in the stage of the entry that calls it.
 module attributes {vernon.compiler_contract_version = 1 : i64, vernon.program_version = 2 : i64} {
   func.func @helper(%value: f32) -> f32 {
     // expected-error @+1 {{subgroup operations require a compute entry}}
     %sum = "vernon.subgroup_reduce"(%value) {kind = "add"} : (f32) -> f32
+    return %sum : f32
+  }
+
+  func.func @fragment_main(%value: f32 {vernon.interface = "input", vernon.location = 0 : i64})
+      -> (f32 {vernon.interface = "output", vernon.location = 0 : i64}) attributes {
+        vernon.entry, vernon.stage = "fragment"
+      } {
+    %sum = func.call @helper(%value) : (f32) -> f32
     return %sum : f32
   }
 }
@@ -117,9 +126,36 @@ module attributes {vernon.compiler_contract_version = 1 : i64, vernon.program_ve
 
 // -----
 
-// A recursive helper's result is lane-varying even from uniform operands.
+// A helper's barrier is under every condition its call is under.
+module attributes {vernon.compiler_contract_version = 1 : i64, vernon.program_version = 2 : i64} {
+  func.func @synchronize() {
+    // expected-error @+1 {{workgroup barrier is nested under a lane-varying condition}}
+    "vernon.barrier"() {ordering = "acquire_release", scope = "workgroup"} : () -> ()
+    return
+  }
+
+  func.func @helper_barrier_under_lane(
+      %lane: tensor<3xi32> {vernon.interface = "input", vernon.builtin = "local_invocation_id"}) attributes {
+        vernon.entry, vernon.stage = "compute", vernon.workgroup_size = array<i32: 64, 1, 1>
+      } {
+    %zero = arith.constant 0 : index
+    %four = arith.constant 4 : i32
+    %lane_x = tensor.extract %lane[%zero] : tensor<3xi32>
+    %low = arith.cmpi ult, %lane_x, %four : i32
+    func.call @synchronize() : () -> ()
+    scf.if %low {
+      func.call @synchronize() : () -> ()
+    }
+    return
+  }
+}
+
+// -----
+
+// Helpers are judged inlined into their entries, so recursion is rejected first.
 module attributes {vernon.compiler_contract_version = 1 : i64, vernon.program_version = 2 : i64} {
   func.func @recurse(%value: i32) -> i32 {
+    // expected-error @+1 {{recursive helper calls are forbidden}}
     %again = func.call @recurse(%value) : (i32) -> i32
     return %again : i32
   }
@@ -128,14 +164,7 @@ module attributes {vernon.compiler_contract_version = 1 : i64, vernon.program_ve
       %n: i32 {vernon.interface = "input", vernon.location = 0 : i64}) attributes {
         vernon.entry, vernon.stage = "compute", vernon.workgroup_size = array<i32: 64, 1, 1>
       } {
-    %zero = arith.constant 0 : index
-    %one = arith.constant 1 : index
     %bound = func.call @recurse(%n) : (i32) -> i32
-    %count = arith.index_cast %bound : i32 to index
-    scf.for %i = %zero to %count step %one {
-      // expected-error @+1 {{workgroup barrier is nested in a lane-varying loop}}
-      "vernon.barrier"() {ordering = "acquire_release", scope = "workgroup"} : () -> ()
-    }
     return
   }
 }
@@ -160,6 +189,60 @@ module attributes {vernon.compiler_contract_version = 1 : i64, vernon.program_ve
       "vernon.barrier"() {ordering = "acquire_release", scope = "workgroup"} : () -> ()
       %next = arith.addi %i, %one : i32
       scf.yield %next : i32
+    }
+    return
+  }
+}
+
+// -----
+
+// A carried value that combines a lane id is lane-varying after the loop.
+module attributes {vernon.compiler_contract_version = 1 : i64, vernon.program_version = 2 : i64} {
+  func.func @carried_lane(
+      %n: i32 {vernon.interface = "input", vernon.location = 0 : i64},
+      %lane: tensor<3xi32> {vernon.interface = "input", vernon.builtin = "local_invocation_id"}) attributes {
+        vernon.entry, vernon.stage = "compute", vernon.workgroup_size = array<i32: 64, 1, 1>
+      } {
+    %zero = arith.constant 0 : index
+    %one = arith.constant 1 : index
+    %start = arith.constant 0 : i32
+    %lane_x = tensor.extract %lane[%zero] : tensor<3xi32>
+    %rounds = arith.index_cast %n : i32 to index
+    %total = scf.for %i = %zero to %rounds step %one iter_args(%sum = %start) -> (i32) {
+      %next = arith.addi %sum, %lane_x : i32
+      scf.yield %next : i32
+    }
+    %positive = arith.cmpi sgt, %total, %start : i32
+    scf.if %positive {
+      // expected-error @+1 {{workgroup barrier is nested under a lane-varying condition}}
+      "vernon.barrier"() {ordering = "acquire_release", scope = "workgroup"} : () -> ()
+    }
+    return
+  }
+}
+
+// -----
+
+// Uniform updates still give a lane-varying result when lanes run different numbers of iterations.
+module attributes {vernon.compiler_contract_version = 1 : i64, vernon.program_version = 2 : i64} {
+  func.func @carried_over_lane_trip_count(
+      %lane: tensor<3xi32> {vernon.interface = "input", vernon.builtin = "local_invocation_id"}) attributes {
+        vernon.entry, vernon.stage = "compute", vernon.workgroup_size = array<i32: 64, 1, 1>
+      } {
+    %zero = arith.constant 0 : index
+    %one = arith.constant 1 : index
+    %start = arith.constant 0 : i32
+    %step = arith.constant 1 : i32
+    %lane_x = tensor.extract %lane[%zero] : tensor<3xi32>
+    %rounds = arith.index_cast %lane_x : i32 to index
+    %total = scf.for %i = %zero to %rounds step %one iter_args(%sum = %start) -> (i32) {
+      %next = arith.addi %sum, %step : i32
+      scf.yield %next : i32
+    }
+    %positive = arith.cmpi sgt, %total, %start : i32
+    scf.if %positive {
+      // expected-error @+1 {{workgroup barrier is nested under a lane-varying condition}}
+      "vernon.barrier"() {ordering = "acquire_release", scope = "workgroup"} : () -> ()
     }
     return
   }

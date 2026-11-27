@@ -35,8 +35,6 @@ struct ReflectedArgument {
     std::string autodiffRole;
     // The access the compiled module declares, which selects native descriptor kinds and write hazards.
     std::string access;
-    // "invocation_linear" for a GPU backward kernel's cotangent carrier, whose leading axis is the dispatch's.
-    std::string autodiffCarrier;
     std::optional<VernonDataType> dtype;
     bool result{};
     // A value argument whose physical bytes are its canonical value's bytes, such as one scalar or a Struct whose

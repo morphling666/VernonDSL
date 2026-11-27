@@ -31,8 +31,6 @@ AutodiffResourceRole autodiffResourceRole(std::string_view role) {
             return AutodiffResourceRole::ReplaySegment;
         case program_plan::TapeCarrier::ReplayStatus:
             return AutodiffResourceRole::ReplayStatus;
-        case program_plan::TapeCarrier::LaunchMetadata:
-            return AutodiffResourceRole::LaunchMetadata;
         }
     }
     if (role == "cotangent")
@@ -568,20 +566,9 @@ bool buildTargetBindingPlan(const ResolvedProgram &program, const Node &node, co
         if (target.shape.empty() && value.canonicalType.rankedValue)
             for (uint64_t extent : value.canonicalType.innerShape)
                 target.shape.push_back(shape::Extent::fixed(extent));
-        if (!endpoint.autodiffCarrier.empty()) {
-            if (endpoint.role != "cotangent" || endpoint.autodiffCarrier != "invocation_linear" ||
-                endpoint.viewShape.size() != value.shape.size() + 1)
-                return reject(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "/endpoints",
-                              "autodiff carrier is incompatible with its logical value");
-            ViewTransform transform;
-            transform.axes.push_back({ViewAxisSource::InvocationLinearCarrier, 0, 0, true});
-            for (uint32_t axis = 0; axis < value.shape.size(); ++axis)
-                transform.axes.push_back({ViewAxisSource::LogicalAxis, axis, 0, false});
-            target.viewTransform = std::move(transform);
-        } else if (endpoint.role == "cotangent" && endpoint.viewShape.size() != value.shape.size()) {
+        if (endpoint.role == "cotangent" && endpoint.viewShape.size() != value.shape.size())
             return reject(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "/endpoints",
-                          "cotangent physical rank requires an explicit autodiff carrier");
-        }
+                          "cotangent physical rank differs from its logical value");
         target.kind = endpoint.role == "sampler" ? "sampler" : !endpoint.imageDimension.empty() ? "image" : "tensor";
         target.stageSourceName = endpoint.sourceName;
         const CompiledEndpointAbi *compiled = findCompiledAbi(stage.stage, endpoint);
@@ -1036,9 +1023,6 @@ static bool buildComputeStageBindingPlan(const TargetBindingPlan &plan, StageBin
             argument.kind = "scalar";
         argument.builtin = binding.builtin;
         argument.autodiffRole = binding.role;
-        if (binding.viewTransform && !binding.viewTransform->axes.empty() &&
-            binding.viewTransform->axes.front().source == ViewAxisSource::InvocationLinearCarrier)
-            argument.autodiffCarrier = "invocation_linear";
         const vernon::runtime::ValueLayout &valueLayout =
             binding.wholeValueLayout ? *binding.wholeValueLayout : binding.elementLayout;
         argument.canonicalBytes = canonicalBytes(valueLayout, binding);
@@ -1089,9 +1073,6 @@ static bool buildComputeStageBindingPlan(const TargetBindingPlan &plan, StageBin
         parameter.bindingRole = binding.role;
         parameter.autodiffRole = autodiffResourceRole(binding.role);
         parameter.autodiffSource = binding.logicalSourceName;
-        parameter.invocationCarrier =
-            binding.viewTransform && !binding.viewTransform->axes.empty() &&
-            binding.viewTransform->axes.front().source == ViewAxisSource::InvocationLinearCarrier;
         parameter.exactStorageFormat = binding.imageFormat;
         parameter.sampleResultClass = binding.imageSampleResultClass;
         parameter.shape = shape::encodeRuntimeContractShape(binding.shape);

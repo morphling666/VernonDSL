@@ -85,7 +85,7 @@ bool planProgramTapes(const llvm::json::Array &values, const llvm::json::Array &
                          hasBackward,
                          static_cast<uint64_t>(*minimumStride),
                          {ProgramTapeCarrier::TapeData, ProgramTapeCarrier::ReplaySegment},
-                         {ProgramTapeCarrier::LaunchMetadata, ProgramTapeCarrier::ReplayStatus}});
+                         {ProgramTapeCarrier::ReplayStatus}});
     }
     return true;
 }

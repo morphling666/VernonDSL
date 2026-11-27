@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import ast
 import itertools
+import math
 from typing import Protocol
+
+import numpy as np
 
 from .lowering_types import DslType, ModuleContext, Value, element_type
 from .model import TypedExpression
@@ -28,6 +31,31 @@ class NumericEmitter(Protocol):
     def _default_value(self, node: ast.AST, value_type: DslType) -> Value: ...
 
 
+_INTEGER_RANGES = {"i32": (-(2**31), 2**31 - 1), "u32": (0, 2**32 - 1)}
+_FLOAT_BITS = {"f16": (np.float16, np.uint16), "f32": (np.float32, np.uint32), "f64": (np.float64, np.uint64)}
+
+
+def _float_literal(emitter: NumericEmitter, node: ast.Constant, value_type: DslType) -> str:
+    dtype, bits = _FLOAT_BITS[value_type.name]
+    try:
+        value = float(node.value)
+    except OverflowError:
+        raise emitter.context.error(node, f"literal {node.value!r} does not fit in {value_type.name}") from None
+    with np.errstate(over="ignore"):
+        converted = dtype(value)
+    if math.isfinite(value) and not np.isfinite(converted):
+        raise emitter.context.error(node, f"literal {node.value!r} does not fit in {value_type.name}")
+    if not np.isfinite(converted):
+        # MLIR spells an infinity or NaN only by its bit pattern.
+        return hex(int(converted.view(bits)))
+    literal = f"{value:.17g}"
+    if "." not in literal:
+        # MLIR float literals need a fraction, also before an exponent: 1e-10 must print as 1.0e-10.
+        mantissa, exponent, power = literal.partition("e")
+        literal = f"{mantissa}.0{exponent}{power}"
+    return literal
+
+
 def lower_constant(emitter: NumericEmitter, node: ast.Constant, expected: DslType | None) -> Value:
     if isinstance(node.value, bool):
         value_type = DslType("scalar", "bool")
@@ -38,16 +66,18 @@ def lower_constant(emitter: NumericEmitter, node: ast.Constant, expected: DslTyp
             if expected and expected.kind == "scalar" and (expected.is_float or expected.name in {"i32", "u32"})
             else DslType("scalar", "i32")
         )
-        literal = f"{node.value}.0" if value_type.is_float else str(node.value)
+        if value_type.is_float:
+            literal = _float_literal(emitter, node, value_type)
+        else:
+            low, high = _INTEGER_RANGES[value_type.name]
+            if not low <= node.value <= high:
+                raise emitter.context.error(node, f"literal {node.value} does not fit in {value_type.name}")
+            literal = str(node.value)
     elif isinstance(node.value, float):
         value_type = (
             expected if expected and expected.kind == "scalar" and expected.is_float else DslType("scalar", "f32")
         )
-        literal = f"{node.value:.17g}"
-        if "." not in literal:
-            # MLIR float literals need a fraction, also before an exponent: 1e-10 must print as 1.0e-10.
-            mantissa, exponent, power = literal.partition("e")
-            literal = f"{mantissa}.0{exponent}{power}"
+        literal = _float_literal(emitter, node, value_type)
     else:
         raise emitter.context.error(node, "only bool, integer, and float constants are supported")
     result = emitter._fresh()

@@ -74,8 +74,10 @@ module attributes {vernon.compiler_contract_version = 1 : i64, vernon.program_ve
     %i = arith.index_cast %gx : i32 to index
     %destination = "vernon.load"(%destinations, %i) : (!vernon.tensor_view<i32, [-1], "read", "device">, index) -> i32
     %slot = arith.index_cast %destination : i32 to index
+    // expected-note @+1 {{the write}}
     "vernon.store"(%value, %scratch, %slot) {distinct}
         : (f32, !vernon.tensor_view<f32, [-1], "read_write", "device">, index) -> ()
+    // expected-note @+1 {{the barrier}}
     "vernon.barrier"() {ordering = "acquire_release", scope = "workgroup"} : () -> ()
     %neighbor = arith.addi %i, %one : index
     // expected-error @+1 {{device TensorView write followed by a workgroup barrier and a cross-lane or unproven read}}

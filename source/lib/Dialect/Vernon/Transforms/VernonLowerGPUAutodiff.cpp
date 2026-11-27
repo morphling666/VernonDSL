@@ -8,6 +8,7 @@
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/Dialect/Vernon/IR/Vernon.h"
 #include "mlir/Dialect/Vernon/IR/VernonAttrs.h"
+#include "mlir/Dialect/Vernon/Transforms/VernonAutodiffUtils.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Pass/Pass.h"
 #include "llvm/ADT/BitVector.h"
@@ -16,6 +17,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <optional>
 
 namespace mlir::vernon {
 namespace {
@@ -27,8 +29,6 @@ constexpr unsigned kSegmentVirtualGlobalBase = 3;
 constexpr unsigned kSegmentTapeBase = 6;
 constexpr unsigned kSegmentTapeStride = 7;
 constexpr unsigned kSegmentTapeCapacity = 8;
-constexpr unsigned kSegmentCarrierBase = 9;
-constexpr StringLiteral kCotangentCarriersMaterializedAttrName = "vernon.gpu.cotangent_carriers_materialized";
 constexpr uint32_t kSegmentWords = 20;
 
 bool containsTapeHandle(Type type) {
@@ -49,12 +49,49 @@ StringRef scalarDtype(Type type) {
     return {};
 }
 
-void setLanguageDtypes(NamedAttrList &attrs, MLIRContext *context, StringRef dtype, bool container) {
-    Attribute leaf = StringAttr::get(context, dtype);
-    attrs.set("vernon.dtype", StringAttr::get(context, dtype));
-    attrs.set("vernon.abi_leaf_dtypes", ArrayAttr::get(context, {leaf}));
+void setLanguageDtypes(NamedAttrList &attrs, MLIRContext *context, ArrayRef<StringRef> dtypes, bool container) {
+    SmallVector<Attribute> leaves;
+    for (StringRef dtype : dtypes)
+        leaves.push_back(StringAttr::get(context, dtype));
+    attrs.set("vernon.dtype", StringAttr::get(context, dtypes.front()));
+    attrs.set("vernon.abi_leaf_dtypes", ArrayAttr::get(context, leaves));
     if (container)
-        attrs.set("vernon.element_abi_leaf_dtypes", ArrayAttr::get(context, {leaf}));
+        attrs.set("vernon.element_abi_leaf_dtypes", ArrayAttr::get(context, leaves));
+}
+
+void setLanguageDtypes(NamedAttrList &attrs, MLIRContext *context, StringRef dtype, bool container) {
+    setLanguageDtypes(attrs, context, ArrayRef<StringRef>{dtype}, container);
+}
+
+Value zeroGradient(OpBuilder &builder, Location location, Type type) {
+    if (auto scalar = dyn_cast<FloatType>(type))
+        return arith::ConstantOp::create(builder, location, builder.getFloatAttr(scalar, 0.0));
+    auto tensor = dyn_cast<RankedTensorType>(type);
+    auto element = tensor ? dyn_cast<FloatType>(tensor.getElementType()) : FloatType{};
+    if (!element || !tensor.hasStaticShape())
+        return {};
+    return arith::ConstantOp::create(builder, location,
+                                     DenseElementsAttr::get(tensor, builder.getFloatAttr(element, 0.0)));
+}
+
+// The dtype of each leaf of a Value gradient: a floating scalar, a static Tensor of one, or a Tuple of either.
+LogicalResult appendGradientLeafDtypes(Type type, SmallVectorImpl<StringRef> &dtypes) {
+    if (auto tuple = dyn_cast<TupleType>(type)) {
+        for (Type member : tuple.getTypes())
+            if (isa<TupleType>(member) || failed(appendGradientLeafDtypes(member, dtypes)))
+                return failure();
+        return success(tuple.size() != 0);
+    }
+    if (auto tensor = dyn_cast<RankedTensorType>(type)) {
+        if (!tensor.hasStaticShape())
+            return failure();
+        type = tensor.getElementType();
+    }
+    StringRef dtype = scalarDtype(type);
+    if (dtype.empty())
+        return failure();
+    dtypes.push_back(dtype);
+    return success();
 }
 
 Value createPhysicalLoad(OpBuilder &builder, Location location, Type type, Value storage, Value index) {
@@ -87,19 +124,8 @@ public:
         if (failed(materializeGradientResults()))
             return failure();
         auto residualStorage = function->getAttrOfType<StringAttr>("vernon.ad.residual_storage");
-        if (!residualStorage)
+        if (!residualStorage || residualStorage.getValue() == "none")
             return success();
-        if (residualStorage.getValue() == "none") {
-            if (!hasCotangentParameter())
-                return success();
-            if (function->hasAttr(kCotangentCarriersMaterializedAttrName))
-                return success();
-            FailureOr<Value> carrierIndex = appendNoTapeCarrierIndex();
-            if (failed(carrierIndex) || failed(materializeCotangentCarriers(*carrierIndex)))
-                return failure();
-            function->setAttr(kCotangentCarriersMaterializedAttrName, UnitAttr::get(context));
-            return success();
-        }
 
         bool hasLogicalTape = llvm::any_of(function.getArgumentTypes(), containsTapeHandle) ||
                               llvm::any_of(function.getResultTypes(), containsTapeHandle);
@@ -119,13 +145,7 @@ public:
 
         forward =
             llvm::any_of(function.getResultTypes(), containsTapeHandle) || !function.getOps<AdCaptureOp>().empty();
-        if (failed(appendResources()) || failed(materializeReplayIds()))
-            return failure();
-        OpBuilder carrierBuilder(laneBase.getDefiningOp());
-        Value carrier = arith::AddIOp::create(carrierBuilder, function.getLoc(), carrierBase, physicalLaneLinear);
-        Value carrierIndex =
-            arith::IndexCastUIOp::create(carrierBuilder, function.getLoc(), carrierBuilder.getIndexType(), carrier);
-        if (failed(materializeCotangentCarriers(carrierIndex)) || failed(prepareSignature()))
+        if (failed(appendResources()) || failed(materializeReplayIds()) || failed(prepareSignature()))
             return failure();
 
         SmallVector<Operation *> operations;
@@ -177,14 +197,6 @@ public:
     }
 
 private:
-    bool hasCotangentParameter() {
-        for (unsigned index = 0; index < function.getNumArguments(); ++index)
-            if (auto role = function.getArgAttrOfType<StringAttr>(index, "vernon.autodiff_role");
-                role && role.getValue() == "cotangent")
-                return true;
-        return false;
-    }
-
     Value i32Constant(OpBuilder &builder, Location location, uint64_t value) const {
         return arith::ConstantIntOp::create(builder, location, static_cast<int32_t>(value), 32);
     }
@@ -310,14 +322,52 @@ private:
         ArrayAttr paths = function.getResultAttrOfType<ArrayAttr>(0, "vernon.autodiff_gradient_paths");
         if (!paths)
             return success();
+        ArrayAttr roots = function.getResultAttrOfType<ArrayAttr>(0, "vernon.autodiff_gradient_roots");
+        ArrayAttr rootTypes = function.getResultAttrOfType<ArrayAttr>(0, "vernon.autodiff_gradient_root_types");
+        auto abiLeaves = function.getResultAttrOfType<DenseI64ArrayAttr>(0, "vernon.autodiff_gradient_abi_leaves");
         SmallVector<Type> gradientTypes;
         Type resultType = function.getResultTypes().front();
         if (auto tuple = dyn_cast<TupleType>(resultType))
             gradientTypes.append(tuple.getTypes().begin(), tuple.getTypes().end());
         else
             gradientTypes.push_back(resultType);
-        if (paths.size() != gradientTypes.size())
-            return function.emitError("GPU autodiff gradient path count does not match the backward result ABI");
+        if (!roots || !rootTypes || !abiLeaves || paths.size() != gradientTypes.size() ||
+            roots.size() != paths.size() || rootTypes.size() != paths.size() ||
+            abiLeaves.size() != static_cast<int64_t>(paths.size()))
+            return function.emitError("GPU autodiff gradient leaves do not match the backward result ABI");
+
+        // A Value's gradient is one Storage of its derivative type (specs/autodiff/program_adjoint_ssa.md), so the
+        // leaves of one root share a resource of the root's derivative, each in the member its ABI leaf maps to.
+        struct Group {
+            StringAttr root;
+            Type derivative;
+            // Per derivative member, the gradient leaf that writes it, or none for a leaf outside wrt.
+            SmallVector<std::optional<unsigned>> members;
+        };
+        auto module = function->getParentOfType<ModuleOp>();
+        SmallVector<Group> groups;
+        for (auto [index, pathAttribute] : llvm::enumerate(paths)) {
+            auto root = dyn_cast<StringAttr>(roots[index]);
+            auto rootType = dyn_cast<TypeAttr>(rootTypes[index]);
+            if (!isa<StringAttr>(pathAttribute) || !root || !rootType)
+                return function.emitError("GPU autodiff value gradients require named leaves");
+            auto group = llvm::find_if(groups, [&](const Group &candidate) { return candidate.root == root; });
+            if (group == groups.end()) {
+                FailureOr<Type> derivative = getAutodiffDerivativeValueType(rootType.getValue(), module);
+                if (failed(derivative))
+                    return function.emitError("GPU autodiff value gradient root has no derivative type");
+                auto tuple = dyn_cast<TupleType>(*derivative);
+                groups.push_back({root, *derivative, SmallVector<std::optional<unsigned>>(tuple ? tuple.size() : 1)});
+                group = std::prev(groups.end());
+            }
+            FailureOr<unsigned> member =
+                getAutodiffDerivativeMemberIndex(rootType.getValue(), static_cast<unsigned>(abiLeaves[index]), module);
+            auto tuple = dyn_cast<TupleType>(group->derivative);
+            if (failed(member) || *member >= group->members.size() || group->members[*member] ||
+                (tuple ? tuple.getType(*member) : group->derivative) != gradientTypes[index])
+                return function.emitError("GPU autodiff value gradient leaf does not match its root's derivative");
+            group->members[*member] = static_cast<unsigned>(index);
+        }
 
         int64_t nextBinding = 0;
         for (unsigned index = 0; index < function.getNumArguments(); ++index) {
@@ -330,24 +380,23 @@ private:
         const unsigned firstGradient = function.getNumArguments();
         SmallVector<Type> resourceTypes;
         SmallVector<DictionaryAttr> resourceAttributes;
-        SmallVector<unsigned> indices(paths.size(), firstGradient);
-        SmallVector<Location> locations(paths.size(), function.getLoc());
-        for (auto [index, pair] : llvm::enumerate(llvm::zip(paths, gradientTypes))) {
-            auto [pathAttribute, gradientType] = pair;
-            auto path = dyn_cast<StringAttr>(pathAttribute);
-            StringRef dtype = scalarDtype(gradientType);
-            if (!path || dtype.empty())
-                return function.emitError("GPU autodiff value gradients require named floating-point scalar leaves");
-            resourceTypes.push_back(TensorViewType::get(context, gradientType, {}, "read_write", "device"));
+        SmallVector<unsigned> indices(groups.size(), firstGradient);
+        SmallVector<Location> locations(groups.size(), function.getLoc());
+        for (auto [index, group] : llvm::enumerate(groups)) {
+            Type element = group.derivative;
+            SmallVector<StringRef> dtypes;
+            if (failed(appendGradientLeafDtypes(element, dtypes)))
+                return function.emitError("GPU autodiff value gradients require floating-point leaves");
+            resourceTypes.push_back(TensorViewType::get(context, element, {}, "read_write", "device"));
             NamedAttrList attributes;
             attributes.set(kInterfaceAttrName, StringAttr::get(context, "resource"));
             attributes.set(kDescriptorSetAttrName, IntegerAttr::get(IntegerType::get(context, 64), 0));
             attributes.set(kBindingAttrName,
                            IntegerAttr::get(IntegerType::get(context, 64), nextBinding + static_cast<int64_t>(index)));
-            attributes.set("vernon.source_name", path);
-            attributes.set("vernon.autodiff_source", path);
+            attributes.set("vernon.source_name", group.root);
+            attributes.set("vernon.autodiff_source", group.root);
             attributes.set("vernon.autodiff_role", StringAttr::get(context, "gradient"));
-            setLanguageDtypes(attributes, context, dtype, /*container=*/true);
+            setLanguageDtypes(attributes, context, dtypes, /*container=*/true);
             resourceAttributes.push_back(attributes.getDictionary(context));
         }
         if (failed(function.insertArguments(indices, resourceTypes, resourceAttributes, locations)))
@@ -370,9 +419,26 @@ private:
                 gradients.append(aggregate->getOperands().begin(), aggregate->getOperands().end());
             }
             OpBuilder builder(operation);
-            for (auto [index, gradient] : llvm::enumerate(gradients)) {
+            for (auto [index, group] : llvm::enumerate(groups)) {
+                Value storage = function.getArgument(firstGradient + index);
+                auto tuple = dyn_cast<TupleType>(group.derivative);
+                Value contribution;
+                if (!tuple) {
+                    contribution = gradients[*group.members.front()];
+                } else {
+                    OperationState create(operation.getLoc(), TupleCreateOp::getOperationName());
+                    for (auto [member, leaf] : llvm::enumerate(group.members)) {
+                        Value value =
+                            leaf ? gradients[*leaf] : zeroGradient(builder, operation.getLoc(), tuple.getType(member));
+                        if (!value)
+                            return operation.emitError("GPU autodiff cannot zero a Value gradient member");
+                        create.addOperands(value);
+                    }
+                    create.addTypes(tuple);
+                    contribution = builder.create(create)->getResult(0);
+                }
                 OperationState state(operation.getLoc(), ReduceSumOp::getOperationName());
-                state.addOperands({gradient, function.getArgument(firstGradient + index)});
+                state.addOperands({contribution, storage});
                 state.addAttribute("deterministic", builder.getBoolAttr(false));
                 builder.create(state);
             }
@@ -438,7 +504,6 @@ private:
         tapeBase = loadMetadataI32(builder, function.getLoc(), kSegmentTapeBase);
         tapeStride = loadMetadataI32(builder, function.getLoc(), kSegmentTapeStride);
         tapeCapacity = loadMetadataI32(builder, function.getLoc(), kSegmentTapeCapacity);
-        carrierBase = loadMetadataI32(builder, function.getLoc(), kSegmentCarrierBase);
         auto localComponent = [&](unsigned dimension) {
             return tensor::ExtractOp::create(builder, function.getLoc(), physicalLocal,
                                              indexConstant(builder, function.getLoc(), dimension))
@@ -536,120 +601,6 @@ private:
             }
             argument.replaceAllUsesExcept(replacement, replacement.getDefiningOp());
         }
-        return success();
-    }
-
-    FailureOr<Value> appendNoTapeCarrierIndex() {
-        BlockArgument physicalGlobalId;
-        for (unsigned index = 0; index < function.getNumArguments(); ++index) {
-            auto builtin = function.getArgAttrOfType<StringAttr>(index, kBuiltinAttrName);
-            auto type = dyn_cast<RankedTensorType>(function.getArgument(index).getType());
-            if (builtin && builtin.getValue() == "global_invocation_id" && type && type.getRank() == 1 &&
-                type.getShape()[0] == 3 && type.getElementType().isInteger(32)) {
-                physicalGlobalId = function.getArgument(index);
-                break;
-            }
-        }
-        auto workgroup = function->getAttrOfType<DenseI32ArrayAttr>(kWorkgroupSizeAttrName);
-        if (!workgroup || workgroup.size() != 3)
-            return function.emitError("GPU no-Tape cotangent carriers require a three-dimensional workgroup size");
-
-        int64_t nextBinding = 0;
-        for (unsigned index = 0; index < function.getNumArguments(); ++index)
-            if (auto binding = function.getArgAttrOfType<IntegerAttr>(index, kBindingAttrName))
-                nextBinding = std::max(nextBinding, binding.getInt() + 1);
-        const unsigned argumentIndex = function.getNumArguments();
-        Type launchType = TensorViewType::get(context, IntegerType::get(context, 32), {3}, "read", "device");
-        NamedAttrList attributes;
-        attributes.set(kInterfaceAttrName, StringAttr::get(context, "resource"));
-        attributes.set(kDescriptorSetAttrName, IntegerAttr::get(IntegerType::get(context, 64), 0));
-        attributes.set(kBindingAttrName, IntegerAttr::get(IntegerType::get(context, 64), nextBinding));
-        attributes.set("vernon.source_name", StringAttr::get(context, "__vernon_ad_launch"));
-        attributes.set("vernon.autodiff_role", StringAttr::get(context, "launch_metadata"));
-        setLanguageDtypes(attributes, context, "i32", /*container=*/true);
-        if (failed(function.insertArgument(argumentIndex, launchType, attributes.getDictionary(context),
-                                           function.getLoc())))
-            return function.emitError("cannot append GPU no-Tape launch metadata");
-        if (!physicalGlobalId) {
-            NamedAttrList physicalAttributes;
-            physicalAttributes.set(kBuiltinAttrName, StringAttr::get(context, "global_invocation_id"));
-            physicalAttributes.set(kInterfaceAttrName, StringAttr::get(context, "input"));
-            setLanguageDtypes(physicalAttributes, context, "u32", /*container=*/true);
-            Type physicalIdType = RankedTensorType::get({3}, IntegerType::get(context, 32));
-            if (failed(function.insertArgument(function.getNumArguments(), physicalIdType,
-                                               physicalAttributes.getDictionary(context), function.getLoc())))
-                return function.emitError("cannot append GPU no-Tape physical invocation ID");
-            physicalGlobalId = function.getArgument(function.getNumArguments() - 1);
-        }
-
-        OpBuilder builder = OpBuilder::atBlockBegin(&function.front());
-        Value launch = function.getArgument(argumentIndex);
-        auto loadLaunchDimension = [&](unsigned dimension) {
-            OperationState state(function.getLoc(), LoadOp::getOperationName());
-            state.addOperands({launch, indexConstant(builder, function.getLoc(), dimension)});
-            state.addTypes(builder.getI32Type());
-            return builder.create(state)->getResult(0);
-        };
-        auto globalComponent = [&](unsigned dimension) {
-            return tensor::ExtractOp::create(builder, function.getLoc(), physicalGlobalId,
-                                             indexConstant(builder, function.getLoc(), dimension))
-                .getResult();
-        };
-        Value extentX = arith::MulIOp::create(builder, function.getLoc(), loadLaunchDimension(0),
-                                              i32Constant(builder, function.getLoc(), workgroup.asArrayRef()[0]));
-        Value extentY = arith::MulIOp::create(builder, function.getLoc(), loadLaunchDimension(1),
-                                              i32Constant(builder, function.getLoc(), workgroup.asArrayRef()[1]));
-        Value yz =
-            arith::AddIOp::create(builder, function.getLoc(), globalComponent(1),
-                                  arith::MulIOp::create(builder, function.getLoc(), globalComponent(2), extentY));
-        Value linear = arith::AddIOp::create(builder, function.getLoc(), globalComponent(0),
-                                             arith::MulIOp::create(builder, function.getLoc(), yz, extentX));
-        return arith::IndexCastUIOp::create(builder, function.getLoc(), builder.getIndexType(), linear).getResult();
-    }
-
-    LogicalResult materializeCotangentCarriers(Value carrierIndex) {
-        if (forward)
-            return success();
-        for (unsigned argumentIndex = 0; argumentIndex < function.getNumArguments(); ++argumentIndex) {
-            auto role = function.getArgAttrOfType<StringAttr>(argumentIndex, "vernon.autodiff_role");
-            auto view = dyn_cast<TensorViewType>(function.getArgument(argumentIndex).getType());
-            if (!role || role.getValue() != "cotangent" || !view)
-                continue;
-            for (OpOperand &use : function.getArgument(argumentIndex).getUses()) {
-                auto load = dyn_cast<LoadOp>(use.getOwner());
-                if (!load || use.getOperandNumber() != 0)
-                    return function.emitError(
-                        "GPU cotangent TensorViews must be loaded directly before carrier materialization");
-            }
-            SmallVector<int64_t> carrierShape = {-1};
-            carrierShape.append(view.getShape().begin(), view.getShape().end());
-            function.getArgument(argumentIndex)
-                .setType(TensorViewType::get(context, view.getElementType(), carrierShape, view.getAccess(),
-                                             view.getAddressSpace()));
-            function.setArgAttr(argumentIndex, "vernon.autodiff_carrier",
-                                StringAttr::get(context, "invocation_linear"));
-            SmallVector<LoadOp> loads;
-            function.walk([&](LoadOp load) {
-                if (load.getStorage() == function.getArgument(argumentIndex))
-                    loads.push_back(load);
-            });
-            for (LoadOp load : loads) {
-                OpBuilder loadBuilder(load);
-                OperationState state(load.getLoc(), LoadOp::getOperationName());
-                state.addOperands(function.getArgument(argumentIndex));
-                state.addOperands(carrierIndex);
-                state.addOperands(load.getIndices());
-                state.addTypes(load.getResult().getType());
-                Operation *replacement = loadBuilder.create(state);
-                load.getResult().replaceAllUsesWith(replacement->getResult(0));
-                load.erase();
-            }
-        }
-        SmallVector<Type> argumentTypes;
-        argumentTypes.reserve(function.getNumArguments());
-        for (BlockArgument argument : function.getArguments())
-            argumentTypes.push_back(argument.getType());
-        function.setType(FunctionType::get(context, argumentTypes, function.getResultTypes()));
         return success();
     }
 
@@ -1121,7 +1072,6 @@ private:
     Value tapeBase;
     Value tapeStride;
     Value tapeCapacity;
-    Value carrierBase;
     Value laneBase;
     Value laneValid;
     Value rootRegion;

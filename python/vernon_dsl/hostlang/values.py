@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -44,7 +45,11 @@ def literal_value(value: bool | int | float, name: str) -> Any:
     if name == "bool":
         return bool(value)
     if name in _FLOATS:
-        return _FLOATS[name](value)
+        with np.errstate(over="ignore"):
+            converted = _FLOATS[name](value)
+        if math.isfinite(value) and not np.isfinite(converted):
+            raise OverflowError(f"literal {value!r} does not fit in {name}")
+        return converted
     low, high = _INTEGER_RANGES[name]
     if isinstance(value, bool):
         return int(value)

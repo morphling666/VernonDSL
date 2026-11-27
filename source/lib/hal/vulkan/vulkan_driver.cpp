@@ -82,6 +82,12 @@ bool Driver::load() {
         error = "Vulkan loader is missing vkEnumerateInstanceExtensionProperties";
         return false;
     }
+    enumerateInstanceLayerProperties = reinterpret_cast<PFN_vkEnumerateInstanceLayerProperties>(
+        getInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceLayerProperties"));
+    if (!enumerateInstanceLayerProperties) {
+        error = "Vulkan loader is missing vkEnumerateInstanceLayerProperties";
+        return false;
+    }
     createInstance = reinterpret_cast<PFN_vkCreateInstance>(getInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance"));
     if (!createInstance) {
         error = "Vulkan loader is missing vkCreateInstance";

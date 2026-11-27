@@ -343,8 +343,21 @@ private:
         for (const ResultCommit &commit : command.results) {
             uint8_t *buffer = nullptr;
             std::memcpy(&buffer, record + commit.addressOffset, sizeof(buffer));
-            std::memcpy(buffer + commit.bufferOffset, results_.data() + commit.frameOffset,
-                        static_cast<size_t>(commit.size));
+            const auto add = [&](auto scalar) {
+                using Scalar = decltype(scalar);
+                for (uint64_t at = 0; at + sizeof(Scalar) <= commit.size; at += sizeof(Scalar)) {
+                    Scalar total;
+                    Scalar value;
+                    std::memcpy(&total, buffer + commit.bufferOffset + at, sizeof(Scalar));
+                    std::memcpy(&value, results_.data() + commit.frameOffset + at, sizeof(Scalar));
+                    total += value;
+                    std::memcpy(buffer + commit.bufferOffset + at, &total, sizeof(Scalar));
+                }
+            };
+            if (commit.dtype == VERNON_DATA_F64)
+                add(double{});
+            else
+                add(float{});
         }
     }
 

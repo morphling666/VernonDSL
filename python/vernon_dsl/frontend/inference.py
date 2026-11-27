@@ -12,6 +12,7 @@ from ..language.ast_utils import (
     clone_tree,
     decorator_name,
     dotted_name,
+    is_shared_function,
     rectangular_literal,
     tensor_update_parts,
 )
@@ -302,7 +303,16 @@ class _Inference:
         self.active: list[tuple[str, tuple[ConcreteType, ...], tuple[str, ...]]] = []
         self.expression_records: dict[int, tuple[ast.expr, InferenceType, str | None]] = {}
         self.statement_merges: dict[int, tuple[BranchMerge, ...]] = {}
+        # Each reached `return`'s value type, by node, so a return a declaration rejects is the one diagnosed.
+        self.return_types: dict[int, InferenceType | None] = {}
         self.workgroup_storage_bytes = 0
+
+    def _reached_returns(self, function: ast.FunctionDef) -> list[tuple[ast.Return, InferenceType | None]]:
+        statements = sorted(
+            (node for node in ast.walk(function) if isinstance(node, ast.Return) and id(node) in self.return_types),
+            key=lambda node: (node.lineno, node.col_offset),
+        )
+        return [(statement, self.return_types[id(statement)]) for statement in statements]
 
     def run(self) -> ast.Module:
         retained: list[ast.stmt] = []
@@ -386,21 +396,22 @@ class _Inference:
             if isinstance(function.returns, ast.Constant) and function.returns.value is None
             else self.parse_type(function.returns)
         )
+        reached = self._reached_returns(function)
         if expected is None:
-            if any(value is not None for value in returns):
-                raise self.error(function, f"void function '{function.name}' returns a value")
+            for statement, value in reached:
+                if value is not None:
+                    raise self.error(statement, f"void function '{function.name}' returns a value")
             return
         if not returns:
             raise self.error(function, f"function '{function.name}' requires a return value")
-        return_nodes = [node for node in ast.walk(function) if isinstance(node, ast.Return) and node.value is not None]
-        for index, value in enumerate(returns):
-            if value is None or not can_convert(value, expected):
-                if value is None:
-                    raise self.error(function, f"function '{function.name}' requires a return value")
-                raise self.error(function, f"unsafe implicit conversion from {describe(value)} to {expected.spelling}")
-            if index < len(return_nodes):
-                assert return_nodes[index].value is not None
-                self._constrain_literal(return_nodes[index].value, expected)
+        for statement, value in reached:
+            if statement.value is None or value is None:
+                raise self.error(statement, f"function '{function.name}' requires a return value")
+            if not can_convert(value, expected):
+                raise self.error(
+                    statement.value, f"unsafe implicit conversion from {describe(value)} to {expected.spelling}"
+                )
+            self._constrain_literal(statement.value, expected)
 
     @classmethod
     def _block_always_returns(cls, statements: list[ast.stmt]) -> bool:
@@ -528,7 +539,11 @@ class _Inference:
                         if mapped_effect not in effects:
                             effects.append(mapped_effect)
                         continue
-                    if not isinstance(effect, StorageEffect):
+                    if isinstance(effect, BarrierEffect):
+                        if effect not in effects:
+                            effects.append(effect)
+                        continue
+                    if not isinstance(effect, (StorageEffect, AtomicEffect)):
                         continue
                     if effect.owner.kind is not StorageOwnerKind.PARAMETER:
                         raise self.error(
@@ -544,12 +559,12 @@ class _Inference:
                         and actual.id not in caller_parameters
                         and self._is_workgroup_storage(actual)
                     ):
-                        mapped.append(
-                            (
-                                effect.owner.name,
-                                replace(effect, owner=StorageOwner(StorageOwnerKind.WORKGROUP_LOCAL, actual.id)),
-                            )
-                        )
+                        local = replace(effect, owner=StorageOwner(StorageOwnerKind.WORKGROUP_LOCAL, actual.id))
+                        if isinstance(local, AtomicEffect):
+                            if local not in effects:
+                                effects.append(local)
+                        else:
+                            mapped.append((effect.owner.name, local))
                         continue
                     if not isinstance(actual, ast.Name) or actual.id not in caller_parameters:
                         raise self.error(
@@ -558,12 +573,14 @@ class _Inference:
                     parameter = caller_parameters[actual.id]
                     if parameter.type.kind != "tensor_view":
                         raise self.error(actual, "effectful helper owner must bind to a TensorView parameter")
+                    owned = replace(effect, owner=StorageOwner(StorageOwnerKind.PARAMETER, parameter.name))
+                    if isinstance(owned, AtomicEffect):
+                        # The atomic's write is validated through the StorageEffect recorded beside it.
+                        if owned not in effects:
+                            effects.append(owned)
+                        continue
                     self._validate_effect_access(effect, parameter, actual)
-                    mapped_effect = replace(
-                        effect,
-                        owner=StorageOwner(StorageOwnerKind.PARAMETER, parameter.name),
-                    )
-                    mapped.append((effect.owner.name, mapped_effect))
+                    mapped.append((effect.owner.name, owned))
                 self._validate_call_aliases(call, mapped)
                 for _, effect in mapped:
                     if effect not in effects:
@@ -593,10 +610,15 @@ class _Inference:
                     )
                 self._validate_effect_access(effect, parameter, function.source)
             function_kind = decorator_name(function.source.decorator_list[0])
-            if function_kind != "kernel" and any(
-                isinstance(effect, (AtomicEffect, BarrierEffect)) for effect in function.effects
-            ):
-                raise self.error(function.source, "workgroup synchronization is supported only in compute kernels")
+            # Helper effects propagate to their callers, so each entry checks what it reaches.
+            synchronization = next(
+                (effect for effect in function.effects if isinstance(effect, (AtomicEffect, BarrierEffect))), None
+            )
+            if function_kind in ENTRY_DECORATORS and function_kind != "kernel" and synchronization is not None:
+                raise self.error(
+                    _first_statement_with_effect(function.body, synchronization) or function.source,
+                    "workgroup synchronization is supported only in compute kernels",
+                )
             if (
                 function_kind in ENTRY_DECORATORS
                 and ENTRY_DECORATOR_STAGES[function_kind] != "fragment"
@@ -619,7 +641,7 @@ class _Inference:
             )
             if invalid_resource is not None:
                 raise self.error(
-                    function.source,
+                    _first_statement_with_effect(function.body, invalid_resource) or function.source,
                     resource_stage_error(
                         invalid_resource.operation,
                         invalid_resource.stages,
@@ -725,7 +747,7 @@ class _Inference:
         effects = (
             *self._storage_effects(statement, typed_expressions, parameters),
             *self._resource_effects(typed_expressions, parameters),
-            *self._synchronization_effects(typed_expressions),
+            *self._synchronization_effects(typed_expressions, parameters),
             *((FragmentDiscardEffect(),) if _is_fragment_discard(statement) else ()),
         )
         termination = (
@@ -886,7 +908,7 @@ class _Inference:
         return tuple(effects)
 
     def _synchronization_effects(
-        self, expressions: list[TypedExpression]
+        self, expressions: list[TypedExpression], parameters: dict[str, TypedParameter]
     ) -> tuple[AtomicEffect | BarrierEffect | StorageEffect, ...]:
         effects: list[AtomicEffect | BarrierEffect | StorageEffect] = []
         for expression in expressions:
@@ -921,17 +943,20 @@ class _Inference:
                 if owner_record is None or not isinstance(owner_record[1], ConcreteType):
                     raise self.error(call.args[0], "internal compiler error: atomic storage owner has no type")
                 owner_type = owner_record[1]
-                if owner_type.kind == "tensor_view" and owner_type.arguments[3] == "workgroup":
-                    scope = EffectScope.WORKGROUP
-                    owner_kind = StorageOwnerKind.WORKGROUP_LOCAL
-                elif owner_type.kind == "tensor_view":
-                    scope = EffectScope.DEVICE
-                    owner_kind = StorageOwnerKind.PARAMETER
-                else:
+                if owner_type.kind != "tensor_view":
                     raise self.error(
                         call.args[0],
                         f"internal compiler error: atomic storage owner has unexpected type '{owner_type.kind}'",
                     )
+                workgroup = owner_type.arguments[3] == "workgroup"
+                scope = EffectScope.WORKGROUP if workgroup else EffectScope.DEVICE
+                # As for stores, a helper's TensorView parameter owns the effect whatever storage the call binds;
+                # callers map it to their own parameter or workgroup storage.
+                owner_kind = (
+                    StorageOwnerKind.PARAMETER
+                    if call.args[0].id in parameters or not workgroup
+                    else StorageOwnerKind.WORKGROUP_LOCAL
+                )
                 owner = StorageOwner(owner_kind, call.args[0].id)
                 effect = AtomicEffect(
                     expression.operation.removeprefix("atomic_"),
@@ -1202,9 +1227,14 @@ class _Inference:
                     self._reject_value_write(statement.target, self._expression(statement.target.value, environment))
                 target_type = self._expression(statement.target, environment)
                 value_type = self._expression(statement.value, environment)
-                common = _common(target_type, value_type)
+                division = isinstance(statement.op, ast.Div)
+                common = _common(target_type, value_type, division=division)
                 if common is None:
                     raise self.error(statement, "augmented assignment has incompatible types")
+                if division and default_type(common) != default_type(target_type):
+                    raise self.error(
+                        statement, f"'/=' makes a float, but the target is {describe(target_type)}; use '//='"
+                    )
                 self._constrain_literal(statement.value, common)
                 if isinstance(statement.target, ast.Name) and statement.target.id in environment:
                     environment[statement.target.id] = common
@@ -1221,7 +1251,9 @@ class _Inference:
                     raise self.error(statement, "continue is only valid inside a loop")
                 break
             elif isinstance(statement, ast.Return):
-                returns.append(None if statement.value is None else self._expression(statement.value, environment))
+                returned = None if statement.value is None else self._expression(statement.value, environment)
+                self.return_types[id(statement)] = returned
+                returns.append(returned)
                 break
             elif self.host and isinstance(statement, ast.With):
                 for item in statement.items:
@@ -2401,12 +2433,11 @@ class _Inference:
         if name in {"int", "i32"}:
             return _scalar("i32")
         if (
-            self.host
-            and name in {"i64", "u64", "u32"}
+            (name == "u32" or (self.host and name in {"i64", "u64"}))
             and len(arguments) == 1
             and isinstance(arguments[0], LiteralType)
         ):
-            # Host literals beyond i32 are only writable as the argument of a wider cast.
+            # Literals beyond i32 are only writable as the argument of a wider cast.
             self._constrain_literal(node.args[0], _scalar(name))
         if name == "u32" or (self.host and name in {"i64", "u64", "bool"}):
             return _scalar(name)
@@ -2721,7 +2752,10 @@ class _Inference:
         clone = clone_tree(function)
         clone.name = f"{name}__{digest}"
         clone._vernon_qualified_name = name
-        clone.decorator_list = [ast.Name(id="func", ctx=ast.Load())]
+        shared = [ast.keyword("shared", ast.Constant(True))] if is_shared_function(function) else []
+        clone.decorator_list = [
+            ast.Call(ast.Name(id="func", ctx=ast.Load()), [], shared) if shared else ast.Name(id="func", ctx=ast.Load())
+        ]
         for argument, value_type in zip(clone.args.args, argument_types, strict=True):
             argument.annotation = copy_location(_annotation(value_type), argument)
         self.instances[key] = clone
@@ -2738,12 +2772,12 @@ class _Inference:
                 else self.parse_type(clone.returns)
             )
             if result is not None:
-                for inferred in returns:
-                    if inferred is None:
-                        raise self.error(function, f"helper '{name}' mixes value and empty returns")
+                for statement, inferred in self._reached_returns(clone):
+                    if statement.value is None or inferred is None:
+                        raise self.error(statement, f"helper '{name}' mixes value and empty returns")
                     if not can_convert(inferred, result):
                         raise self.error(
-                            function,
+                            statement.value,
                             f"helper '{name}' cannot return {describe(inferred)} as {result.spelling}",
                         )
         elif not returns or all(value is None for value in returns):

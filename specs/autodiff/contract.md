@@ -4,7 +4,7 @@ Status: normative compute Program VJP contract.
 
 > Canonical forward/backward Program graphs, typed derivative groups, checked
 > dynamic tape, explicit accumulation plans, persistent boundary binding, and
-> invocation-time `(x,y,z)` carriers are implemented. Direct Kernel VJP is a
+> invocation-time `(x,y,z)` grids are implemented. Direct Kernel VJP is a
 > one-node Program; Module VJP uses the same linked VJP and residuals. CPU
 > supports recursive
 > Scalar/Tensor/Tuple/Struct Storage elements, dynamic and signed-stride
@@ -272,11 +272,11 @@ leaf-path queries preserve Python grouping semantics but are not an execution
 transport. Residual captures are internal pullback state and are not reflected
 as callable boundaries.
 
-For launches larger than one invocation, packed aggregate cotangents prepend the
-physical `(grid.z*workgroup.z, grid.y*workgroup.y, grid.x*workgroup.x)` carrier
-dimensions to the primal owner shape. TensorView
-offsets and signed strides apply to the trailing owner dimensions, so
-carrier packing does not erase subview descriptors.
+A cotangent has its output's shape, whatever the launch size: every invocation
+of a launch writes into the same output, so one cotangent per output element is
+the only layout. A cotangent prefixed by the invocation domain is rejected
+rather than guessed at, since an output whose shape starts with that domain
+would make the two forms indistinguishable.
 
 The CPU static tape stride is the fixed compiler/manifest estimate. The Runtime
 does not calibrate later dispatches from maximum observed per-lane usage;
@@ -342,7 +342,7 @@ the declared target capability. External gradients are accumulated and
 published only after every backward workgroup completes successfully.
 
 Before dispatch, checked policy accounting covers tape reservation,
-cotangent carriers, invocation-private or workgroup-shared gradient staging,
+cotangents, invocation-private or workgroup-shared gradient staging,
 and arithmetic overflow. Forward Storage/output writes use
 `HostEffectTransaction` shadows and commit exactly once only after every lane
 has completed and the dispatch batch is valid. Failure discards shadows,
@@ -434,7 +434,10 @@ input gradient feeding the cotangent of the output it reads. A Value read by
 several nodes, or by a node and the caller, needs cotangent fan-in and does
 not link. A derivative with fan-in is authored as one Module and cooked as
 one VJP Program, where the compiler owns reverse topology and cotangent
-accumulation. That transform differentiates only the operands that
+accumulation. In that Program a Value of any kind (Scalar, Vector, Matrix,
+Tensor, Tuple, Struct) read by several nodes gets the sum of their
+contributions: its gradient is one rank-0 Storage every reader adds to
+([`program_adjoint_ssa.md`](program_adjoint_ssa.md)). That transform differentiates only the operands that
 depend on a `wrt` input: a node none of whose operands vary contributes no
 backward node, and a constant operand of a varied node, such as a scale
 factor, gets no gradient, so its kernel VJP never computes one.
@@ -473,7 +476,7 @@ graphics remains unsupported.
 
 CPU acceptance covers direct and cooked structured Storage VJP, recursive
 aggregate tangents, multiple outputs, owner aliases, signed-stride descriptors,
-multi-invocation cotangent carriers, dynamic control flow, scratch overwrite,
+multi-invocation launches, dynamic control flow, scratch overwrite,
 finite differences, and deterministic reusable pullbacks. Runtime acceptance
 also covers tape allocator ABI, ownership, memory charging, failure latching,
 and public exception containment. Supported GPU backends cover canonical
@@ -495,6 +498,23 @@ no Value ABI layout, so it can never be taped, and a wrapped and clamped
 window start would otherwise fail the gradient. Replay legality (whether a
 loop or branch can be reconstructed) keeps the cap of 8, since a larger one
 changes which loops are replayed.
+
+A dynamic index without a recipe, such as a scatter destination loaded from
+Storage, is saved through the operands of its pure definition. Each operand
+takes its own source, and only one whose selected source is a capture gets a
+tape slot. A reloaded destination therefore costs no tape, and the reverse
+pass rebuilds the index from the reloaded operand. A record leaf that no
+capture writes would leave the backward reading a tape that does not exist.
+
+A loop carries the adjoint of a carried value whenever that value is active
+inside the body, even when the loop's result is dead. A store in the body
+reads the carried value, so its adjoint reaches earlier iterations and the
+loop's initial value.
+
+An output element that one invocation writes more than once receives its
+cotangent only at its last store; an earlier store or additive write to it gets
+zero. A kernel that may do so takes that cotangent writable, on a copy the
+Program VJP makes, and each reverse store consumes the element it reads.
 
 A branch is reconstructed instead of taped when its predicate is. Shape
 queries are pure for this purpose, so a bounds guard over `gid` and a

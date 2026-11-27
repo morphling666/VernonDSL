@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 
 from ..diagnostics import CompileError
 from ..frontend.model import ConcreteType
-from .model import HostFunctionInfo, HostProgram
+from .model import HostFunctionInfo, HostProgram, reached_nodes
 from .values import element_of
 
 Path = tuple[str, ...]
@@ -104,7 +104,7 @@ class OwnershipChecker:
         self.params = {
             name: index for index, (name, value_type) in enumerate(info.parameters) if self.is_class(value_type)
         }
-        self.body = [node for statement in info.source.body for node in ast.walk(statement)]
+        self.body = list(reached_nodes(info.source.body))
         typed_class = [
             node
             for node in self.body

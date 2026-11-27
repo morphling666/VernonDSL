@@ -1,6 +1,6 @@
 // RUN: %not %vernon-opt --vernon-validate %s 2>&1 | %FileCheck %s
 //
-// CHECK-COUNT-12: ordinary device TensorView store is not proven lane-exclusive
+// CHECK-COUNT-13: ordinary device TensorView store is not proven lane-exclusive
 // CHECK: scatter_add 'disjoint' hint requires a lane-exclusive global invocation index proof
 
 module attributes {vernon.compiler_contract_version = 1 : i64, vernon.program_version = 2 : i64} {
@@ -202,6 +202,26 @@ module attributes {vernon.compiler_contract_version = 1 : i64, vernon.program_ve
       "vernon.store"(%value, %output, %group_x)
           : (f32, !vernon.tensor_view<f32, [-1], "write", "device">, index) -> ()
     }
+    return
+  }
+
+  // A helper's store is proven at each call, where its index meets the entry's lanes.
+  func.func @store_first(%output: !vernon.tensor_view<f32, [-1], "write", "device">, %value: f32) {
+    %zero = arith.constant 0 : index
+    "vernon.store"(%value, %output, %zero)
+        : (f32, !vernon.tensor_view<f32, [-1], "write", "device">, index) -> ()
+    return
+  }
+
+  func.func @constant_store_through_helper(
+      %output: !vernon.tensor_view<f32, [-1], "write", "device"> {
+        vernon.interface = "resource", vernon.set = 0 : i64, vernon.binding = 0 : i64
+      },
+      %value: f32) attributes {
+        vernon.entry, vernon.stage = "compute",
+        vernon.workgroup_size = array<i32: 4, 1, 1>
+      } {
+    func.call @store_first(%output, %value) : (!vernon.tensor_view<f32, [-1], "write", "device">, f32) -> ()
     return
   }
 

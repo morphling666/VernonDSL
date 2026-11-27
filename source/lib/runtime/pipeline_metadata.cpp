@@ -262,7 +262,6 @@ bool parseReflection(const nlohmann::json &root, const std::string &selected, Re
             argument.kind = value["kind"].get<std::string>();
             argument.autodiffRole = value.value("vernon.autodiff_role", value.value("role", ""));
             argument.access = value.value("access", "");
-            argument.autodiffCarrier = value.value("vernon.autodiff_carrier", "");
             if (const auto layout = value.find("value_layout"); layout != value.end() && layout->is_object())
                 if (const auto leaves = layout->find("leaves"); leaves != layout->end() && leaves->is_array())
                     argument.canonicalBytes =

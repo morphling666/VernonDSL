@@ -119,8 +119,14 @@ struct DeviceState {
     DeviceState(const DeviceState &) = delete;
     DeviceState &operator=(const DeviceState &) = delete;
 
-    bool initialize(uint32_t deviceIndex, std::string &error);
+    // `flags` are VernonHalDeviceFlagBits; VALIDATION enables the Khronos validation layer where it is installed.
+    bool initialize(uint32_t deviceIndex, uint32_t flags, std::string &error);
     void shutdown();
+    // Fails with the validation messages reported since the last call, and clears them. Submissions take them before
+    // they submit, so a recording the layer rejected never runs, and waits after they wait, so the messages of
+    // submitted and executed work fail the wait that observes it.
+    bool takeValidationMessages(std::string &error);
+    bool createInstanceAndDevice(uint32_t deviceIndex, uint32_t flags, std::string &error);
     bool synchronize(std::string &error);
     bool beginCommands(VkCommandBuffer &command, std::string &error);
     // Binary semaphores a submission waits on before `waitStage` and signals once it completes; null ones are skipped.
@@ -205,6 +211,12 @@ struct DeviceState {
     bool presentation{};
     bool portabilityEnumeration{};
     bool portabilitySubset{};
+    // Null unless VALIDATION enabled the validation layer. The layer calls the messenger on whichever thread makes
+    // the call it reports, often with `mutex` held, so the messages have their own lock.
+    VkDebugUtilsMessengerEXT validationMessenger{};
+    PFN_vkDestroyDebugUtilsMessengerEXT destroyDebugUtilsMessenger{};
+    std::mutex validationMutex;
+    std::string validationMessages;
     // Null unless the instance has VK_EXT_debug_utils.
     PFN_vkCmdBeginDebugUtilsLabelEXT cmdBeginDebugUtilsLabel{};
     PFN_vkCmdEndDebugUtilsLabelEXT cmdEndDebugUtilsLabel{};

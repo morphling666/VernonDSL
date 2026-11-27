@@ -286,6 +286,8 @@ LogicalResult StoreOp::verify() {
 static bool isFloatingAtomicAddPayload(Type type) {
     if (type.isF16() || type.isF32() || type.isF64())
         return true;
+    if (auto tuple = dyn_cast<TupleType>(type))
+        return tuple.size() && llvm::all_of(tuple.getTypes(), isFloatingAtomicAddPayload);
     auto shaped = dyn_cast<ShapedType>(type);
     return shaped && shaped.hasStaticShape() && isFloatingAtomicAddPayload(shaped.getElementType());
 }
@@ -300,7 +302,7 @@ static LogicalResult verifyAtomicPayload(Operation *operation, TensorViewType vi
     if (kind != "add" && elementType.isSignlessInteger(32))
         return success();
     return operation->emitOpError(
-        "requires matching i32 types, or f16/f32/f64 scalar or statically shaped tensor types for atomic add");
+        "requires matching i32 types, or f16/f32/f64 scalar, statically shaped tensor or tuple types for atomic add");
 }
 
 LogicalResult AtomicOp::verify() {
@@ -333,14 +335,8 @@ static LogicalResult verifyAccumulationContribution(Operation *operation, Value 
     if (indices.size() != view.getShape().size())
         return operation->emitOpError("requires one index per TensorView dimension");
     Type elementType = view.getElementType();
-    Type scalarType = elementType;
-    if (auto shaped = dyn_cast<ShapedType>(elementType)) {
-        if (!shaped.hasStaticShape())
-            return operation->emitOpError("requires statically shaped gradient elements");
-        scalarType = shaped.getElementType();
-    }
-    if (!scalarType.isF16() && !scalarType.isF32() && !scalarType.isF64())
-        return operation->emitOpError("requires floating scalar or tensor gradient storage");
+    if (!isFloatingAtomicAddPayload(elementType))
+        return operation->emitOpError("requires floating scalar, statically shaped tensor or tuple gradient storage");
     if (value.getType() != elementType)
         return operation->emitOpError("contribution type must match the storage element type");
     return success();

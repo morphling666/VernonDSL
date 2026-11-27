@@ -165,7 +165,7 @@ RuntimeResult<void> probeBackend(VernonRuntimeBackend backend, std::string &diag
 #if defined(VERNON_HAS_VULKAN_RUNTIME)
     {
         hal::vulkan::DeviceState probe;
-        if (probe.initialize(0, diagnostic))
+        if (probe.initialize(0, 0, diagnostic))
             return RuntimeResult<void>{ok()};
         return runtimeFailure(RuntimeErrorCode::DeviceFailure, "probe_backend");
     }

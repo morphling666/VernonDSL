@@ -22,6 +22,26 @@ constexpr uint64_t kMaximumRematerializationCost = 8;
 // legality checks keep the normal budget, since raising it there changes which loops are replayed.
 constexpr uint64_t kMaximumIndexRematerializationCost = 32;
 
+// The indices the reverse pass rebuilds for an operation: those of every Storage access and Tensor element access
+// it reverses, additive effects included.
+ValueRange reversedAccessIndices(Operation *operation) {
+    if (auto load = dyn_cast<LoadOp>(operation))
+        return load.getIndices();
+    if (auto store = dyn_cast<StoreOp>(operation))
+        return store.getIndices();
+    if (auto reduce = dyn_cast<ReduceSumOp>(operation))
+        return reduce.getIndices();
+    if (auto scatter = dyn_cast<ScatterAddOp>(operation))
+        return scatter.getIndices();
+    if (auto atomic = dyn_cast<AtomicOp>(operation))
+        return atomic.getIndices();
+    if (auto extract = dyn_cast<tensor::ExtractOp>(operation))
+        return extract.getIndices();
+    if (auto insert = dyn_cast<tensor::InsertOp>(operation))
+        return insert.getIndices();
+    return {};
+}
+
 FailureOr<uint64_t> checkedAdd(uint64_t left, uint64_t right) {
     if (left > std::numeric_limits<uint64_t>::max() - right)
         return failure();
@@ -595,16 +615,7 @@ FailureOr<VernonAutodiffTapePlan> planAutodiffTape(func::FuncOp function, const 
                     return false;
             }
         }
-        ValueRange indices;
-        if (auto load = dyn_cast<LoadOp>(operation))
-            indices = load.getIndices();
-        else if (auto store = dyn_cast<StoreOp>(operation))
-            indices = store.getIndices();
-        else if (auto extract = dyn_cast<tensor::ExtractOp>(operation))
-            indices = extract.getIndices();
-        else if (auto insert = dyn_cast<tensor::InsertOp>(operation))
-            indices = insert.getIndices();
-        return llvm::all_of(indices, [&](Value index) {
+        return llvm::all_of(reversedAccessIndices(operation), [&](Value index) {
             return succeeded(buildAutodiffRematerializationRecipe(index, function, isAvailableRoot));
         });
     };
@@ -827,12 +838,13 @@ FailureOr<VernonAutodiffTapePlan> planAutodiffTape(func::FuncOp function, const 
     }
     DenseSet<Value> plannedRequirements;
     DenseSet<Value> plannedResidualValues;
-    DenseSet<Value> plannedSourceValues;
+    DenseMap<Value, AdResidualSourceKind> plannedSourceKinds;
     uint64_t selectedCaptureBytes = 0;
     auto appendSourceSelections = [&](Value value, const ValueAbiLayout &layout, std::optional<unsigned> owner,
                                       const FailureOr<AdRematerializationRecipe> &recipe) {
-        if (!plannedSourceValues.insert(value).second)
-            return AdResidualSourceKind::Unsupported;
+        if (auto [planned, inserted] = plannedSourceKinds.try_emplace(value, AdResidualSourceKind::Unsupported);
+            !inserted)
+            return planned->second;
         AdResidualSourceKind selectedKind = AdResidualSourceKind::Unsupported;
         for (auto [leafIndex, unused] : llvm::enumerate(layout.leaves)) {
             (void)unused;
@@ -961,7 +973,15 @@ FailureOr<VernonAutodiffTapePlan> planAutodiffTape(func::FuncOp function, const 
                 selectedKind = owner ? AdResidualSourceKind::DynamicCapture : AdResidualSourceKind::StaticCapture;
             plan.memoryPlan.sourceSelections.push_back(std::move(selection));
         }
+        plannedSourceKinds[value] = selectedKind;
         return selectedKind;
+    };
+    // A value the reverse pass rebuilds from its selected source needs no tape slot; giving it one anyway leaves a
+    // record leaf that no capture writes when nothing else needs a tape.
+    auto rebuiltFromSource = [](AdResidualSourceKind kind) {
+        return kind == AdResidualSourceKind::PureRematerialization ||
+               kind == AdResidualSourceKind::ExactVersionReload || kind == AdResidualSourceKind::Builtin ||
+               kind == AdResidualSourceKind::PrimalArgument;
     };
     auto appendResidualIntervals = [&](Value value, const ValueAbiLayout &layout, uint64_t lifetimeEnd,
                                        bool rematerialized, uint64_t recomputationCost,
@@ -1026,7 +1046,7 @@ FailureOr<VernonAutodiffTapePlan> planAutodiffTape(func::FuncOp function, const 
             FailureOr<AdRematerializationRecipe> recipe =
                 buildReconstructionRecipe(value, isAvailablePlanningRoot, &exactReloadRoots);
             for (Value root : exactReloadRoots) {
-                if (root == value || plannedSourceValues.contains(root))
+                if (root == value || plannedSourceKinds.contains(root))
                     continue;
                 const ValueAbiLayout *rootLayout = analysis.getValueAbi(root);
                 if (!rootLayout || appendSourceSelections(root, *rootLayout, owningRegion(root),
@@ -1040,10 +1060,7 @@ FailureOr<VernonAutodiffTapePlan> planAutodiffTape(func::FuncOp function, const 
             if (!llvm::is_contained(exactReloadRoots, value))
                 selectedRecipe = std::move(recipe);
             AdResidualSourceKind selectedSource = appendSourceSelections(value, *layout, owner, selectedRecipe);
-            const bool externalPrimal = selectedSource == AdResidualSourceKind::Builtin ||
-                                        selectedSource == AdResidualSourceKind::PrimalArgument;
-            const bool rematerialized = selectedSource == AdResidualSourceKind::PureRematerialization ||
-                                        selectedSource == AdResidualSourceKind::ExactVersionReload || externalPrimal;
+            const bool rematerialized = rebuiltFromSource(selectedSource);
             if (!rematerialized && failed(builder.add(value, *layout))) {
                 operation->emitError("cannot lay out a rule-required primal value on the autodiff tape");
                 return failure();
@@ -1092,19 +1109,16 @@ FailureOr<VernonAutodiffTapePlan> planAutodiffTape(func::FuncOp function, const 
             }
         }
         if (index.getType().isIntOrFloat()) {
-            const ValueAbiLayout *layout = analysis.getValueAbi(index);
-            if (layout) {
-                appendSourceSelections(index, *layout, owningRegion(index), recipe);
-                if (failed(builder.add(index, *layout)))
-                    return failure();
-                return appendResidualIntervals(index, *layout, lifetimeEnd, false, 0, diagnostic);
-            }
-            FailureOr<ValueAbiLayout> canonical =
-                getValueStorageLayout(index.getType(), function->getParentOfType<ModuleOp>());
-            if (failed(canonical) || failed(builder.add(index, *canonical)))
+            const ValueAbiLayout *knownLayout = analysis.getValueAbi(index);
+            FailureOr<ValueAbiLayout> layout =
+                knownLayout ? FailureOr<ValueAbiLayout>(*knownLayout)
+                            : getValueStorageLayout(index.getType(), function->getParentOfType<ModuleOp>());
+            if (failed(layout))
                 return failure();
-            appendSourceSelections(index, *canonical, owningRegion(index), recipe);
-            return appendResidualIntervals(index, *canonical, lifetimeEnd, false, 0, diagnostic);
+            const bool rebuilt = rebuiltFromSource(appendSourceSelections(index, *layout, owningRegion(index), recipe));
+            if (!rebuilt && failed(builder.add(index, *layout)))
+                return failure();
+            return appendResidualIntervals(index, *layout, lifetimeEnd, rebuilt, 0, diagnostic);
         }
         Operation *defining = index.getDefiningOp();
         if (!defining || defining->getNumRegions() != 0)
@@ -1117,16 +1131,8 @@ FailureOr<VernonAutodiffTapePlan> planAutodiffTape(func::FuncOp function, const 
     for (const AutodiffOperationActivity &activity : analysis.getOperations()) {
         if (!activity.active)
             continue;
-        ValueRange indices;
-        if (auto load = dyn_cast<LoadOp>(activity.operation))
-            indices = load.getIndices();
-        else if (auto store = dyn_cast<StoreOp>(activity.operation))
-            indices = store.getIndices();
-        else if (auto extract = dyn_cast<tensor::ExtractOp>(activity.operation))
-            indices = extract.getIndices();
-        else if (auto insert = dyn_cast<tensor::InsertOp>(activity.operation))
-            indices = insert.getIndices();
-        else
+        ValueRange indices = reversedAccessIndices(activity.operation);
+        if (indices.empty())
             continue;
         std::optional<unsigned> owner = indices.empty() ? std::nullopt : owningRegion(indices.front());
         RecordBuilder &builder = owner ? regionBuilders[*owner] : invocationBuilder;

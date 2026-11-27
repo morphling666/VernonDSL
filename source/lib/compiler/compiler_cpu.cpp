@@ -286,6 +286,17 @@ std::string cpuObjectFilename(const llvm::Triple &triple) {
     return triple.isOSBinFormatCOFF() ? "module.obj" : "module.o";
 }
 
+// Each IR rewrite of our own is verified before anything consumes it: the optimizer and the object emitter assume
+// valid input, and addPassesToEmitFile adds no verifier of its own.
+bool verifyLlvmModule(const llvm::Module &module, llvm::StringRef producer, std::string &diagnostics) {
+    std::string details;
+    llvm::raw_string_ostream stream(details);
+    if (!llvm::verifyModule(module, &stream))
+        return true;
+    diagnostics = (producer + " produced invalid LLVM IR: " + details).str();
+    return false;
+}
+
 bool emitCpuObject(llvm::Module &module, const std::vector<vernon::CpuAbiWrapperMetadata> &entries,
                    llvm::TargetMachine &targetMachine, std::string &object, std::string &diagnostics) {
     std::unique_ptr<llvm::Module> codegenModule = llvm::CloneModule(module);
@@ -293,6 +304,8 @@ bool emitCpuObject(llvm::Module &module, const std::vector<vernon::CpuAbiWrapper
         diagnostics = llvm::toString(std::move(error));
         return false;
     }
+    if (!verifyLlvmModule(*codegenModule, "CPU static registration", diagnostics))
+        return false;
     llvm::SmallVector<char> bytes;
     llvm::raw_svector_ostream stream(bytes);
     llvm::legacy::PassManager passManager;
@@ -592,6 +605,8 @@ CpuCompileResult compileCpu(PreparedModule &prepared, const CpuCodegenOptions &o
             return CpuCompileResult::CodegenFailure;
         }
     }
+    if (!verifyLlvmModule(*llvmModule, "CPU ABI wrapper emission", diagnostics))
+        return CpuCompileResult::CodegenFailure;
     {
         llvm::LoopAnalysisManager loopAnalyses;
         llvm::FunctionAnalysisManager functionAnalyses;
@@ -606,18 +621,12 @@ CpuCompileResult compileCpu(PreparedModule &prepared, const CpuCodegenOptions &o
         llvm::ModulePassManager optimization = passBuilder.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O2);
         optimization.run(*llvmModule, moduleAnalyses);
     }
-    if (llvm::verifyModule(*llvmModule, &llvm::errs())) {
-        diagnostics = "generated CPU LLVM IR failed verification";
-        return CpuCompileResult::CodegenFailure;
-    }
     if (llvm::Error error = vernon::lowerCpuHalfConversions(*llvmModule, *objectTargetMachine)) {
         diagnostics = llvm::toString(std::move(error));
         return CpuCompileResult::CodegenFailure;
     }
-    if (llvm::verifyModule(*llvmModule, &llvm::errs())) {
-        diagnostics = "CPU f16 legalization produced invalid LLVM IR";
+    if (!verifyLlvmModule(*llvmModule, "CPU f16 legalization", diagnostics))
         return CpuCompileResult::CodegenFailure;
-    }
     std::string object;
     if (!emitCpuObject(*llvmModule, entries, *objectTargetMachine, object, diagnostics))
         return CpuCompileResult::CodegenFailure;

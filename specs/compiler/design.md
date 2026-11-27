@@ -1022,6 +1022,23 @@ is exact wherever the original is defined; `a == 0` and signed `SMIN / -1` are
 undefined, so any result is a valid refinement. CUDA and CPU keep the idiom
 because LLVM recognizes it as a multiply-with-overflow check.
 
+## Narrowing truncations on OpenGL
+
+NVIDIA's OpenGL compiler (driver 610.88, also for GLES) narrows an unsigned
+truncation to 8 or 16 bits and then drops it when its range analysis takes the
+operand to fit already, which it gets wrong after a product of masked operands
+or a floor division: `((a & 1023) * (b & 1023)) & 65535` yields the whole
+product. `& 0xFF`, `& 0xFFFF`, `% 256`, `% 65536` and `(x << 16) >> 16` all
+fail; masks of other widths, signed truncations and the same SPIR-V through
+Vulkan or D3D12 are correct. The program generator found it. The OpenGL and
+GLES pipelines therefore respell those truncations as `x ^ (x & ~mask)` on the
+SPIR-V module, after every folding pass, so the spelling reaches the driver.
+The driver also assembles the mask from disjoint selections of one value, such
+as `(x & 65534) | (x & 1)`; any tree of `|`, `^` or `+` over disjoint constant
+masks whose union is `0xFF` or `0xFFFF` is respelled the same way.
+`regressions/narrowing_truncations.py` holds the reproducer, and
+`test_regressions.py` checks the respelling without a GPU.
+
 ## Device library small matrices
 
 `vernon_dsl.lib._matrix` (`specs/language/device_library.md`, "Small matrices") is DSL source, not compiler
@@ -1059,6 +1076,8 @@ above it, which absorbs the rounding error of the division.
 A zero result takes the sign of `a / b`, and a zero divisor returns `a / b`.
 The frontend emits it, so every backend and compiled host code share one
 expansion. Integer division by zero and `SMIN // -1` are undefined.
+`/=` on an integer target is rejected rather than truncated, since Python would
+rebind the name to a float; `//=` is the integer spelling.
 
 ## Integer and mask builtins
 
@@ -1107,6 +1126,237 @@ large magnitude. That definition is also NaN for a finite dividend over an
 infinite divisor, so both SPIR-V converters select the dividend there, as C's
 `fmod` does; the guard is two compares and a select, and CPU and CUDA keep a
 bare `fmod`.
+
+## Reference interpreter
+
+`vernon_dsl.testing.run_kernel` is the oracle that runtime tests compare
+backends against (`python/tests/reference_differential.py`). It interprets the
+specialized source AST with the types and operations that
+`Compiler().analyze_request` records, before any lowering pass, so a bug in
+lowering, MLIR or a backend cannot also produce its answer. Specialization folds
+literal expressions before typing; constant folding and type analysis are the
+only steps it shares with the compiler. The hand-computed acceptance oracles
+anchor it there: `test_reference.py` requires it to reproduce every
+`float_buffer` acceptance, and those values stay hand-written rather than
+generated from the reference.
+
+Undefined behavior raises `ReferenceViolation` instead of yielding a value:
+- data races, tracked per element as the last writer, its readers, the
+  workgroup and a barrier epoch;
+- out-of-range indices;
+- reads of unwritten workgroup memory;
+- integer division by zero;
+- a zero `range` step;
+- a barrier that not every invocation reaches.
+
+A workgroup's invocations run as generators that yield at each barrier, and all
+of them must wait at the same barrier. Atomics apply in invocation order, so
+tests compare only results that don't depend on that order. Constructs the
+interpreter does not model, such as textures, graphics stages and subgroups,
+raise `ReferenceUnsupported`, never an approximation. Float comparison is exact
+by default; `ARITHMETIC` allows 4 ULP and `TRANSCENDENTAL` adds `2**-11`
+absolute, the Vulkan bound for `sin` and `cos`.
+
+## Metamorphic rewrites
+
+`vernon_dsl.testing.metamorphic` rewrites a kernel's module so that its meaning
+cannot change, after GraphicsFuzz and spirv-fuzz (Donaldson et al., "Automated
+Testing of Graphics Shader Compilers", OOPSLA 2017). A variant must keep the
+original's reference results and every backend must reproduce them; a contract
+case must keep each diagnostic, frontend or native, and the construct it points
+at. Rewrites work on source rather than the typed model so that
+specialization, inference and lowering all see the variant. A variant is a
+module file of its own, since the compiler reads kernels from files.
+
+Each rewrite applies only where it is an identity under the contract, never
+where a variant would be rejected for a reason unrelated to the bug it hunts:
+- A name first bound in a block is unknown after it, so a statement is wrapped
+  in `if True:` or a one-iteration loop only when later code reads no name it
+  binds. Returning on every path is checked without folding constants, so a
+  value-returning function's last statement stays.
+- A value typed by its literals alone takes its type from its use, so it never
+  moves into a temporary or helper.
+- Allocation, `static` loops, `discard` and `workgroup_uniform` stay in their
+  function; values computed from a texture or sampler stay, since implicit
+  sampling must name an entry's own parameters. An extracted helper keeps the
+  enclosing helper's decorator, so a shared function stays host-callable.
+- The guard's false condition comes from a parameter (`view.shape[0] < 0`,
+  `n != n`, `id[0] < 0`), never a constant the frontend could fold, and never
+  from a lane id in a function with a barrier.
+
+## Program generator
+
+`vernon_dsl.testing.generator` generates random kernels in the manner of Csmith
+(Yang et al., "Finding and Understanding Bugs in C Compilers", PLDI 2011). It
+builds well-defined programs from a seeded `numpy` generator over a typed IR,
+renders them as source, and judges them with the reference interpreter and the
+metamorphic rewrites. Undefined behavior is ruled out by construction, not
+filtered after generation:
+- indices are masked;
+- divisors are `(x & 7) + 1`;
+- operands of `*`, `<<` and conversions are clamped or masked;
+- assignments clamp to ±2^16.
+
+So no signed value overflows, and every `f32` stays an integer below 2^24,
+which every backend computes exactly whatever it contracts or flushes; results
+compare bit for bit. `hypothesis` was rejected as a new dependency, and its
+shrinking does not respect scoping. The reducer, in the manner of C-Reduce, works
+on the IR: each step applies one edit that lowers the node count and keeps the
+failure kind, and it skips any edit that would carry `break` or `continue` out of
+its loop. The result is therefore 1-minimal and still a program. Literal-only
+operands are avoided, because the frontend folds them before typing and the
+operation would never reach the compiler.
+
+## Robustness fuzzing
+
+`vernon_dsl.testing.frontend_fuzz` mutates the ASTs of known-good sources (the
+contract cases, the Host programs, generated kernels) instead of generating
+from a grammar: a few edits of a valid program reach typing, lowering and the
+native verifier, while random ASTs mostly die in the parser. Only mutants that
+Python compiles are kept. The oracle accepts success or a `CompileError` located
+in the source; any other exception, or a native diagnostic that points outside
+the source, is a finding. Findings deduplicate on the exception type and the
+innermost `vernon_dsl` frame, and a greedy statement- and expression-level
+reducer minimizes them. The first runs found nine distinct bugs, now fixed and
+guarded by regressions. They settled these language rules:
+- integer literals outside their type, and float literals that become infinite
+  at their type, are rejected; a literal argument of `u32(...)` takes that type,
+  so `vd.u32(0xFFFFFFFF)` stays writable; `inf` and `nan` are emitted as bit patterns,
+  because MLIR does not parse them as float literals;
+- statements after a block's first `return`, `break` or `continue` are not
+  typed, so every walk over a Host body goes through `reached_nodes`, and the
+  emitters stop at the jump;
+- Host syntax is a closed list of statement kinds, and `is` is rejected.
+
+`compiler_c_api_fuzz_target.cpp` is a libFuzzer target over the native C API.
+The first input line selects a call (validate, plan, compile for a target, load,
+link, finalize) and `----` lines separate its payloads. The oracle requires a
+result with a known status, and a diagnostic for every rejection.
+`VERNON_STATUS_INTERNAL_ERROR` is no finding, because the backends report a
+well-formed but unsupported module (no entry points, a missing capability) with
+that status too. Sanitizers catch memory errors. `VERNON_ENABLE_FUZZER` builds
+the target. Every build runs its replay driver over the lit modules, the checked-in
+seeds, and the MLIR that the frontend emits for the contract cases and the
+generated programs, so the corpus follows the language.
+
+## VJP gradient oracle
+
+`vernon_dsl.testing.check_vjp` judges a pullback against central differences of
+the program's own primal, compiled in f64 on the CPU, rather than against a
+hand-written reference that could share a derivation mistake. It checks the
+full Jacobian, `pullback(u) = Jᵀ u` for a few standard-normal `u`, which is
+the dot-product test over every basis direction and needs no forward-mode
+derivative. The step is `1e-6·max(1, |x|)`: the truncation error O(h²) and the
+rounding error O(ε/h) then both sit near 1e-10 relative, well inside the rtol
+1e-6 the checks use. Points stay away from kinks (`abs`, `min`, rounding
+steps), where central differences average two one-sided slopes.
+
+## Value gradients
+
+Program VJP gives each differentiated Value one owned rank-0 gradient Storage,
+`tensor_view<T(v), [], "write">` of its derivative type, and every node that
+reads the Value adds its contribution to it with the Storage DPS
+`vernon.builtin.add`. Values stay SSA in both graphs; only the gradient is
+Storage. Fan-in therefore needs no Value passed between nodes, and no
+accumulate operation beside `add`: an adjoint a Program-level Value operation
+produces (arith today, ML operators later) is copied into the rank-0 Storage
+with `vernon.builtin.copy` and then summed like any kernel's. A per-Value
+`AccumulateOp` was rejected because it duplicates `add` for one operand kind
+and every new operator would need it.
+
+A compute node publishes its share by backend:
+
+- CPU: the lanes' contributions are summed in lane order (`ResultSum`) and
+  committed additively (`ResultCommit`), so the result does not depend on
+  scheduling. The leaves of one Struct gradient share one address field.
+- GPU: one `read_write` resource per Value root, typed by the root's
+  derivative (a Struct's is the Tuple of its differentiable leaves in layout
+  order). Members are placed by ABI-leaf index rather than by `wrt` path order,
+  members not in `wrt` contribute zero, and the contribution is a
+  non-deterministic `reduce_sum`. Aggregate atomics split into per-scalar
+  atomics, and the workgroup reduction reduces one scalar at a time. The
+  SPIR-V tree reuses one scratch array per float width, with a barrier between
+  scalars so no lane overwrites slot 0 before every lane has read it.
+
+## Overwritten outputs
+
+When one invocation may store an element over an earlier write of its own (a
+store in every loop iteration, or a store after an atomic or scatter add),
+only the last write is live, so its reverse store must consume the element's
+cotangent. `getOverwrittenStorageArguments` decides this from the primal
+kernel alone, without activity, so the kernel VJP, the Python Program template
+and the profile plan all read one answer. It proves two writes distinct when
+an index position holds distinct constants, or one loop-invariant root at
+distinct offsets, or they sit in exclusive `scf.if` branches; a loop's
+iterations are distinct when an index is linear in its induction variable.
+Anything else counts as an overwrite.
+
+The consumed cotangent binds `read_write`: each reverse store loads its
+element and stores zero, keeping the forward store's `distinct` assertion.
+Forward stores are lane-exclusive, so no other invocation reads that element.
+The Program VJP passes a copy, returned as an in-place result because every
+write produces a Storage version, so the caller's cotangent is untouched. A
+false positive costs one copy; kernels without overwrites bind exactly as before.
+
+Rejected: a lane-private internal adjoint per overwritten output. It costs a
+full-output buffer per lane on the CPU, GPU lowering rejects it, and it needs
+a lane-ownership proof that control flow and `vd.scatter` kernels lack.
+
+## Source locations
+
+Every operation the frontend emits carries the location of the statement being
+lowered, so native validation reports `file:line:column: error:` as the
+frontend does, using the first file location in an MLIR location. A statement
+rather than an expression is the unit: validation rejects operations, and an
+expression lowers to several of them that would otherwise name different
+columns of one construct. A function's terminator carries the function's
+location, and a workgroup allocation the call that makes it.
+
+Operations name aliases, `loc(#locN)`, defined in a table after the module.
+Identities (stage keys, Program asset identity, structured VJP symbols) hash the
+module with every location removed, so moving or renaming a source file
+recompiles nothing and changes no asset; code generation drops locations, so
+artifacts are equal too. Native code that hands a module back to Python for
+recompilation (host-constant folding, VJP profiles) prints it with debug info,
+and MLIR's printer then places some aliases before the module and some
+locations inline, so an identity strips each alias line and each ` loc(...)`
+rather than cutting the text at its first alias.
+
+## Helpers validated in their entries
+
+Native validation judges stage legality, uniform control, memory phases and
+store ownership on a copy of the module with every helper inlined into each
+entry, the same inlining every target applies after validation. A helper is
+therefore checked in each context it runs in: its stores' indices meet the
+entry's invocation ids, its barriers sit under the caller's conditions, and its
+atomics, barriers and subgroup operations are legal exactly when the calling
+entry's stage allows them. Judging helpers alone could not do this without an
+interprocedural copy of every analysis. A helper no entry calls never runs and
+is not judged. Diagnostics keep the helper operation's own location; one
+reported from several inlined copies is shown once. Inlining detects recursion
+before cloning, and inlines callees first so each call clones a call-free body
+once.
+
+A helper's device reads therefore meet the entry's barriers. The memory-phase
+check orders a write, a barrier and a read by their structured placement. A
+barrier in a sibling branch of an `scf.if` or `scf.index_switch` that no loop
+repeats does not separate them, since no path runs both. Other placements it
+cannot order, such as across a loop's regions or in branches a loop repeats,
+are rejected. A workgroup of one invocation skips the check: no other lane's
+write exists for a barrier to publish.
+
+## Early returns and workgroup allocations
+
+After a statement that may return, or leave the enclosing loop, lowering emits
+the rest of the block under one `scf.if` on "not returned", nesting again after
+each further return, instead of guarding each statement separately. Values the
+tail computes keep their definitions in one region, so the ownership proof and
+the uniformity analysis, which follow definitions rather than branch results,
+still see a store's index derived from the invocation id. Views, textures and
+samplers bound in the tail stay inside it, since they cannot be branch results.
+`workgroup_storage` allocations are static, so lowering emits each at the start
+of its entry, which is where validation requires them, wherever the source
+creates them.
 
 ## Python control-flow type convergence
 

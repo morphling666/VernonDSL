@@ -452,6 +452,11 @@ class Kernel:
         *,
         autodiff_planning_policy: str | None = None,
     ) -> _LoweredKernel:
+        builtins = self._builtin_parameters(self._definition())
+        request = self._frontend_request(specializations, autodiff_planning_policy=autodiff_planning_policy)
+        return _LoweredKernel(Compiler().compile_request(request), builtins)
+
+    def _definition(self) -> ast.FunctionDef:
         source = parsed_source(self._file)
         function = next(
             (node for node in source.tree.body if isinstance(node, ast.FunctionDef) and node.name == self._entry),
@@ -459,13 +464,22 @@ class Kernel:
         )
         if function is None:
             raise RuntimeError("kernel functions must be top-level definitions in files")
-        builtins = self._builtin_parameters(function)
+        return function
+
+    def _frontend_request(
+        self,
+        specializations: tuple[SpecializationAssignment, ...] = (),
+        *,
+        autodiff_planning_policy: str | None = None,
+    ) -> FrontendCompileRequest:
+        """The frontend request every compile of this kernel makes; the reference interpreter analyzes the same."""
+        source = parsed_source(self._file)
         constants = tuple(
             (name, value)
             for name, value in self._globals.items()
             if name in source.loaded_names and isinstance(value, (int, float, bool))
         )
-        request = FrontendCompileRequest(
+        return FrontendCompileRequest(
             self._file,
             self._entry,
             specializations=specializations,
@@ -473,7 +487,6 @@ class Kernel:
             workgroup_size=self._workgroup_extent(specializations),
             autodiff_planning_policy=autodiff_planning_policy,
         )
-        return _LoweredKernel(Compiler().compile_request(request), builtins)
 
     def _resolved_annotations(
         self,

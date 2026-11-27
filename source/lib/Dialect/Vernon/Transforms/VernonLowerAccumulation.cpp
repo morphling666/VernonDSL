@@ -51,6 +51,18 @@ FailureOr<AtomicAddImplementation> parseImplementation(StringRef value) {
 
 AtomicAddImplementation implementationFor(Type type, StringRef addressSpace,
                                           const AccumulationTargetCapabilities &capabilities) {
+    // A tuple adds member by member, so it takes the weakest of its members' implementations.
+    if (auto tuple = dyn_cast<TupleType>(type)) {
+        AtomicAddImplementation weakest = AtomicAddImplementation::Native;
+        for (Type member : tuple.getTypes()) {
+            const AtomicAddImplementation implementation = implementationFor(member, addressSpace, capabilities);
+            if (implementation == AtomicAddImplementation::Unsupported)
+                return implementation;
+            if (implementation == AtomicAddImplementation::IntegerCompareExchange)
+                weakest = implementation;
+        }
+        return weakest;
+    }
     if (auto shaped = dyn_cast<ShapedType>(type)) {
         if (!shaped.hasStaticShape())
             return AtomicAddImplementation::Unsupported;
@@ -94,6 +106,8 @@ FailureOr<uint64_t> estimatedUniformContention(ReduceSumOp operation) {
 bool isFloatingAtomicAdd(StringRef kind, Type type) {
     if (kind != "add")
         return false;
+    if (auto tuple = dyn_cast<TupleType>(type))
+        return llvm::all_of(tuple.getTypes(), [&](Type member) { return isFloatingAtomicAdd(kind, member); });
     Type payload = type;
     if (auto shaped = dyn_cast<ShapedType>(payload)) {
         if (!shaped.hasStaticShape())

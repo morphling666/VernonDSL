@@ -82,9 +82,26 @@ $$
 t(g) = c + \sum_{a=0}^{2} \alpha_a g_a
 $$
 
-with $c, \alpha_a \in \mathbb{Z}$. Allowed constructors: constants, `gid[a]`,
-reconstructed $g_a$, `addi`/`subi`, multiplication by a **constant**. Same-width
-`bitcast` and `index_cast` of at most i32 are transparent.
+with $\alpha_a \in \mathbb{Z}$ and $c$ an integer plus launch-uniform terms.
+Allowed constructors: constants, launch-uniform values, `gid[a]`, reconstructed
+$g_a$, `addi`/`subi`, multiplication by a **constant**. Same-width `bitcast` and
+`index_cast` of at most i32 are transparent.
+
+A value is **launch-uniform** when every invocation of the launch computes it
+alike. That covers:
+- an entry argument other than a builtin;
+- a region-free pure operation of uniform values;
+- a load from a `read` device view at uniform indices. No writable view of the
+  launch may alias it (language contract, views).
+
+A loop counter is not an entry argument, so a loop-variant value is never
+uniform; `out[gid + k]` across iterations of `k` really can collide. A uniform
+term moves every invocation's index by the same amount, so injectivity is
+decided by the $\alpha_a$ alone. The terms stay symbolic as (value,
+coefficient) pairs: the barrier communication check compares normalized
+indices, and two indices agree only when their terms do. This admits the
+common `out[base + gid]`, where `base` is a slice offset read from a buffer
+or passed as a scalar.
 
 `div`, `rem`, and `trunci` are **not** affine. They abort the affine path
 (`invalidArithmetic`) rather than becoming “unknown”. Any other `index_cast`
@@ -246,7 +263,9 @@ from `output.shape`.
 
 A store is **workgroup-owned** when indices are affine in `workgroup_id`
 (unique-axis matching, unused workgroup axes listed as `unit_grid_axes`)
-rather than in $g$. Many local lanes of one workgroup then share the index,
+rather than in $g$. `gid[a] // W_a`, with $W_a$ the static workgroup extent,
+normalizes to `workgroup_id[a]` exactly, since $g_a = q_a W_a + l_a$ with
+$0 \le l_a < W_a$; any other divisor stays non-affine. Many local lanes of one workgroup then share the index,
 so the store is **not** invocation-owned unless only one lane executes it.
 
 A **leader guard** is a nest of `scf.if` whose condition is

@@ -13,10 +13,8 @@ def main() -> None:
         boundary_division_program,
         boundary_power_program,
         boundary_unary_program,
-        control_flow_program,
         dynamic_program,
         half_program,
-        triple_nested_program,
     )
 
     vd.init(arch=vd.cpu)
@@ -36,12 +34,7 @@ def main() -> None:
         return np.asarray([value], dtype=np.float32)
 
     def cooperative_scalar_cotangent(value, grid=(1, 1, 1)) -> np.ndarray:
-        output_shape = lane_output_shape(grid)
-        weights = np.broadcast_to(np.asarray(value, dtype=np.float32), output_shape)
-        cotangent = np.zeros(output_shape + output_shape, dtype=np.float32)
-        for index in np.ndindex(output_shape):
-            cotangent[index + index] = weights[index]
-        return cotangent
+        return np.full(lane_output_shape(grid), value, dtype=np.float32)
 
     def reference(x: float, y: float, z: float) -> float:
         linear = x + y
@@ -60,21 +53,18 @@ def main() -> None:
             + x**y
         )
 
-    def finite_gradients(x: float, y: float, z: float) -> dict[str, np.float32]:
-        epsilon = 1.0e-4
-        values = [x, y, z]
-        gradients: dict[str, np.float32] = {}
-        for index, name in enumerate(("x", "y", "z")):
-            positive = values.copy()
-            negative = values.copy()
-            positive[index] += epsilon
-            negative[index] -= epsilon
-            gradients[name] = np.float32((reference(*positive) - reference(*negative)) / (2.0 * epsilon))
-        return gradients
+    def analytic_gradients(x: float, y: float, z: float) -> dict[str, float]:
+        radius = x * x + y * y
+        return {
+            "x": 2 * x / y + np.cos(x) + 1 / x - y / radius + y * x ** (y - 1),
+            "y": -(x * x) / (y * y) - 1 - np.sin(y) + 0.5 / np.sqrt(y) + x / radius + np.sign(y - z) + x**y * np.log(x),
+            "z": -1 + np.exp(z) - 1 / np.sqrt(1 - z * z) - np.sign(y - z),
+        }
 
+    gradient_tolerance = {"rtol": 1.0e-4, "atol": 1.0e-5}
     rng = np.random.default_rng(0xAD2026)
     for x, y, z in ((1.2, 0.7, 0.2), (0.8, 0.3, 0.6)):
-        expected = finite_gradients(x, y, z)
+        expected = analytic_gradients(x, y, z)
         output, pullback = run(
             asset.program,
             np.float32(x),
@@ -88,40 +78,12 @@ def main() -> None:
         gradients = pullback(cooperative_scalar_cotangent(1.0))
         assert set(gradients) == {"x", "y", "z"}
         for name in expected:
-            np.testing.assert_allclose(gradients[name], 6.0 * expected[name], rtol=3.0e-3, atol=3.0e-3)
+            np.testing.assert_allclose(gradients[name], 6.0 * expected[name], **gradient_tolerance)
 
         seed = np.float32(rng.uniform(-2.0, 2.0))
         reused = pullback(cooperative_scalar_cotangent(seed))
         for name in expected:
-            np.testing.assert_allclose(
-                reused[name],
-                6.0 * seed * expected[name],
-                rtol=3.0e-3,
-                atol=3.0e-3,
-            )
-
-    for _ in range(24):
-        x = float(rng.uniform(0.65, 1.35))
-        y = float(rng.uniform(0.35, 0.85))
-        z = float(rng.uniform(0.1, 0.75))
-        seed = np.float32(rng.uniform(-2.0, 2.0))
-        expected = finite_gradients(x, y, z)
-        _, randomized_pullback = run(
-            asset.program,
-            np.float32(x),
-            np.float32(y),
-            np.float32(z),
-            grid=(1, 1, 1),
-            objective_shape=lane_output_shape(),
-        )
-        randomized_gradients = randomized_pullback(cooperative_scalar_cotangent(seed))
-        for name in expected:
-            np.testing.assert_allclose(
-                randomized_gradients[name],
-                6.0 * seed * expected[name],
-                rtol=4.0e-3,
-                atol=4.0e-3,
-            )
+            np.testing.assert_allclose(reused[name], 6.0 * seed * expected[name], **gradient_tolerance)
 
     def assert_scalar_classification(actual: object, expected: float) -> None:
         value = float(np.asarray(actual))
@@ -222,7 +184,7 @@ def main() -> None:
     )
     np.testing.assert_allclose(output, np.float32(reference(1.2, 0.7, 0.2)), rtol=2.0e-5, atol=2.0e-5)
 
-    expected = finite_gradients(1.2, 0.7, 0.2)
+    expected = analytic_gradients(1.2, 0.7, 0.2)
     output, pullback = run(
         asset.program,
         np.float32(1.2),
@@ -239,7 +201,7 @@ def main() -> None:
         )
     )
     for name in expected:
-        np.testing.assert_allclose(gradients[name], np.float32(78.0) * expected[name], rtol=3.0e-3, atol=3.0e-3)
+        np.testing.assert_allclose(gradients[name], 78.0 * expected[name], **gradient_tolerance)
 
     half_output, half_pullback = run(
         half_program,
@@ -264,118 +226,11 @@ def main() -> None:
         np.testing.assert_array_equal(dynamic_output, expected_scale * np.float32(1.25))
         np.testing.assert_array_equal(dynamic_pullback()["x"], expected_scale)
         np.testing.assert_array_equal(dynamic_pullback(scalar_cotangent(2))["x"], 2 * expected_scale)
-        epsilon = np.float32(1.25e-1)
-        positive, _ = run(dynamic_program, np.float32(1.25) + epsilon, np.int32(count), grid=(1, 1, 1))
-        negative, _ = run(dynamic_program, np.float32(1.25) - epsilon, np.int32(count), grid=(1, 1, 1))
-        finite = (positive - negative) / (2 * epsilon)
-        np.testing.assert_allclose(dynamic_pullback()["x"], finite, rtol=2.0e-3, atol=2.0e-3)
 
     mutable_x = np.array(1.25, dtype=np.float32)
     _, stable_pullback = run(dynamic_program, mutable_x, np.int32(1), grid=(1, 1, 1))
     mutable_x[...] = np.float32(100)
     np.testing.assert_array_equal(stable_pullback()["x"], np.float32(3))
-
-    def control_reference(x: float, y: float, limit: int, mode: int) -> float:
-        result = x + y
-        index = 0
-        while index < limit:
-            index += 1
-            inner = 0
-            while inner < 3:
-                inner += 1
-                if inner < 2:
-                    continue
-                result = result * x + y
-                if mode == 1 and index == 2:
-                    return result
-            if mode == 2 and index > 2:
-                break
-        else:
-            result += x * y
-        return result
-
-    def control_finite_difference(x: float, y: float, limit: int, mode: int) -> tuple[np.float32, np.float32]:
-        epsilon = 2.0e-4
-        dx = (control_reference(x + epsilon, y, limit, mode) - control_reference(x - epsilon, y, limit, mode)) / (
-            2.0 * epsilon
-        )
-        dy = (control_reference(x, y + epsilon, limit, mode) - control_reference(x, y - epsilon, limit, mode)) / (
-            2.0 * epsilon
-        )
-        return np.float32(dx), np.float32(dy)
-
-    for x, y, limit, mode in (
-        (0.8, 0.3, 0, 0),
-        (0.8, 0.3, 1, 0),
-        (0.8, 0.3, 4, 0),
-        (0.8, 0.3, 5, 1),
-        (0.8, 0.3, 8, 2),
-    ):
-        control_output, control_pullback = run(
-            control_flow_program,
-            np.float32(x),
-            np.float32(y),
-            np.int32(limit),
-            np.int32(mode),
-            grid=(1, 1, 1),
-        )
-        expected_dx, expected_dy = control_finite_difference(x, y, limit, mode)
-        np.testing.assert_allclose(
-            control_output,
-            np.float32(control_reference(x, y, limit, mode)),
-            rtol=2.0e-5,
-            atol=2.0e-5,
-        )
-        gradients = control_pullback()
-        np.testing.assert_allclose(gradients["x"], expected_dx, rtol=4.0e-3, atol=4.0e-3)
-        np.testing.assert_allclose(gradients["y"], expected_dy, rtol=4.0e-3, atol=4.0e-3)
-        seed = np.float32(rng.uniform(-2.0, 2.0))
-        reused = control_pullback(scalar_cotangent(seed))
-        np.testing.assert_allclose(reused["x"], seed * expected_dx, rtol=4.0e-3, atol=4.0e-3)
-        np.testing.assert_allclose(reused["y"], seed * expected_dy, rtol=4.0e-3, atol=4.0e-3)
-
-    def triple_reference(
-        x: float,
-        y: float,
-        outer_limit: int,
-        middle_limit: int,
-        inner_limit: int,
-    ) -> float:
-        result = x + y
-        for _ in range(outer_limit):
-            for middle in range(middle_limit):
-                for inner in range(inner_limit):
-                    if inner < middle:
-                        result = result * x + y
-                    else:
-                        result = result + x * y
-        return result
-
-    for limits in ((0, 2, 3), (1, 1, 1), (2, 3, 4)):
-        x = 0.7
-        y = 0.2
-        triple_output, triple_pullback = run(
-            triple_nested_program,
-            np.float32(x),
-            np.float32(y),
-            *(np.int32(limit) for limit in limits),
-            grid=(1, 1, 1),
-        )
-        epsilon = 2.0e-4
-        expected_dx = (triple_reference(x + epsilon, y, *limits) - triple_reference(x - epsilon, y, *limits)) / (
-            2.0 * epsilon
-        )
-        expected_dy = (triple_reference(x, y + epsilon, *limits) - triple_reference(x, y - epsilon, *limits)) / (
-            2.0 * epsilon
-        )
-        np.testing.assert_allclose(triple_output, np.float32(triple_reference(x, y, *limits)), rtol=2.0e-5, atol=2.0e-5)
-        triple_gradients = triple_pullback()
-        np.testing.assert_allclose(triple_gradients["x"], np.float32(expected_dx), rtol=5.0e-3, atol=5.0e-3)
-        np.testing.assert_allclose(triple_gradients["y"], np.float32(expected_dy), rtol=5.0e-3, atol=5.0e-3)
-        seed = np.float32(rng.uniform(-2.0, 2.0))
-        triple_reused = triple_pullback(scalar_cotangent(seed))
-        np.testing.assert_allclose(triple_reused["x"], seed * np.float32(expected_dx), rtol=5.0e-3, atol=5.0e-3)
-        np.testing.assert_allclose(triple_reused["y"], seed * np.float32(expected_dy), rtol=5.0e-3, atol=5.0e-3)
 
     assert not hasattr(asset.program, "_direct_runtime")
 

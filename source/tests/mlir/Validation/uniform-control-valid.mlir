@@ -1,8 +1,9 @@
 // RUN: %vernon-opt --vernon-validate %s -o %t
 //
 // Barriers and collective subgroup operations under control flow every invocation of the workgroup evaluates
-// alike: parameters, the workgroup id, loop counters that combine only such values, values asserted with
-// vernon.workgroup_uniform, and helper results computed only from such values.
+// alike: parameters, the workgroup id, loop counters and carried values that combine only such values, values
+// asserted with vernon.workgroup_uniform, and helper results computed only from such values. A helper's atomics and
+// barriers are judged at each call from a compute entry.
 
 module attributes {vernon.compiler_contract_version = 1 : i64, vernon.program_version = 2 : i64} {
   func.func @asserted_bound(
@@ -83,6 +84,62 @@ module attributes {vernon.compiler_contract_version = 1 : i64, vernon.program_ve
     scf.for %i = %zero to %count step %one {
       "vernon.barrier"() {ordering = "acquire_release", scope = "workgroup"} : () -> ()
     }
+    return
+  }
+
+  func.func @carried_results(
+      %n: i32 {vernon.interface = "input", vernon.location = 0 : i64}) attributes {
+        vernon.entry, vernon.stage = "compute", vernon.workgroup_size = array<i32: 64, 1, 1>
+      } {
+    %zero = arith.constant 0 : index
+    %one = arith.constant 1 : index
+    %start = arith.constant 0 : i32
+    %step = arith.constant 1 : i32
+    %rounds = arith.index_cast %n : i32 to index
+    %total = scf.for %i = %zero to %rounds step %one iter_args(%sum = %start) -> (i32) {
+      %next = arith.addi %sum, %step : i32
+      scf.yield %next : i32
+    }
+    %positive = arith.cmpi sgt, %total, %start : i32
+    scf.if %positive {
+      "vernon.barrier"() {ordering = "acquire_release", scope = "workgroup"} : () -> ()
+    }
+    %last = scf.while (%counter = %start) : (i32) -> i32 {
+      %more = arith.cmpi slt, %counter, %n : i32
+      scf.condition(%more) %counter : i32
+    } do {
+    ^bb0(%value: i32):
+      %next = arith.addi %value, %step : i32
+      scf.yield %next : i32
+    }
+    %count = arith.index_cast %last : i32 to index
+    scf.for %i = %zero to %count step %one {
+      "vernon.barrier"() {ordering = "acquire_release", scope = "workgroup"} : () -> ()
+    }
+    return
+  }
+
+  func.func @count_and_synchronize(%counts: !vernon.tensor_view<i32, [-1], "read_write", "device">, %rounds: i32) {
+    %zero = arith.constant 0 : index
+    %one = arith.constant 1 : index
+    %increment = arith.constant 1 : i32
+    %bound = arith.index_cast %rounds : i32 to index
+    scf.for %i = %zero to %bound step %one {
+      %previous = "vernon.atomic"(%counts, %zero, %increment) {atomic_kind = "add", ordering = "relaxed"}
+          : (!vernon.tensor_view<i32, [-1], "read_write", "device">, index, i32) -> i32
+      "vernon.barrier"() {ordering = "acquire_release", scope = "workgroup"} : () -> ()
+    }
+    return
+  }
+
+  func.func @helper_synchronization(
+      %counts: !vernon.tensor_view<i32, [-1], "read_write", "device"> {
+        vernon.interface = "resource", vernon.set = 0 : i64, vernon.binding = 0 : i64
+      },
+      %n: i32 {vernon.interface = "input", vernon.location = 0 : i64}) attributes {
+        vernon.entry, vernon.stage = "compute", vernon.workgroup_size = array<i32: 64, 1, 1>
+      } {
+    func.call @count_and_synchronize(%counts, %n) : (!vernon.tensor_view<i32, [-1], "read_write", "device">, i32) -> ()
     return
   }
 }

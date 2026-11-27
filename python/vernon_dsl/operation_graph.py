@@ -176,6 +176,8 @@ class KernelParameter:
     access: str
     differentiable_input: bool
     differentiable_output: bool
+    # One invocation may store an element of it over an earlier write of its own.
+    overwritten: bool = False
 
 
 @dataclass(frozen=True)

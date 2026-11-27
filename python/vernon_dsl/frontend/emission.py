@@ -10,6 +10,7 @@ from ..bundle import canonical_json
 from ..diagnostics import CompileError
 from .abi import value_leaves
 from .autodiff_profiles import AutodiffProfilePlan
+from .locations import LocationTable
 from .model import ConcreteType
 from .type_parser import AnnotatedType
 
@@ -23,6 +24,7 @@ def emit_mlir_module(
     structs: Mapping[str, tuple[tuple[str, AnnotatedType], ...]],
     emit_function: Callable[[ast.FunctionDef], list[str]],
     error: Callable[[ast.AST, str], CompileError],
+    locations: LocationTable,
     program_transform: ProgramTransformSpec | None = None,
     autodiff_profiles: AutodiffProfilePlan | None = None,
 ) -> str:
@@ -73,4 +75,4 @@ def emit_mlir_module(
         else:
             raise error(node, f"unsupported module-level syntax: {type(node).__name__}")
     body.append("}")
-    return "\n".join(body) + "\n"
+    return "\n".join(body) + "\n" + locations.definitions()

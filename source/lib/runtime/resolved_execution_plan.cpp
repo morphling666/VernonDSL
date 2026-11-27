@@ -60,8 +60,7 @@ ExecutionPlanResult completeResolvedExecutionPlan(ResolvedExecutionPlan &plan) {
         for (size_t index = 0; index < node.projections.size(); ++index) {
             const NodeEndpointProjection &projection = node.projections[index];
             const vernon::runtime::Parameter &parameter = bindings.parameters[index];
-            if (projection.logicalLeaf || parameter.invocationCarrier || projection.target.viewTransform ||
-                isTapeValue(program.values[projection.value]) ||
+            if (projection.logicalLeaf || isTapeValue(program.values[projection.value]) ||
                 (program.values[projection.value].layout && program.values[projection.value].shape.empty()))
                 continue;
             const std::optional<shape::ConcreteShape> concrete =

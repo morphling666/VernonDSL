@@ -44,6 +44,7 @@ from .model import (
     HostProgram,
     HostStruct,
     Metadata,
+    reached_nodes,
 )
 from .ownership import OwnershipChecker
 from .values import element_of, key_of, literal_value
@@ -87,6 +88,9 @@ _INTRINSICS = frozenset(
     }
 )
 _AGGREGATES = frozenset({"Vector", "Matrix", "Tensor", "Tuple"})
+# The statements `llvm_emitter` lowers.
+_HOST_STATEMENTS = (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete, ast.Expr, ast.Return, ast.If, ast.While,
+                    ast.For, ast.Break, ast.Continue, ast.With, ast.Pass)  # fmt: skip
 _LIST_METHODS = frozenset({"append", "pop", "clear", "copy"})
 _DICT_METHODS = frozenset({"get", "pop", "clear", "copy", "keys", "values", "items"})
 _DICT_VIEWS = frozenset({"keys", "values", "items"})
@@ -841,7 +845,7 @@ class _Validator:
 
     def validate(self, info: HostFunctionInfo) -> None:
         # Decorators hold option strings, so only the body is Host code.
-        body = [node for statement in info.source.body for node in ast.walk(statement)]
+        body = list(reached_nodes(info.source.body))
         parents: dict[int, ast.AST] = {}
         for parent in body:
             for child in ast.iter_child_nodes(parent):
@@ -909,6 +913,8 @@ class _Validator:
                     raise self.error(node, f"~ requires integer operands; {operand.spelling} is not one")
             elif isinstance(node, ast.Compare) and len(node.ops) != 1:
                 raise self.error(node, "chained comparisons are not supported")
+            elif isinstance(node, ast.Compare) and isinstance(node.ops[0], (ast.Is, ast.IsNot)):
+                raise self.error(node, "identity comparison is not Host syntax; compare Values with == or !=")
             elif (
                 isinstance(node, ast.Compare)
                 and not isinstance(node.ops[0], (ast.Eq, ast.NotEq, ast.In, ast.NotIn))
@@ -936,7 +942,7 @@ class _Validator:
                         raise self.error(
                             target, "del removes an entry of a dict field or local, as in del self.counts[key]"
                         )
-            elif isinstance(node, (ast.Global, ast.Nonlocal, ast.AsyncWith, ast.Try, ast.Raise, ast.Assert)):
+            elif isinstance(node, ast.stmt) and not isinstance(node, _HOST_STATEMENTS):
                 raise self.error(node, f"{type(node).__name__} is not Host syntax")
             elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store):
                 self._validate_store(info, node)

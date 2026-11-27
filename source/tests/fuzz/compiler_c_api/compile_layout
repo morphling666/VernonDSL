@@ -1,0 +1,4 @@
+compile vulkan
+module {}
+----
+{"bindings": null}

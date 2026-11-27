@@ -14,6 +14,7 @@ from .autodiff_types import (
     AccumulationPlan,
     LaunchPlan,
 )
+from .locations import without_locations
 from .model import ConcreteType, TypedFunctionInstance
 from .parameter_paths import split_parameter_path
 
@@ -353,6 +354,7 @@ def build_structured_profile_plan(
     selected_policy: str,
     whole_dispatch_retention_permitted: bool,
     workgroup_size: tuple[int, int, int],
+    overwritten_arguments: frozenset[str],
 ) -> AutodiffProfilePlan:
     """Build profile metadata without constructing the legacy AD program graph."""
     parameters = {parameter.name: parameter.type for parameter in entry.parameters}
@@ -368,8 +370,14 @@ def build_structured_profile_plan(
         for path in transform.output_cotangents
     )
     cotangents = tuple(
-        AutodiffBinding(leaf_path, _structured_derivative_type(leaf_type, "read").mlir, "cotangent")
-        for _, leaves in cotangent_leaves
+        AutodiffBinding(
+            leaf_path,
+            _structured_derivative_type(
+                leaf_type, "read_write" if path.split(".")[0] in overwritten_arguments else "read"
+            ).mlir,
+            "cotangent",
+        )
+        for path, leaves in cotangent_leaves
         for leaf_path, leaf_type in leaves
     )
     gradient_leaves = tuple(
@@ -521,7 +529,7 @@ def structured_profile_symbols(
     entry: FrontendEntry,
     primal_mlir: str,
 ) -> tuple[str, str, str]:
-    program_identity = hashlib.sha256(primal_mlir.encode("utf-8")).hexdigest()
+    program_identity = hashlib.sha256(without_locations(primal_mlir).encode("utf-8")).hexdigest()
     prefix = hashlib.sha256(f"{transform.identity}:{program_identity}".encode("utf-8")).hexdigest()[:20]
     return entry.symbol, f"vernon_ad_{prefix}_forward", f"vernon_ad_{prefix}_backward"
 

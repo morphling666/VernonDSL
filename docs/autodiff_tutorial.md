@@ -69,11 +69,8 @@ that a multi-node Program has no residual values.
 Logical tensor shape is distinct from the physical carrier ABI. Dynamic shape,
 stride, and offset are invocation data and do not require recompilation.
 
-For kernel-local reverse execution, a cotangent carrier may include a leading
-invocation domain. That domain is represented by the canonical binding layout;
-callers must not synthesize a constant leading extent. Program binding derives
-the physical view from the declared carrier shape, dispatch invocation count,
-and canonical strides.
+A cotangent always has its output's shape, for any launch size; it never
+carries a leading invocation domain.
 
 Aggregate values are flattened exactly once by the compiler's Value ABI.
 Program signatures, stage bindings, runtime materialization, and gradient
