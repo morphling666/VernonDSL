@@ -5,6 +5,7 @@
 
 #include <ostream>
 #include <string_view>
+#include <vector>
 
 namespace vernon::tests {
 
@@ -17,7 +18,8 @@ struct ProgramFixtureManifest {
 
 inline void PrintTo(const ProgramFixtureManifest &fixture, std::ostream *stream) { *stream << fixture.target; }
 
-inline constexpr ProgramFixtureManifest programFixtureManifestTable[]{
+// A vector rather than an array: runtime-only builds cook no fixtures, and MSVC rejects a zero-length array.
+inline const std::vector<ProgramFixtureManifest> programFixtureManifestTable{
 #include "program_fixture_manifest_rows.inc"
 };
 

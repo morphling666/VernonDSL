@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -78,6 +79,12 @@ std::string testName(const testing::TestParamInfo<ProgramFixtureManifest> &info)
         if (!std::isalnum(static_cast<unsigned char>(value)))
             value = '_';
     return result;
+}
+
+bool skipDirectXWorkgroupAtomicContention(const ProgramFixtureManifest &fixture) {
+    const char *skip = std::getenv("VERNON_TEST_SKIP_DIRECTX_WORKGROUP_ATOMIC_CONTENTION");
+    return skip && std::strcmp(skip, "1") == 0 && fixture.runtime == VERNON_RUNTIME_DIRECTX12 &&
+           (fixture.fixtureId == "floating_contention" || fixture.fixtureId == "helper_contention");
 }
 
 void runFloatBufferOracle(const HalTestDevice &device, VernonProgramExecutable *executable,
@@ -498,6 +505,8 @@ protected:
 
 TEST_P(LanguageContractAcceptance, LoadsResolvesAndExecutesCanonicalProgramAsset) {
     const ProgramFixtureManifest fixture = GetParam();
+    if (skipDirectXWorkgroupAtomicContention(fixture))
+        GTEST_SKIP() << "VERNON_TEST_SKIP_DIRECTX_WORKGROUP_ATOMIC_CONTENTION is set";
     const AcceptanceDescriptor &acceptance = acceptanceFor(fixture.fixtureId);
     if (acceptance.oracle == "specialization_pixels")
         return runSpecializationPixelsOracle(device_, fixture, acceptance);

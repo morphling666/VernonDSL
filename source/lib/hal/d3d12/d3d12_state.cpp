@@ -493,6 +493,19 @@ bool DeviceState::execute(ID3D12CommandList *const *lists, uint32_t count, uint6
     return true;
 }
 
+bool DeviceState::signal(std::string &error) {
+    if (lost) {
+        error = lostReason;
+        return false;
+    }
+    if (!check(queue->Signal(fence, submittedValue + 1), "ID3D12CommandQueue::Signal", error)) {
+        markLost();
+        return false;
+    }
+    ++submittedValue;
+    return true;
+}
+
 bool DeviceState::retire(uint64_t through, std::string &error) {
     if (lost) {
         error = lostReason;

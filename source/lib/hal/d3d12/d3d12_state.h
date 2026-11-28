@@ -146,6 +146,9 @@ struct DeviceState {
     bool flushUploads(std::string &error);
     // Executes `lists` after the pending uploads, as one ExecuteCommandLists, and signals the value that marks them.
     bool execute(ID3D12CommandList *const *lists, uint32_t count, uint64_t &value, std::string &error);
+    // Signals a value after the queue's work submitted outside `execute`, such as a swapchain present, so that
+    // waits cover it.
+    bool signal(std::string &error);
 
     bool waitForValue(uint64_t value, std::string &error);
     bool completed(uint64_t value, bool &done, std::string &error);

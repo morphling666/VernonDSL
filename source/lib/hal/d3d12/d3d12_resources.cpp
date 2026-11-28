@@ -998,6 +998,10 @@ public:
         }
         if (!d3d12::check(shown, "IDXGISwapChain::Present", error))
             return internal("cannot present the surface", error);
+        // The present reads the back buffer on the queue after the copy's fence value, so a resize or release of the
+        // swapchain waits for this one instead.
+        if (!state_.signal(error))
+            return internal("cannot present the surface", error);
         return Done<void>{ok()};
     }
 
