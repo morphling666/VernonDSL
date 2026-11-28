@@ -1,19 +1,20 @@
-# VernonDSL 0.1.2 release readiness
+# VernonDSL 0.1.3 release readiness
 
-Assessment date: 2026-09-17
+Assessment date: 2026-11-28
 
-`0.1.2` is publishable only from an exact commit for which every required gate
+`0.1.3` is publishable only from an exact commit for which every required gate
 is green. [`versions.toml`](versions.toml) is the only manually edited version
 source.
 
 ## Release contract
 
-- latest released version 0.1.1;
-- release target 0.1.2;
+- latest released version 0.1.2;
+- release target 0.1.3;
 - Compiler Contract 1;
 - Program Version 2;
 - CPython 3.11 through 3.14;
-- Windows x64, Linux x64, and Apple Silicon macOS wheels;
+- Windows x64, manylinux2014 x86_64 and aarch64, and Apple Silicon macOS
+  wheels;
 - wheel-only distribution with no sdist, Intel macOS, PyPy, or 32-bit wheel.
 
 Backend capabilities are defined by [`RELEASE_NOTES.md`](RELEASE_NOTES.md) and
@@ -23,25 +24,28 @@ Backend capabilities are defined by [`RELEASE_NOTES.md`](RELEASE_NOTES.md) and
 
 ## Required pre-publication gates
 
-- [x] `versions.toml` and all generated files report release 0.1.2, Compiler
+- [x] `versions.toml` and all generated files report release 0.1.3, Compiler
       Contract 1, and Program Version 2.
-- [x] Native builds and all CTest tests pass on Linux, macOS, and Windows.
-- [x] The complete Python suite and MLIR lit suite pass on every required host.
-- [x] Cross-backend language and Program matrices run every applicable case;
+- [ ] Native builds and all CTest tests pass on Linux, macOS, and Windows.
+- [ ] The complete Python suite and MLIR lit suite pass on every required host.
+- [ ] Cross-backend language and Program matrices run every applicable case;
       every skip identifies an unavailable platform, device, context, API
       version, or capability.
-- [x] CPU, Vulkan, CUDA, DirectX 12, Metal, OpenGL, and OpenGL ES execute on
+- [ ] CPU, Vulkan, CUDA, DirectX 12, Metal, OpenGL, and OpenGL ES execute on
       the release hardware assigned to their gates.
-- [x] A physical Apple Silicon Mac runs Metal compute, graphics, Program VJP,
+- [ ] A physical Apple Silicon Mac runs Metal compute, graphics, Program VJP,
       argument-buffer, dispatch, and readback acceptance.
-- [x] The independent wasm32 build/runtime gate passes, including external
+- [ ] The independent wasm32 build/runtime gate passes, including external
       engine browser rendering and CPU checksum verification.
-- [x] Formatting, Ruff, Python coverage, generated-version validation, and
+- [ ] Formatting, Ruff, Python coverage, generated-version validation, and
       Runtime sanitizers pass.
-- [x] Windows x64, manylinux x64, and macOS arm64 wheels build for CPython
-      3.11–3.14 and pass metadata/platform auditing.
-- [x] Every wheel installs in a clean environment and passes CPU
+- [ ] Windows x64, manylinux2014 x86_64 and aarch64, and macOS arm64 wheels
+      build for CPython 3.11–3.14 and pass metadata/platform auditing.
+- [ ] Every wheel installs in a clean environment and passes CPU
       dispatch/readback, frontend, cooker, and bundled Runtime-source checks.
+- [ ] The Linux wheels install and pass the same checks, without the Runtime
+      source build, on Ubuntu 18.04 and Rocky Linux 8 for both architectures.
+
 ## Automated publication gates
 
 After the immutable release tag is pushed, the release workflow must:
@@ -59,10 +63,11 @@ new version rather than moving or reusing the tag.
 1. Merge all release changes through review.
 2. Require every release gate on the exact merged commit.
 3. Verify the PyPI environment and Trusted Publisher configuration.
-4. Create immutable tag `v0.1.2`.
+4. Create immutable tag `v0.1.3`.
 5. Build, audit, attest, and stage the complete artifact set.
 6. Publish to PyPI.
-7. Install and verify the published wheels on Linux, macOS, and Windows.
+7. Install and verify the published wheels on Linux x86_64, Linux aarch64,
+   macOS, and Windows.
 8. Finalize the GitHub Release only after published verification succeeds.
 
 Do not move or reuse a failed tag. Any source or packaging change after tag

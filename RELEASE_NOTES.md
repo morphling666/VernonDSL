@@ -1,70 +1,52 @@
-# VernonDSL 0.1.2 release notes
+# VernonDSL 0.1.3 release notes
 
-VernonDSL 0.1.2 uses Compiler Contract 1 and Program Version 2. The latest
-released version is 0.1.1. These contract numbers remain fixed throughout the
-0.1.2 release line.
+VernonDSL 0.1.3 uses Compiler Contract 1 and Program Version 2. The previous
+release is 0.1.2, whose cooked assets used Program Version 1; they are rejected
+and must be recooked.
 
-## Unified Program assets
+## Runtime
 
-- Kernel, `vd.pipeline(...)`, initialized Module, and explicit VJP transforms
-  compile to one canonical Program model.
-- Standalone compute and graphics executables are one-node Programs.
-- Cooked assets contain one Program plus target-specific ArtifactSystem
-  variants and content-addressed Stage artifacts.
-- The public C/C++ lifecycle is bundle → executable → instance → invocation →
-  bind → execute → commit or rollback.
-- Runtime owns command recording and submission internally.
-- Legacy pipeline manifests, profile executors, Stage binding tables, direct
-  asset submit paths, and compatibility normalization were removed.
+- Programs execute as linked schedules over one hardware abstraction layer
+  (`VernonHal.h`, `VernonSchedule.h`) with CPU, CUDA, Vulkan, OpenGL, DirectX 12
+  and Metal devices.
+- The RHI, RuntimeCore and Program invocation runtime were removed, together
+  with `VernonRHI.h`, `VernonRHI.hpp`, `VernonRuntimeCore.h` and
+  `VernonRuntimeRHIAdapter.h`. `VernonRuntime.h` and `VernonRuntimeProvider.h`
+  changed accordingly; embedders must port to the schedule API.
+- Composed Programs take their ABI from their nodes and link node by node on
+  every device.
+- Graphics gained stored scopes, packet batches and draw payloads that replay
+  recorded native commands; an `instance_count` of 0 draws nothing.
+- More texture formats, including block-compressed formats.
 
-## Program execution
+## Language and compiler
 
-- `ResolvedExecutionPlan` is the immutable physical execution authority.
-- Nodes retain explicit Program-to-Stage endpoint and aggregate-leaf
-  projections even when multiple Nodes reuse one Stage.
-- Runtime plans residency, uploads, device copies, readbacks, hazards, backend
-  barriers, graphics scopes, and publication transactions before invocation.
-- Dynamic TensorView shape, stride, offset, extent, and compute grid remain
-  invocation data and do not trigger Stage recompilation.
-- Zero-grid and zero-extent inference sentinels were removed.
-- Buffer and image `commit_after_success` publication is transactional.
-
-## Module and graphics
-
-- Cooked compute Modules, graphics Modules, and mixed compute-to-graphics
-  Modules execute through the public Program API.
-- Graphics assets use `vd.pipeline(...)` with declared target formats.
-- Render pass, draw command, and dynamic state are canonical Program controls.
-- Attachments use explicit image subresource versions and load/store/clear/
-  resolve semantics.
-- Native render-scope fusion remains a private Command DAG optimization.
-- Graphics differentiation remains unsupported and fails closed.
+- Host language: `@vd.host` functions and classes run as Python in development
+  and compile ahead of time to native or wasm32 objects.
+- Values are updated functionally: `v.at[...].set/add` for Tensors and
+  `vd.replace` for Structs. Numpy-style selections work on Tensors and
+  TensorStorages.
+- Workgroup kernels: barriers (CPU lanes run as coroutines), workgroup storage
+  validation, and workgroup sizes from specializations.
+- `vd.param`, type specialization and new intrinsics.
+- Device library: radix sort, counted sorts and block sort.
+- A process and on-disk Stage cache keyed by entry, target, layout and MLIR.
+- Shared helpers stay functions until LLVM, which cuts compile time on large
+  kernels without slowing generated code.
 
 ## Autodiff
 
-- Direct Kernel VJP and Module VJP share the canonical differentiated Program
-  path.
-- Forward and backward graphs use explicit residual, cotangent, and gradient
-  boundaries.
-- Pullbacks retain immutable Value, Storage, tape, replay, and checkpoint
-  state; each application creates fresh invocation scratch.
-- CPU and supported GPU backends execute covered compute Program VJP,
-  including aggregate Storage, dynamic/signed-stride TensorViews, scalar
-  reduction, tape, and no-Tape rematerialization cases.
-- Boundary binding uses `VernonProgramArgument`; parallel AD-specific execution
-  and reflection ABIs were removed.
+- Several nodes can accumulate into one Value gradient, for every Value type on
+  CPU and GPU.
+- An output written more than once in a loop consumes its cotangent once per
+  element.
+- Cotangents bind at their logical shape on every backend.
 
-## Runtime and platform
+## Testing
 
-- CPU AOT emits relocatable objects and generated static-registration sources.
-- wasm32 uses target-sized pointer ABI layouts and statically linked CPU
-  Program objects.
-- CUDA, Vulkan, DirectX 12, Metal, OpenGL, and OpenGL ES remain
-  capability-gated at compile and runtime boundaries.
-- OpenGL/OpenGL ES use host-owned contexts; compute requires OpenGL 4.3+ or
-  OpenGL ES 3.1+.
-- External-engine desktop and browser examples use the canonical Program
-  loader and invocation lifecycle.
+- `vernon_dsl.testing` provides a reference interpreter, differential and
+  metamorphic testing, a program generator, frontend fuzzing and VJP gradient
+  checks. Minimized compiler-bug regressions run on every backend.
 
 ## Distribution
 
@@ -72,11 +54,20 @@ The release target is wheel-only:
 
 - CPython 3.11 through 3.14;
 - Windows x64;
-- Linux x64 with the wheel's manylinux tag;
+- Linux x86_64 and aarch64, manylinux2014 (glibc 2.17 or newer);
 - Apple Silicon macOS 15 or newer.
+
+Linux wheels were previously tagged `manylinux_2_35` and did not install on
+older distributions. They are now built against glibc 2.17 and are tested on
+Ubuntu 18.04 (glibc 2.27, the JetPack 4 base) and Rocky Linux 8 (glibc 2.28).
+NumPy's own wheels set the effective floor at glibc 2.27 for Python 3.13 and
+3.14.
 
 GPU drivers, Vulkan loaders/ICDs, and window-system contexts are not bundled.
 Runtime availability depends on the selected backend and host capabilities.
+CUDA kernels are PTX ISA 6.0 for `sm_50` and newer, which CUDA 9.0 and newer
+drivers accept; this covers JetPack 4 (CUDA 10.2, `sm_53`), although no
+Jetson hardware is part of the release gates.
 
 The Runtime provides offscreen graphics and host readback. Swapchain/window
 presentation, CPU rasterization, CUDA image/sampler support, GPU f16, graphics
@@ -85,9 +76,10 @@ contract.
 
 ## Compatibility
 
-Artifacts from older compiler or Program contracts are rejected rather than
-translated. Runtime embedders rebuild the bundled Runtime source together with
-each VernonDSL release.
+0.1.3 changes the public Runtime C API listed above. Artifacts from older
+compiler or Program contracts are rejected rather than translated. Runtime
+embedders rebuild the bundled Runtime source together with each VernonDSL
+release.
 
 Public API, compatibility, support, and security policies are documented in:
 

@@ -22,6 +22,7 @@ env:
   PYTHON_VERSION: "3.11.9"
   CMAKE_GENERATOR: Ninja
   NVIDIA_NVCC_VERSION: "12.9.86"
+  MANYLINUX_TAG: "2026.11.27-1"
 
 jobs:
   build-test:
@@ -137,17 +138,17 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  compiler-wheel:
-    name: Compiler and wheel (Python ${{ matrix.python-version }})
-    needs: build-test
-    runs-on: ubuntu-22.04
+  # Wheels are built in manylinux2014 (glibc 2.17) so they install on every supported distribution, down to Ubuntu
+  # 18.04 (glibc 2.27, JetPack 4) and RHEL/Rocky 8 (glibc 2.28). LLVM is rebuilt in the same image because its static
+  # libraries must not reference newer glibc or libstdc++ symbols than the image provides.
+  manylinux-llvm:
+    name: LLVM for manylinux2014 (${{ matrix.arch }})
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-22.04' }}
     timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13", "3.14"]
-    env:
-      UV_PYTHON: ${{ matrix.python-version }}
+        arch: [x86_64, aarch64]
 
     steps:
       - name: Check out code
@@ -158,6 +159,91 @@ jobs:
       - name: Check out pinned LLVM
         run: git submodule update --init --depth 1 llvm-project
 
+      - name: Compute LLVM cache key
+        id: llvm-key
+        run: echo "key=manylinux2014-${{ matrix.arch }}-${MANYLINUX_TAG}-llvm-$(git rev-parse HEAD:llvm-project)-x86-aarch64-nvptx-wasm-libdevice-${NVIDIA_NVCC_VERSION}-v1" >> "$GITHUB_OUTPUT"
+
+      - name: Look up LLVM installation
+        id: llvm-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: llvm-project/install
+          key: ${{ steps.llvm-key.outputs.key }}
+          lookup-only: true
+
+      - name: Set up Python
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Set up uv
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: ${{ env.UV_VERSION }}
+
+      - name: Install NVIDIA libdevice
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        run: uv pip install --target llvm-project/nvidia-nvcc --no-cache "nvidia-cuda-nvcc-cu12==${NVIDIA_NVCC_VERSION}"
+
+      - name: Build and install LLVM
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        run: >
+          docker run --rm
+          -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -w "$GITHUB_WORKSPACE"
+          "quay.io/pypa/manylinux2014_${{ matrix.arch }}:${MANYLINUX_TAG}"
+          bash scripts/manylinux/build_llvm.sh
+          "$GITHUB_WORKSPACE/llvm-project/nvidia-nvcc/nvidia/cuda_nvcc/nvvm/libdevice/libdevice.10.bc"
+
+      - name: Save LLVM installation
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: llvm-project/install
+          key: ${{ steps.llvm-key.outputs.key }}
+
+  compiler-wheel:
+    name: Wheel (${{ matrix.arch }}, Python ${{ matrix.python-version }})
+    needs: [build-test, manylinux-llvm]
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-22.04' }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Check out pinned LLVM
+        run: git submodule update --init --depth 1 llvm-project
+
+      - name: Compute LLVM cache key
+        id: llvm-key
+        run: echo "key=manylinux2014-${{ matrix.arch }}-${MANYLINUX_TAG}-llvm-$(git rev-parse HEAD:llvm-project)-x86-aarch64-nvptx-wasm-libdevice-${NVIDIA_NVCC_VERSION}-v1" >> "$GITHUB_OUTPUT"
+
+      - name: Restore LLVM installation
+        uses: actions/cache/restore@v4
+        with:
+          path: llvm-project/install
+          key: ${{ steps.llvm-key.outputs.key }}
+          fail-on-cache-miss: true
+
+      - name: Build manylinux2014 wheel
+        run: |
+          python_tag="cp${PYTHON_VERSION_MATRIX/./}"
+          docker run --rm -e UV_VERSION \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -w "$GITHUB_WORKSPACE" \
+            "quay.io/pypa/manylinux2014_${{ matrix.arch }}:${MANYLINUX_TAG}" \
+            bash scripts/manylinux/build_wheel.sh "$python_tag-$python_tag"
+        env:
+          PYTHON_VERSION_MATRIX: ${{ matrix.python-version }}
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -167,70 +253,11 @@ jobs:
         uses: astral-sh/setup-uv@v6
         with:
           version: ${{ env.UV_VERSION }}
-          enable-cache: true
-          cache-dependency-glob: uv.lock
 
-      - name: Install system dependencies
+      - name: Install Runtime build tools
         run: |
           sudo apt-get update
-          sudo apt-get install --yes \
-            ninja-build \
-            patchelf \
-            pkg-config \
-            libgl1-mesa-dev \
-            libegl1-mesa-dev \
-            libwayland-dev \
-            libxkbcommon-dev \
-            wayland-protocols \
-            xorg-dev
-
-      - name: Read LLVM revision
-        id: llvm-revision
-        run: echo "sha=$(git rev-parse HEAD:llvm-project)" >> "$GITHUB_OUTPUT"
-
-      - name: Restore LLVM installation
-        id: llvm-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: llvm-project/install
-          key: linux-${{ runner.arch }}-llvm-${{ steps.llvm-revision.outputs.sha }}-x86-aarch64-nvptx-wasm-libdevice-${{ env.NVIDIA_NVCC_VERSION }}-v1
-
-      - name: Install NVIDIA libdevice
-        if: steps.llvm-cache.outputs.cache-hit != 'true'
-        run: |
-          uv pip install --target llvm-project/nvidia-nvcc \
-            --no-cache "nvidia-cuda-nvcc-cu12==${NVIDIA_NVCC_VERSION}"
-          echo "MLIR_NVVM_LIBDEVICE_PATH=$GITHUB_WORKSPACE/llvm-project/nvidia-nvcc/nvidia/cuda_nvcc/nvvm/libdevice/libdevice.10.bc" \
-            >> "$GITHUB_ENV"
-
-      - name: Build and install LLVM
-        if: steps.llvm-cache.outputs.cache-hit != 'true'
-        run: >
-          python scripts/configure_llvm.py
-          --generator Ninja
-          --cuda on
-          --libdevice "$MLIR_NVVM_LIBDEVICE_PATH"
-          --targets X86,AArch64,NVPTX,WebAssembly
-          --build
-          --parallel 3
-
-      - name: Save LLVM installation
-        if: steps.llvm-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: llvm-project/install
-          key: linux-${{ runner.arch }}-llvm-${{ steps.llvm-revision.outputs.sha }}-x86-aarch64-nvptx-wasm-libdevice-${{ env.NVIDIA_NVCC_VERSION }}-v1
-
-      - name: Install Python build environment
-        run: uv sync --extra build --frozen
-
-      - name: Build clean wheel
-        run: uv build --wheel --no-cache
-
-      - name: Repair wheel for manylinux
-        run: |
-          mkdir -p wheelhouse
-          uvx --from auditwheel --with "patchelf>=0.14.5" auditwheel repair dist/*.whl --wheel-dir wheelhouse
+          sudo apt-get install --yes ninja-build
 
       - name: Validate wheel metadata
         run: uvx --from twine twine check wheelhouse/*.whl
@@ -238,10 +265,9 @@ jobs:
       - name: Test wheel in a fresh environment
         run: |
           wheels=(wheelhouse/*.whl)
-          wheel="${wheels[0]}"
           venv="$RUNNER_TEMP/vernon-wheel"
           uv venv "$venv" --python "${{ matrix.python-version }}"
-          uv pip install --python "$venv/bin/python" --no-cache "$wheel"
+          uv pip install --python "$venv/bin/python" --no-cache "${wheels[0]}"
           "$venv/bin/python" scripts/verify_installed_wheel.py
 
       - name: Test external engine against wheel Runtime sources
@@ -251,16 +277,50 @@ jobs:
       - name: Upload wheel
         uses: actions/upload-artifact@v6
         with:
-          name: vernon-lang-linux-${{ runner.arch }}-python-${{ matrix.python-version }}
+          name: vernon-lang-linux-${{ matrix.arch }}-python-${{ matrix.python-version }}
           path: wheelhouse/*.whl
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload Compiler test logs
-        if: failure()
-        uses: actions/upload-artifact@v6
+  # Installs the wheels on the oldest supported distributions without a compiler or graphics stack, as on a headless
+  # server or a Jetson board, covering both numpy lines the package resolves to (1.26 for 3.11, 2.x for 3.14).
+  old-distro-wheel:
+    name: Wheel on ${{ matrix.image }} (${{ matrix.arch }}, Python ${{ matrix.python-version }})
+    needs: compiler-wheel
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-22.04' }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        image: ["ubuntu:18.04", "rockylinux:8"]
+        python-version: ["3.11", "3.14"]
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
         with:
-          name: linux-compiler-wheel-logs-python-${{ matrix.python-version }}
-          path: build/Testing/Temporary/*.log
-          if-no-files-found: ignore
-          retention-days: 14
+          fetch-depth: 1
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: ${{ env.UV_VERSION }}
+
+      - name: Download wheel
+        uses: actions/download-artifact@v6
+        with:
+          name: vernon-lang-linux-${{ matrix.arch }}-python-${{ matrix.python-version }}
+          path: wheelhouse
+
+      - name: Install and run the wheel
+        run: >
+          docker run --rm
+          -v "$GITHUB_WORKSPACE:/io:ro" -v "$(command -v uv):/usr/local/bin/uv:ro" -w /io
+          "${{ matrix.image }}"
+          sh -c 'ldd --version | head -n 1
+          && uv venv /tmp/venv --python "$0"
+          && uv pip install --python /tmp/venv/bin/python /io/wheelhouse/*.whl
+          && /tmp/venv/bin/python scripts/verify_installed_wheel.py --skip-runtime-build'
+          "${{ matrix.python-version }}"
+

@@ -122,8 +122,9 @@ Use `--preset smoke --headless` for fast acceptance checks.
 
 ## Install
 
-Published releases provide wheels for Windows x64, Linux x64, and Apple
-Silicon macOS 15 or newer for CPython 3.11 through 3.14:
+Published releases provide wheels for Windows x64, Linux x86_64 and aarch64
+(glibc 2.17 or newer, e.g. Ubuntu 18.04, RHEL/Rocky 8, Jetson JetPack 4), and
+Apple Silicon macOS 15 or newer for CPython 3.11 through 3.14:
 
 ```powershell
 py -m pip install vernon-lang

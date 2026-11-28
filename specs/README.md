@@ -157,6 +157,8 @@ Architecture and tutorials link to the contract instead of redefining fields.
   libraries get generated thunks and a nanobind symbol table
   (`vernon_dsl.bindgen`), so both modes call the same C functions.
 - [`platform/wasm.md`](platform/wasm.md): wasm32 CPU deployment.
+- [`platform/linux.md`](platform/linux.md): manylinux2014 wheels for x86_64
+  and aarch64 and their old-distribution verification.
 
 ## Testing
 

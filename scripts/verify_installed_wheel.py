@@ -130,6 +130,11 @@ def main() -> int:
         action="store_true",
         help="skip bundled-runtime checks when exercising the script from a source checkout",
     )
+    parser.add_argument(
+        "--skip-runtime-build",
+        action="store_true",
+        help="check the bundled Runtime source layout but do not build it, for hosts without a C++ toolchain",
+    )
     arguments = parser.parse_args()
     if not arguments.skip_package_layout:
         runtime_source = cmake_source_dir()
@@ -187,11 +192,11 @@ def main() -> int:
             check=True,
         )
         assert (cooked / "cooked.program.json").stat().st_size > 0
-        if runtime_source is not None:
+        if runtime_source is not None and not arguments.skip_runtime_build:
             _verify_runtime_source_build(runtime_source, root)
     print(
         f"Installed VernonDSL {RELEASE_VERSION} CPU dispatch, frontend, cooker, "
-        "and standalone Runtime source checks passed."
+        f"and standalone Runtime source {'layout' if arguments.skip_runtime_build else 'build'} checks passed."
     )
     return 0
 
