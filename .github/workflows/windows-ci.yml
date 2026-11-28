@@ -21,8 +21,6 @@ env:
   UV_VERSION: "0.9.7"
   PYTHON_VERSION: "3.11.9"
   CMAKE_GENERATOR: Visual Studio 17 2022
-  # The runners' DirectX 12 adapter loses contended workgroup float atomic adds, which hardware adapters keep.
-  VERNON_TEST_SKIP_DIRECTX_WORKGROUP_ATOMIC_CONTENTION: "1"
 
 jobs:
   style:
@@ -100,19 +98,6 @@ jobs:
     steps:
       - name: Check out code
         uses: actions/checkout@v4
-
-      # The DirectX 12 adapter the tests run on, so driver-specific skips can name it.
-      - name: Report graphics adapters
-        continue-on-error: true
-        run: |
-          [System.Environment]::OSVersion.VersionString
-          Get-CimInstance Win32_VideoController |
-            Format-List Name, AdapterCompatibility, DriverVersion, PNPDeviceID, VideoProcessor
-          dxdiag /whql:off /t "$env:RUNNER_TEMP\dxdiag.txt"
-          $deadline = (Get-Date).AddMinutes(2)
-          while (-not (Test-Path "$env:RUNNER_TEMP\dxdiag.txt") -and (Get-Date) -lt $deadline) { Start-Sleep 2 }
-          Select-String -Path "$env:RUNNER_TEMP\dxdiag.txt" `
-            -Pattern "Card name|Manufacturer:|Chip type|Device Type|Driver Version|Feature Levels|Vendor ID|Device ID|DDI Version"
 
       - name: Set up Visual Studio Build Tools
         uses: microsoft/setup-msbuild@v3

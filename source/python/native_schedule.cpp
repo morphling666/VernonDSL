@@ -875,7 +875,7 @@ public:
         for (const std::vector<uint32_t> &node : nodeSlots_) {
             nb::list row;
             for (uint32_t slot : node)
-                row.append(slot == UINT32_MAX ? nb::none() : nb::int_(slot));
+                row.append(slot == UINT32_MAX ? nb::object(nb::none()) : nb::object(nb::int_(slot)));
             rows.append(row);
         }
         return rows;

@@ -675,6 +675,9 @@ if(TARGET VernonRuntime)
                         "${VERNON_TEST_BINARY_ROOT}/generated")
             target_compile_definitions(VernonLanguageContractAcceptanceTests
                                        PRIVATE VERNON_LANGUAGE_CONTRACT_CPU_FIXTURES_AVAILABLE=1)
+            if(WIN32)
+                target_link_libraries(VernonLanguageContractAcceptanceTests PRIVATE dxgi d3d12)
+            endif()
             add_dependencies(VernonLanguageContractAcceptanceTests ${language_contract_fixture_targets})
             set_target_properties(VernonLanguageContractAcceptanceTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY
                                                                                    "${CMAKE_BINARY_DIR}/source")

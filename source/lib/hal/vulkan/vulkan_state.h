@@ -71,6 +71,15 @@ struct Sampler {
     VkSampler sampler{};
 };
 
+// Binary semaphores a submission waits on before `waitStage` and signals once it completes; null ones are skipped.
+// Outside DeviceState, whose member functions take it with a `{}` default, which GCC and Clang reject for a nested
+// class with default member initializers.
+struct SubmitSemaphores {
+    VkSemaphore wait{};
+    VkPipelineStageFlags waitStage{};
+    VkSemaphore signal{};
+};
+
 // The Vulkan instance and device a HAL device creates, which its device, resources and runtime context share. The
 // native handles, limits and features never change once initialized; every other member changes only under `mutex`,
 // which callers hold around the member functions and which the free functions below take themselves.
@@ -129,12 +138,6 @@ struct DeviceState {
     bool createInstanceAndDevice(uint32_t deviceIndex, uint32_t flags, std::string &error);
     bool synchronize(std::string &error);
     bool beginCommands(VkCommandBuffer &command, std::string &error);
-    // Binary semaphores a submission waits on before `waitStage` and signals once it completes; null ones are skipped.
-    struct SubmitSemaphores {
-        VkSemaphore wait{};
-        VkPipelineStageFlags waitStage{};
-        VkSemaphore signal{};
-    };
 
     // Submits without waiting. `serial` is the point of the device timeline at which the work completes.
     bool submitCommands(VkCommandBuffer command, uint64_t &serial, std::string &error,

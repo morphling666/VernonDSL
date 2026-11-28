@@ -7,12 +7,19 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <d3d12.h>
+#include <dxgi1_6.h>
+#endif
 
 namespace {
 
@@ -81,10 +88,47 @@ std::string testName(const testing::TestParamInfo<ProgramFixtureManifest> &info)
     return result;
 }
 
+// Whether the DirectX 12 device the HAL creates by default runs on the Microsoft Basic Render Driver, the WARP-based
+// adapter of GPU-less machines. Mirrors the HAL's choice: the first adapter, in high-performance order, that is not
+// flagged software and creates a D3D12 device.
+bool directXRunsOnBasicRenderDriver() {
+#if defined(_WIN32)
+    IDXGIFactory6 *factory = nullptr;
+    if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory))))
+        return false;
+    bool basic = false;
+    for (UINT index = 0;; ++index) {
+        IDXGIAdapter1 *adapter = nullptr;
+        if (factory->EnumAdapterByGpuPreference(index, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter)) ==
+            DXGI_ERROR_NOT_FOUND)
+            break;
+        DXGI_ADAPTER_DESC1 description{};
+        adapter->GetDesc1(&description);
+        const bool chosen =
+            !(description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
+            SUCCEEDED(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), nullptr));
+        adapter->Release();
+        if (chosen) {
+            basic = description.VendorId == 0x1414 && description.DeviceId == 0x8c;
+            break;
+        }
+    }
+    factory->Release();
+    return basic;
+#else
+    return false;
+#endif
+}
+
+// The Basic Render Driver of Windows Server 2022 (build 20348) loses contended compare-exchanges on groupshared
+// memory, which these fixtures' workgroup float adds lower to; the compiled DXIL is correct and passes on hardware
+// adapters and on newer WARP.
 bool skipDirectXWorkgroupAtomicContention(const ProgramFixtureManifest &fixture) {
-    const char *skip = std::getenv("VERNON_TEST_SKIP_DIRECTX_WORKGROUP_ATOMIC_CONTENTION");
-    return skip && std::strcmp(skip, "1") == 0 && fixture.runtime == VERNON_RUNTIME_DIRECTX12 &&
-           (fixture.fixtureId == "floating_contention" || fixture.fixtureId == "helper_contention");
+    if (fixture.runtime != VERNON_RUNTIME_DIRECTX12 ||
+        (fixture.fixtureId != "floating_contention" && fixture.fixtureId != "helper_contention"))
+        return false;
+    static const bool basic = directXRunsOnBasicRenderDriver();
+    return basic;
 }
 
 void runFloatBufferOracle(const HalTestDevice &device, VernonProgramExecutable *executable,
@@ -506,7 +550,7 @@ protected:
 TEST_P(LanguageContractAcceptance, LoadsResolvesAndExecutesCanonicalProgramAsset) {
     const ProgramFixtureManifest fixture = GetParam();
     if (skipDirectXWorkgroupAtomicContention(fixture))
-        GTEST_SKIP() << "VERNON_TEST_SKIP_DIRECTX_WORKGROUP_ATOMIC_CONTENTION is set";
+        GTEST_SKIP() << "the Microsoft Basic Render Driver loses contended groupshared compare-exchanges";
     const AcceptanceDescriptor &acceptance = acceptanceFor(fixture.fixtureId);
     if (acceptance.oracle == "specialization_pixels")
         return runSpecializationPixelsOracle(device_, fixture, acceptance);

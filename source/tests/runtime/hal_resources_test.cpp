@@ -154,6 +154,14 @@ protected:
         }
 #endif
 #endif
+#if defined(_WIN32)
+        // These devices present windows; only the test lacks one to give them.
+        if (!presents &&
+            (GetParam().runtime == VERNON_RUNTIME_VULKAN || GetParam().runtime == VERNON_RUNTIME_DIRECTX12)) {
+            [] { GTEST_SKIP() << "the test opens no window without the GLFW context owner"; }();
+            return nullptr;
+        }
+#endif
         VernonHalSurface *surface = nullptr;
         const VernonHalStatus created = vernonHalCreateSurface(device_, &descriptor, &surface);
         if (!presents) {
