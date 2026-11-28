@@ -5,8 +5,10 @@
 #include "mlir/Dialect/Vernon/IR/VernonAttrs.h"
 #include "mlir/Dialect/Vernon/IR/VernonValueAbi.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonAggregateStorage.h"
+#include "mlir/Dialect/Vernon/Transforms/VernonStorageProjection.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/Pass/Pass.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/SmallVector.h"
@@ -64,6 +66,12 @@ struct VernonLowerCPUABIPass final : PassWrapper<VernonLowerCPUABIPass, Operatio
                 return;
             }
         }
+        for (func::FuncOp function : llvm::make_early_inc_range(module.getOps<func::FuncOp>()))
+            if (!function->hasAttr("vernon.entry") && !function.isDeclaration() &&
+                failed(expandTensorViewMetadataCarrier(function, module))) {
+                signalPassFailure();
+                return;
+            }
     }
 
     LogicalResult lowerEntry(func::FuncOp function, ModuleOp module) {

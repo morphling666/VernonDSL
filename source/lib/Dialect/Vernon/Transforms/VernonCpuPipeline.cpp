@@ -70,6 +70,29 @@ struct LowerRoundEvenToRintPass final : PassWrapper<LowerRoundEvenToRintPass, Op
     }
 };
 
+struct InlineCpuHelpersPass final : PassWrapper<InlineCpuHelpersPass, OperationPass<ModuleOp>> {
+    MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(InlineCpuHelpersPass)
+
+    StringRef getArgument() const final { return "vernon-inline-cpu-helpers"; }
+    StringRef getDescription() const final {
+        return "Inline Vernon helpers for the CPU, leaving shared helpers for LLVM to inline";
+    }
+
+    // A kept helper is lowered and translated once, then LLVM's always-inliner inlines its optimized body into every
+    // call: the generated code stays fully inlined, since real calls pass dozens of storage descriptors.
+    void runOnOperation() override {
+        ModuleOp module = getOperation();
+        if (failed(inlineVernonHelpers(module, KeptHelpers::Shared)))
+            return signalPassFailure();
+        auto internal = LLVM::LinkageAttr::get(&getContext(), LLVM::Linkage::Internal);
+        for (func::FuncOp function : module.getOps<func::FuncOp>())
+            if (!function->hasAttr("vernon.entry") && !function.isDeclaration()) {
+                function->setAttr("llvm.linkage", internal);
+                function->setAttr("always_inline", UnitAttr::get(&getContext()));
+            }
+    }
+};
+
 struct VerifyVernonCpuLLVMConversionPass final
     : PassWrapper<VerifyVernonCpuLLVMConversionPass, OperationPass<ModuleOp>> {
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(VerifyVernonCpuLLVMConversionPass)
@@ -113,7 +136,7 @@ void registerVernonCpuPipelineDialects(DialectRegistry &registry) {
 void buildVernonCpuPreparationPipeline(OpPassManager &passManager) {
     passManager.addPass(createVernonValidatePass());
     passManager.addPass(createVernonVerifyCPUAutodiffABIPass());
-    passManager.addPass(createVernonInlineHelpersPass());
+    passManager.addPass(std::make_unique<InlineCpuHelpersPass>());
     passManager.addPass(createVernonPrepareCPUAutodiffSignaturesPass());
     passManager.addPass(createVernonLowerCPUAutodiffPass());
     passManager.addPass(std::make_unique<MaterializeStorageProjectionPass>());

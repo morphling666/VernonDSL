@@ -4,7 +4,6 @@
 #include "compiler_dispatch.h"
 #include "compiler_frontend.h"
 #include "compiler_reflection.h"
-
 #include "mlir/Conversion/Passes.h"
 #include "mlir/Conversion/SCFToControlFlow/SCFToControlFlow.h"
 #include "mlir/Dialect/Bufferization/Transforms/Passes.h"
@@ -300,7 +299,11 @@ bool compileCuda(PreparedModule &prepared, const TargetProfile &profile, std::ve
     mlir::ScopedDiagnosticHandler handler(
         &context, [&](mlir::Diagnostic &diagnostic) { appendDiagnostic(diagnostics, diagnostic); });
     mlir::FailureOr<TargetPreparationResult> preparedTarget =
-        prepareTargetModule(prepared, preparePortableTargetModule);
+        prepareTargetModule(prepared, [](mlir::ModuleOp module, TargetPreparationProvenance &provenance) {
+            // Helpers deeper in the call tree are called with site-specific constants that only folding the inlined
+            // body exploits.
+            return preparePortableTargetModule(module, provenance, mlir::vernon::KeptHelpers::EntryCalled);
+        });
     if (mlir::failed(preparedTarget))
         return false;
     mlir::OwningOpRef<mlir::ModuleOp> module = std::move(preparedTarget->module);

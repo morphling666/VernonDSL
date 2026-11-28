@@ -5,6 +5,7 @@
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonGraphicsBindings.h"
+#include "mlir/Dialect/Vernon/Transforms/VernonInlineHelpers.h"
 #include "mlir/IR/BuiltinOps.h"
 
 #include <cstddef>
@@ -142,7 +143,10 @@ using PreparedModulePtr = std::unique_ptr<PreparedModule>;
 CompilerFrontend *createCompilerFrontend();
 void destroyCompilerFrontend(CompilerFrontend *frontend);
 mlir::MLIRContext &compilerMlirContext(CompilerFrontend &frontend);
-mlir::LogicalResult preparePortableTargetModule(mlir::ModuleOp module, TargetPreparationProvenance &provenance);
+// `keptHelpers` leaves helpers called from several sites as functions, for targets whose lowering carries calls.
+mlir::LogicalResult
+preparePortableTargetModule(mlir::ModuleOp module, TargetPreparationProvenance &provenance,
+                            mlir::vernon::KeptHelpers keptHelpers = mlir::vernon::KeptHelpers::None);
 mlir::FailureOr<TargetPreparationResult> prepareTargetModule(PreparedModule &prepared, const TargetPreparer &preparer);
 mlir::FailureOr<mlir::vernon::GraphicsBindingRequests> collectPreparedGraphicsBindingRequests(PreparedModule &prepared,
                                                                                               std::string &diagnostics);

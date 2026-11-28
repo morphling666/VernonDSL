@@ -2,6 +2,8 @@
 
 #include "VernonTensorElementAccess.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Func/Transforms/FuncConversions.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/Math/IR/Math.h"
@@ -736,6 +738,9 @@ struct VernonLowerGPUTensorsPass final : PassWrapper<VernonLowerGPUTensorsPass, 
         patterns.add<GpuTextureIntrinsicTypePattern>(converter, context);
         addVernonElementwisePatterns<GpuFlatTensorElementwisePattern>(patterns, converter, context, useSpirvTupleAbi);
         patterns.add<GpuFuncSignatureConversionPattern>(converter, context);
+        populateFunctionOpInterfaceTypeConversionPattern<func::FuncOp>(patterns, converter);
+        populateCallOpTypeConversionPattern(patterns, converter);
+        populateReturnOpTypeConversionPattern(patterns, converter);
 
         ConversionTarget target(*context);
         target.addLegalDialect<vector::VectorDialect>();
@@ -758,6 +763,10 @@ struct VernonLowerGPUTensorsPass final : PassWrapper<VernonLowerGPUTensorsPass, 
             [&](Operation *operation) { return converter.isLegal(operation); });
         target.addDynamicallyLegalOp<gpu::GPUFuncOp>(
             [&](gpu::GPUFuncOp op) { return converter.isSignatureLegal(op.getFunctionType()); });
+        target.addDynamicallyLegalOp<func::FuncOp>(
+            [&](func::FuncOp op) { return converter.isSignatureLegal(op.getFunctionType()); });
+        target.addDynamicallyLegalOp<func::CallOp, func::ReturnOp>(
+            [&](Operation *op) { return converter.isLegal(op); });
         target.addDynamicallyLegalOp<IntrinsicOp>(
             [&](IntrinsicOp op) { return isGpuTextureIntrinsic(op) && converter.isLegal(op); });
         target.markUnknownOpDynamicallyLegal([&](Operation *operation) { return converter.isLegal(operation); });

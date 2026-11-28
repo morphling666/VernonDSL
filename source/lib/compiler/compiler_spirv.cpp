@@ -478,7 +478,9 @@ bool compileSpirv(PreparedModule &prepared, const TargetProfile &profile, std::v
     mlir::ScopedDiagnosticHandler handler(
         &context, [&](mlir::Diagnostic &diagnostic) { appendDiagnostic(diagnostics, diagnostic); });
     mlir::FailureOr<TargetPreparationResult> preparedTarget =
-        prepareTargetModule(prepared, preparePortableTargetModule);
+        prepareTargetModule(prepared, [](mlir::ModuleOp module, TargetPreparationProvenance &provenance) {
+            return preparePortableTargetModule(module, provenance);
+        });
     if (mlir::failed(preparedTarget))
         return false;
     mlir::OwningOpRef<mlir::ModuleOp> module = std::move(preparedTarget->module);

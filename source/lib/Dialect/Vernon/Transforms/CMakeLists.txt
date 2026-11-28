@@ -51,6 +51,7 @@ add_mlir_library(
     MLIRConvertToLLVMPass
     MLIRFuncDialect
     MLIRFuncToLLVM
+    MLIRFuncTransforms
     MLIRGPUDialect
     MLIRIndexDialect
     MLIRIndexToLLVM

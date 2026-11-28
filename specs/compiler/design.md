@@ -1326,7 +1326,8 @@ rather than cutting the text at its first alias.
 
 Native validation judges stage legality, uniform control, memory phases and
 store ownership on a copy of the module with every helper inlined into each
-entry, the same inlining every target applies after validation. A helper is
+entry, the inlining every target applies after validation apart from the
+helpers it keeps as functions (see Helpers kept as functions). A helper is
 therefore checked in each context it runs in: its stores' indices meet the
 entry's invocation ids, its barriers sit under the caller's conditions, and its
 atomics, barriers and subgroup operations are legal exactly when the calling
@@ -1344,6 +1345,41 @@ repeats does not separate them, since no path runs both. Other placements it
 cannot order, such as across a loop's regions or in branches a loop repeats,
 are rejected. A workgroup of one invocation skips the check: no other lane's
 write exists for a barrier to publish.
+
+## Helpers kept as functions
+
+Inlining every helper at every call made large kernels expensive to compile:
+the physics `sdf_contacts` kernel unrolls four sweeps that each call the
+candidate helpers, so the module after inlining held about 38 copies of them
+(535k operations) and the CPU compile took 63 s, CUDA 47 s. Targets whose
+lowering carries calls therefore keep some helpers as functions through the
+MLIR pipeline (`KeptHelpers`), and LLVM's always-inliner inlines each one's
+optimized body at the end, so the generated code is still fully inlined. Real
+calls were rejected: a call passes dozens of storage descriptors, and measured
+20% slower on CPU with every shared helper kept and 6.7% slower with one.
+
+A kept helper is called from at least two sites, uses only operations the
+call-aware lowerings handle (non-Vernon operations, shared-value intrinsics,
+aggregate and element access, loads, stores and atomics) and passes only
+scalars, small vectors and tensors (at most 16 elements; larger aggregates left
+insert/extract chains that instruction selection handled slowly, making
+`pair_contacts` take 13 s), tuples, structs and device views. Workgroup views
+stay inlined, as do all helpers of differentiated modules and Program graphs,
+whose passes read one function's body. A device view's metadata reaches a kept
+helper as index arguments built at each call from the caller's carrier fields.
+
+CPU keeps every shared helper: `sdf_contacts` compiles in 18.5 s and the SDF
+step runs 8% faster (11.9 ms against 13.0 ms). CUDA keeps only helpers that
+just entries call and inlines everything below them: keeping every shared
+helper there made the SDF step 18% slower. Deep helpers such as corner pickers
+and shape distances are called with site-specific constants that folding the
+inlined body exploits, and kept, they left dynamically indexed vectors spilled
+through the stack. Keeping only entry-called helpers compiles `sdf_contacts` in
+18 s and runs the step at 11.4 ms against 11.5 ms; the same restriction on CPU
+ran at 13.2 ms. SPIR-V targets inline every helper: storage passed to functions
+needs pointer parameters that logical addressing restricts and that GLSL cannot
+express after SPIRV-Cross, and DirectX's largest cost is DXC, which inlines
+every HLSL function anyway.
 
 ## Early returns and workgroup allocations
 

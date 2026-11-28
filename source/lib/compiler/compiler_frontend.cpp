@@ -239,12 +239,13 @@ mlir::FailureOr<std::vector<PhysicalEntryProvenance>> TargetPreparationProvenanc
     return resolved;
 }
 
-mlir::LogicalResult preparePortableTargetModule(mlir::ModuleOp module, TargetPreparationProvenance &) {
+mlir::LogicalResult preparePortableTargetModule(mlir::ModuleOp module, TargetPreparationProvenance &,
+                                                mlir::vernon::KeptHelpers keptHelpers) {
     if (mlir::failed(mlir::vernon::materializeGPUAutodiffProfileBindings(module)) ||
         mlir::failed(mlir::vernon::materializeGraphicsResourceBindings(module)))
         return mlir::failure();
     mlir::PassManager passManager(module.getContext());
-    passManager.addPass(mlir::vernon::createVernonInlineHelpersPass());
+    passManager.addPass(mlir::vernon::createVernonInlineHelpersPass(keptHelpers));
     passManager.addPass(mlir::vernon::createVernonLowerGPUAutodiffPass());
     if (mlir::failed(passManager.run(module)))
         return mlir::failure();

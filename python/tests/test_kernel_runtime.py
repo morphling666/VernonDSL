@@ -828,6 +828,27 @@ def rounds_for(total: vd.i32) -> vd.i32:
     return total // 2 + 1
 
 
+@vd.func
+def weighted(values, index, weight):
+    return values[index] * weight
+
+
+@vd.func
+def add_weighted(output, first, second, index, weight):
+    output[index] = output[index] + weighted(first, index, weight) + weighted(second, index, 1.0)
+
+
+@vd.kernel(workgroup_size=(4, 1, 1))
+def strided_views_through_shared_helpers(
+    output: vd.TensorView[vd.f32, (vd.dyn,), vd.read_write],
+    left: vd.TensorView[vd.f32, (vd.dyn,), vd.read],
+    right: vd.TensorView[vd.f32, (vd.dyn,), vd.read],
+    gid: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("global_invocation_id")],
+) -> None:
+    add_weighted(output, left, right, gid[0], 2.0)
+    add_weighted(output, right, left, gid[0], 3.0)
+
+
 @vd.kernel(workgroup_size=(4, 1, 1))
 def workgroup_storage_through_helpers(
     totals: vd.TensorView[vd.i32, (vd.dyn,), vd.read],
@@ -1212,6 +1233,19 @@ class KernelTensorRuntimeTests(unittest.TestCase):
         workgroup_storage_through_helpers(totals, output, grid=(3, 1, 1))
         expected = [6 + 40 * group + 100 * (total // 2 + 1) for group, total in enumerate((7, 0, 9))]
         np.testing.assert_array_equal(output.to_numpy(), np.repeat(np.array(expected, dtype=np.int32), 4))
+
+    @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
+    def test_shared_helpers_read_each_callers_view_layout(self, backend: BackendRow) -> None:
+        owner = vd.storage.from_numpy(np.arange(24, dtype=np.float32))
+        left = owner.view(shape=(8,), strides=(-2,), offset=17, access="read")
+        right = owner.view(shape=(8,), strides=(3,), offset=1, access="read")
+        output = vd.storage.from_numpy(np.full(10, 0.5, dtype=np.float32)).view(
+            shape=(8,), strides=(1,), offset=2, access="read_write"
+        )
+        strided_views_through_shared_helpers(output, left, right, grid=(2, 1, 1))
+        values = owner.to_numpy()
+        expected = 0.5 + 3.0 * values[17:1:-2] + 4.0 * values[1:24:3]
+        np.testing.assert_array_equal(output.to_numpy(), expected)
 
     @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
     def test_a_storage_barrier_shows_lanes_the_workgroups_device_writes(self, backend: BackendRow) -> None:

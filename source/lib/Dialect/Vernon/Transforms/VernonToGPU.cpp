@@ -3,7 +3,9 @@
 #include "mlir/AsmParser/AsmParser.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Func/Transforms/FuncConversions.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/SPIRV/IR/SPIRVDialect.h"
@@ -372,6 +374,54 @@ struct PhysicalAtomicConversion final : OpConversionPattern<PhysicalAtomicOp> {
     }
 };
 
+void addStorageLeafConversions(TypeConverter &converter, ModuleOp module, bool useSpirvStorage) {
+    converter.addConversion([](Type type) { return type; });
+    converter.addConversion([module, useSpirvStorage](TensorViewType view, SmallVectorImpl<Type> &converted) {
+        FailureOr<ValueAbiLayout> layout = getValueStorageLayout(view.getElementType(), module);
+        if (failed(layout) || layout->leaves.empty())
+            return failure();
+        for (const ValueAbiLeaf &leaf : layout->leaves)
+            converted.push_back(convertStorageLeaf(leaf.scalarType, useSpirvStorage));
+        return success();
+    });
+}
+
+// Replaces each TensorView argument of `function` with its storage leaves, and passes the leaves to the helpers it
+// calls with views.
+LogicalResult convertStorageToLeaves(Operation *function, TypeConverter &converter) {
+    MLIRContext *context = function->getContext();
+    RewritePatternSet patterns(context);
+    patterns.add<PhysicalLoadConversion, PhysicalStoreConversion, PhysicalAtomicConversion>(converter, context);
+    populateFunctionOpInterfaceTypeConversionPattern<gpu::GPUFuncOp>(patterns, converter);
+    populateFunctionOpInterfaceTypeConversionPattern<func::FuncOp>(patterns, converter);
+    populateCallOpTypeConversionPattern(patterns, converter);
+    populateReturnOpTypeConversionPattern(patterns, converter);
+
+    ConversionTarget target(*context);
+    auto isNonResourceStorage = [](Value storage) {
+        while (auto cast = storage.getDefiningOp<UnrealizedConversionCastOp>()) {
+            if (cast.getInputs().size() != 1)
+                break;
+            storage = cast.getInputs().front();
+        }
+        return !isa<BlockArgument>(storage);
+    };
+    target.addDynamicallyLegalOp<PhysicalLoadOp>(
+        [&](PhysicalLoadOp op) { return isNonResourceStorage(op.getStorage()); });
+    target.addDynamicallyLegalOp<PhysicalStoreOp>(
+        [&](PhysicalStoreOp op) { return isNonResourceStorage(op.getStorage()); });
+    target.addDynamicallyLegalOp<PhysicalAtomicOp>(
+        [&](PhysicalAtomicOp op) { return isNonResourceStorage(op.getStorage()); });
+    target.addDynamicallyLegalOp<gpu::GPUFuncOp>(
+        [&](gpu::GPUFuncOp op) { return converter.isSignatureLegal(op.getFunctionType()); });
+    target.addDynamicallyLegalOp<func::FuncOp>(
+        [&](func::FuncOp op) { return converter.isSignatureLegal(op.getFunctionType()); });
+    target.addDynamicallyLegalOp<func::CallOp, func::ReturnOp>([&](Operation *op) { return converter.isLegal(op); });
+    target.addIllegalOp<ReduceSumOp, ScatterAddOp>();
+    target.markUnknownOpDynamicallyLegal([](Operation *) { return true; });
+    return applyPartialConversion(function, target, std::move(patterns));
+}
+
 struct VernonToGPUPass : public PassWrapper<VernonToGPUPass, OperationPass<ModuleOp>> {
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(VernonToGPUPass)
 
@@ -434,6 +484,21 @@ struct VernonToGPUPass : public PassWrapper<VernonToGPUPass, OperationPass<Modul
                                           spirv::TargetEnvAttr::kUnknownDeviceID));
         }
         OpBuilder moduleBuilder = OpBuilder::atBlockBegin(gpuModule.getBody());
+
+        // Helpers preparation kept are called by the kernels' bodies, so they move into the kernels' symbol table.
+        SmallVector<func::FuncOp> helpers;
+        OpBuilder helperBuilder = OpBuilder::atBlockEnd(gpuModule.getBody());
+        for (func::FuncOp function : module.getOps<func::FuncOp>())
+            if (!function->hasAttr(kEntryAttrName) && !function.isDeclaration()) {
+                auto helper = cast<func::FuncOp>(helperBuilder.clone(*function));
+                if (!useSpirvStorage) {
+                    // LLVM inlines each into its callers, so the kernels' code is the fully inlined code.
+                    helper->setAttr("llvm.linkage",
+                                    LLVM::LinkageAttr::get(module.getContext(), LLVM::Linkage::Internal));
+                    helper->setAttr("always_inline", helperBuilder.getUnitAttr());
+                }
+                helpers.push_back(helper);
+            }
 
         for (func::FuncOp source : computeEntries) {
             if (failed(appendTensorViewMetadataArgument(source))) {
@@ -841,45 +906,10 @@ struct VernonToGPUPass : public PassWrapper<VernonToGPUPass, OperationPass<Modul
             }
 
             TypeConverter storageConverter;
-            storageConverter.addConversion([](Type type) { return type; });
-            storageConverter.addConversion([&](TensorViewType view, SmallVectorImpl<Type> &converted) {
-                FailureOr<ValueAbiLayout> layout = getValueStorageLayout(view.getElementType(), module);
-                if (failed(layout) || layout->leaves.empty())
-                    return failure();
-                for (const ValueAbiLeaf &leaf : layout->leaves)
-                    converted.push_back(convertStorageLeaf(leaf.scalarType, useSpirvStorage));
-                return success();
-            });
-
-            if (llvm::any_of(kernelArgumentTypes, [](Type type) { return isa<TensorViewType>(type); })) {
-                RewritePatternSet storagePatterns(module.getContext());
-                storagePatterns.add<PhysicalLoadConversion, PhysicalStoreConversion, PhysicalAtomicConversion>(
-                    storageConverter, module.getContext());
-                populateFunctionOpInterfaceTypeConversionPattern<gpu::GPUFuncOp>(storagePatterns, storageConverter);
-
-                ConversionTarget storageTarget(*module.getContext());
-                auto isNonResourceStorage = [](Value storage) {
-                    while (auto cast = storage.getDefiningOp<UnrealizedConversionCastOp>()) {
-                        if (cast.getInputs().size() != 1)
-                            break;
-                        storage = cast.getInputs().front();
-                    }
-                    return !isa<BlockArgument>(storage);
-                };
-                storageTarget.addDynamicallyLegalOp<PhysicalLoadOp>(
-                    [&](PhysicalLoadOp op) { return isNonResourceStorage(op.getStorage()); });
-                storageTarget.addDynamicallyLegalOp<PhysicalStoreOp>(
-                    [&](PhysicalStoreOp op) { return isNonResourceStorage(op.getStorage()); });
-                storageTarget.addDynamicallyLegalOp<PhysicalAtomicOp>(
-                    [&](PhysicalAtomicOp op) { return isNonResourceStorage(op.getStorage()); });
-                storageTarget.addDynamicallyLegalOp<gpu::GPUFuncOp>([&](gpu::GPUFuncOp function) {
-                    return storageConverter.isSignatureLegal(function.getFunctionType());
-                });
-                storageTarget.addIllegalOp<ReduceSumOp, ScatterAddOp>();
-                storageTarget.markUnknownOpDynamicallyLegal([](Operation *) { return true; });
-                if (failed(applyPartialConversion(kernel, storageTarget, std::move(storagePatterns))))
-                    return signalPassFailure();
-            }
+            addStorageLeafConversions(storageConverter, module, useSpirvStorage);
+            if (llvm::any_of(kernelArgumentTypes, [](Type type) { return isa<TensorViewType>(type); }) &&
+                failed(convertStorageToLeaves(kernel, storageConverter)))
+                return signalPassFailure();
 
             SmallVector<std::pair<unsigned, unsigned>> convertedArgumentRanges;
             unsigned convertedIndex = 0;
@@ -949,6 +979,13 @@ struct VernonToGPUPass : public PassWrapper<VernonToGPUPass, OperationPass<Modul
             if (failed(lowerGpuAggregateWorkgroupStorage(kernel, module)))
                 return signalPassFailure();
         }
+
+        TypeConverter storageConverter;
+        addStorageLeafConversions(storageConverter, module, useSpirvStorage);
+        for (func::FuncOp helper : helpers)
+            if (failed(expandTensorViewMetadataCarrier(helper, gpuModule)) ||
+                failed(convertStorageToLeaves(helper, storageConverter)))
+                return signalPassFailure();
     }
 
     Option<bool> useSpirvStorage{*this, "use-spirv-storage", llvm::cl::desc("Use SPIR-V storage-buffer ABI types"),

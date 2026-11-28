@@ -7,11 +7,129 @@
 #include "mlir/Dialect/Vernon/IR/Vernon.h"
 #include "mlir/Dialect/Vernon/IR/VernonAttrs.h"
 #include "mlir/Dialect/Vernon/IR/VernonMetadataAbi.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
 
 #include <limits>
+#include <optional>
 
 namespace mlir::vernon {
+
+inline std::optional<unsigned> tensorViewMetadataCarrierIndex(FunctionOpInterface function) {
+    for (unsigned index = 0; index < function.getNumArguments(); ++index)
+        if (function.getArgAttr(index, kTensorMetadataCarrierAttrName))
+            return index;
+    return std::nullopt;
+}
+
+// The [first, end) carrier fields of each device view argument, by argument index.
+inline FailureOr<DenseMap<unsigned, std::pair<uint32_t, uint32_t>>>
+tensorViewMetadataSpans(FunctionOpInterface function) {
+    FailureOr<std::shared_ptr<const SemanticMetadataPlan>> semantic = getSemanticMetadataPlan(function);
+    if (failed(semantic))
+        return failure();
+    SmallVector<SemanticMetadataView> views((*semantic)->getViews());
+    llvm::sort(views, [](const SemanticMetadataView &left, const SemanticMetadataView &right) {
+        return left.firstFieldOrdinal < right.firstFieldOrdinal;
+    });
+    DenseMap<unsigned, std::pair<uint32_t, uint32_t>> spans;
+    for (auto [index, view] : llvm::enumerate(views))
+        spans[view.argumentIndex] = {view.firstFieldOrdinal, index + 1 < views.size()
+                                                                 ? views[index + 1].firstFieldOrdinal
+                                                                 : (*semantic)->getFieldCount()};
+    return spans;
+}
+
+// A helper kept as a function has its own carrier; each call builds it from the caller's fields of the views it
+// passes, which are the caller's own view arguments.
+inline LogicalResult forwardTensorViewMetadataToCalls(Operation *root) {
+    SmallVector<func::CallOp> calls;
+    root->walk([&](func::CallOp call) { calls.push_back(call); });
+    SymbolTableCollection symbols;
+    for (func::CallOp call : calls) {
+        auto callee = symbols.lookupNearestSymbolFrom<func::FuncOp>(call, call.getCalleeAttr());
+        if (!callee || callee.isDeclaration())
+            continue;
+        std::optional<unsigned> calleeCarrier = tensorViewMetadataCarrierIndex(callee);
+        if (!calleeCarrier || *calleeCarrier + 1 != callee.getNumArguments() || call.getNumOperands() != *calleeCarrier)
+            continue;
+        auto caller = call->getParentOfType<func::FuncOp>();
+        std::optional<unsigned> callerCarrier = caller ? tensorViewMetadataCarrierIndex(caller) : std::nullopt;
+        if (!callerCarrier)
+            return call.emitError("cannot forward TensorView metadata to the called helper");
+        FailureOr<DenseMap<unsigned, std::pair<uint32_t, uint32_t>>> calleeSpans = tensorViewMetadataSpans(callee);
+        FailureOr<DenseMap<unsigned, std::pair<uint32_t, uint32_t>>> callerSpans = tensorViewMetadataSpans(caller);
+        if (failed(calleeSpans) || failed(callerSpans))
+            return call.emitError("cannot forward TensorView metadata to the called helper");
+        SmallVector<std::pair<uint32_t, unsigned>> calleeViews;
+        for (const auto &[argument, span] : *calleeSpans)
+            calleeViews.push_back({span.first, argument});
+        llvm::sort(calleeViews);
+        OpBuilder builder(call);
+        Value carrier = caller.getArgument(*callerCarrier);
+        SmallVector<Value> fields;
+        for (const auto &[first, argument] : calleeViews) {
+            auto passed = dyn_cast<BlockArgument>(call.getOperand(argument));
+            if (!passed || passed.getOwner() != &caller.front() || !callerSpans->contains(passed.getArgNumber()))
+                return call.emitError("a called helper's TensorView must be one of the caller's arguments");
+            const auto [callerFirst, callerEnd] = callerSpans->lookup(passed.getArgNumber());
+            const auto [calleeFirst, calleeEnd] = calleeSpans->lookup(argument);
+            if (callerEnd - callerFirst != calleeEnd - calleeFirst)
+                return call.emitError("a called helper's TensorView metadata does not match its caller's");
+            for (uint32_t field = callerFirst; field < callerEnd; ++field)
+                fields.push_back(TupleGetOp::create(builder, call.getLoc(), builder.getIndexType(), carrier,
+                                                    builder.getI64IntegerAttr(field)));
+        }
+        SmallVector<Value> operands(call.getOperands());
+        operands.push_back(
+            TupleCreateOp::create(builder, call.getLoc(), callee.getArgumentTypes()[*calleeCarrier], fields));
+        call->setOperands(operands);
+    }
+    return success();
+}
+
+// A called helper takes its metadata carrier's fields as index arguments, which each call in `symbolTable` passes
+// from the tuple it built.
+inline LogicalResult expandTensorViewMetadataCarrier(func::FuncOp helper, Operation *symbolTable) {
+    std::optional<unsigned> carrierIndex = tensorViewMetadataCarrierIndex(helper);
+    if (!carrierIndex)
+        return success();
+    auto tuple = dyn_cast<TupleType>(helper.getArgumentTypes()[*carrierIndex]);
+    if (!tuple || !llvm::all_of(tuple.getTypes(), [](Type member) { return member.isIndex(); }))
+        return helper.emitError("helper metadata carrier is not a tuple of logical index fields");
+    SmallVector<func::CallOp> calls;
+    if (std::optional<SymbolTable::UseRange> uses = SymbolTable::getSymbolUses(helper, symbolTable))
+        for (const SymbolTable::SymbolUse &use : *uses) {
+            auto call = dyn_cast<func::CallOp>(use.getUser());
+            if (!call || !call.getOperand(*carrierIndex).getDefiningOp<TupleCreateOp>())
+                return helper.emitError("helper metadata carrier has a non-canonical caller");
+            calls.push_back(call);
+        }
+
+    BlockArgument carrier = helper.getArgument(*carrierIndex);
+    const unsigned firstField = helper.getNumArguments();
+    for (unsigned field = 0; field < tuple.size(); ++field)
+        if (failed(helper.insertArgument(helper.getNumArguments(), IndexType::get(helper.getContext()),
+                                         DictionaryAttr{}, helper.getLoc())))
+            return failure();
+    for (Operation *user : llvm::make_early_inc_range(carrier.getUsers())) {
+        auto read = dyn_cast<TupleGetOp>(user);
+        if (!read || read.getIndex() >= tuple.size())
+            return helper.emitError("helper metadata carrier has a non-canonical use");
+        read.getResult().replaceAllUsesWith(helper.getArgument(firstField + read.getIndex()));
+        read.erase();
+    }
+    for (func::CallOp call : calls) {
+        auto fields = call.getOperand(*carrierIndex).getDefiningOp<TupleCreateOp>();
+        SmallVector<Value> operands(call.getOperands());
+        operands.append(fields->operand_begin(), fields->operand_end());
+        operands.erase(operands.begin() + *carrierIndex);
+        call->setOperands(operands);
+        if (fields->use_empty())
+            fields->erase();
+    }
+    return helper.eraseArgument(*carrierIndex);
+}
 
 inline LogicalResult appendTensorViewMetadataArgument(Operation *root) {
     SmallVector<func::FuncOp> functions;
@@ -61,7 +179,7 @@ inline LogicalResult appendTensorViewMetadataArgument(Operation *root) {
             return failure();
         function.setAllArgAttrs(argumentAttrs);
     }
-    return success();
+    return forwardTensorViewMetadataToCalls(root);
 }
 
 inline FailureOr<std::pair<Value, uint32_t>> tensorViewMetadataBase(Value storage) {
