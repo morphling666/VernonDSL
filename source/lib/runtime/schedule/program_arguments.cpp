@@ -90,8 +90,8 @@ Option<TouchedSpan> touchedSpan(const VernonTensorView &view, const uint8_t *add
         (reach < 0 ? low : high) += reach;
     }
     const auto base = reinterpret_cast<uintptr_t>(address);
-    return Option<TouchedSpan>{some(TouchedSpan{base + static_cast<uintptr_t>(low),
-                                                base + static_cast<uintptr_t>(high) + element, writes, boundary})};
+    const uintptr_t end = base + static_cast<uintptr_t>(high) + static_cast<uintptr_t>(element);
+    return Option<TouchedSpan>{some(TouchedSpan{base + static_cast<uintptr_t>(low), end, writes, boundary})};
 }
 
 // Linked entries may assume their buffers do not alias (CPU entries mark them `noalias`), so a call fails when a

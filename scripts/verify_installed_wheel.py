@@ -33,13 +33,16 @@ def _verify_runtime_source_contents(source: Path) -> None:
         "cmake/VernonVersions.cmake",
         "include/VernonRuntime.h",
         "include/VernonGpuAutodiffAbi.h",
-        "lib/rhi/cuda_backend.cpp",
-        "lib/rhi/directx12_backend.cpp",
-        "lib/rhi/directx12_mipmap.hlsl",
-        "lib/rhi/metal_backend.mm",
-        "lib/rhi/rhi_metal.mm",
-        "lib/rhi/vulkan_backend.cpp",
-        "lib/runtime/rhi_adapter/adapter_metal.mm",
+        "lib/hal/capi.cpp",
+        "lib/hal/cpu/cpu_device.cpp",
+        "lib/hal/cuda/cuda_device.cpp",
+        "lib/hal/d3d12/d3d12_device.cpp",
+        "lib/hal/d3d12/d3d12_draw_stream.hlsl",
+        "lib/hal/d3d12/d3d12_mipmap.hlsl",
+        "lib/hal/metal/metal_device.mm",
+        "lib/hal/opengl/opengl_device.cpp",
+        "lib/hal/vulkan/vulkan_device.cpp",
+        "lib/platform/platform_library.cpp",
     )
     missing = [relative for relative in required if not (source / relative).is_file()]
     if missing:

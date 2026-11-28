@@ -220,6 +220,7 @@ if(SKBUILD)
         COMPONENT VernonWheel
         FILES_MATCHING
         PATTERN "*.cpp"
+        PATTERN "*.mm"
         PATTERN "*.h"
         PATTERN "*.hlsl")
     install(

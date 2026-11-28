@@ -679,7 +679,7 @@ vernon::Result<void, std::string> keepArguments(VernonScheduleResiduals &block,
         if (site.slot == vernon::schedule::kNoSlot ||
             block.forwardRecord.size() < site.offset + sizeof(VernonProgramArgument))
             continue;
-        Copy entry{site.offset, {}, 0, 0, 0, 0};
+        Copy entry{static_cast<size_t>(site.offset), {}, 0, 0, 0, 0};
         std::memcpy(&entry.argument, block.forwardRecord.data() + site.offset, sizeof(entry.argument));
         const VernonTensorView &view = entry.argument.tensor;
         if (entry.argument.kind != VERNON_PROGRAM_TENSOR)
