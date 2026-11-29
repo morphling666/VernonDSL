@@ -158,6 +158,10 @@ private:
     std::vector<std::max_align_t> storage_;
 };
 
+template <typename F> F callable(const VhFunction *function) {
+    return reinterpret_cast<F>(const_cast<void *>(function->address));
+}
+
 void describe(Report &report, const VhModule *module) {
     report.line("version=%u sizes=%d", module->version,
                 module->struct_size == sizeof(VhModule) && module->type_count > 0 &&
@@ -198,7 +202,7 @@ void run(Report &report, const VhModule *module) {
     report.line("mover_init=%d speed_default=%g", init_status, mover.at<float>("speed"));
     mover.at<float>("speed") = 4.0f;
     using Update = int32_t (*)(void *, double, int32_t *);
-    const auto update = reinterpret_cast<Update>(vh_find_method(mover_type, "update")->address);
+    const auto update = callable<Update>(vh_find_method(mover_type, "update"));
     for (int step = 0; step < 3; ++step) {
         int32_t updates = 0;
         const int32_t status = update(mover.data(), 0.25, &updates);
@@ -209,7 +213,7 @@ void run(Report &report, const VhModule *module) {
     using HeightAfter = int32_t (*)(void *, double, float *);
     float height = 0.0f;
     const int32_t height_status =
-        reinterpret_cast<HeightAfter>(vh_find_method(mover_type, "height_after")->address)(mover.data(), 2.0, &height);
+        callable<HeightAfter>(vh_find_method(mover_type, "height_after"))(mover.data(), 2.0, &height);
     report.line("height_after status=%d value=%g", height_status, height);
 
     Instance copy(mover_type);
@@ -228,7 +232,7 @@ void run(Report &report, const VhModule *module) {
     Instance regen(regen_type);
     regen_type->init(regen.data());
     using RegenUpdate = int32_t (*)(void *, DemoEntity, double, float *);
-    const auto regen_update = reinterpret_cast<RegenUpdate>(vh_find_method(regen_type, "update")->address);
+    const auto regen_update = callable<RegenUpdate>(vh_find_method(regen_type, "update"));
     float healed = 0.0f;
     const int32_t regen_status = regen_update(regen.data(), target, 0.5, &healed);
     DemoHealth stored = {};
@@ -257,7 +261,7 @@ void run(Report &report, const VhModule *module) {
         report.line("hits kind=%u key=%s element=%s size=%llu", hits_type->kind, hits_type->key->name,
                     hits_type->element->name, static_cast<unsigned long long>(hits_type->size));
         using PoisonUpdate = int32_t (*)(void *, DemoEntity, double, float *);
-        const auto poison_update = reinterpret_cast<PoisonUpdate>(vh_find_method(poison_type, "update")->address);
+        const auto poison_update = callable<PoisonUpdate>(vh_find_method(poison_type, "update"));
         for (int step = 0; step < 2; ++step) {
             float drained = 0.0f;
             const int32_t status = poison_update(poison.data(), target, 0.25, &drained);
@@ -281,10 +285,10 @@ void run(Report &report, const VhModule *module) {
         using Total = int32_t (*)(void *, float *);
         float total = 0.0f;
         const int32_t total_status =
-            reinterpret_cast<Total>(vh_find_method(poison_type, "total_drained")->address)(poison.data(), &total);
+            callable<Total>(vh_find_method(poison_type, "total_drained"))(poison.data(), &total);
         report.line("total_drained status=%d value=%g", total_status, total);
         using Strengthen = int32_t (*)(void *, int32_t *);
-        const auto strengthen = reinterpret_cast<Strengthen>(vh_find_method(poison_type, "strengthen")->address);
+        const auto strengthen = callable<Strengthen>(vh_find_method(poison_type, "strengthen"));
         for (int step = 0; step < 2; ++step) {
             int32_t level = 0;
             const int32_t status = strengthen(poison.data(), &level);
@@ -317,14 +321,13 @@ void run(Report &report, const VhModule *module) {
                     static_cast<unsigned long long>(marks_type->shape[0]));
         using Spread = int32_t (*)(void *, int32_t, int32_t, int32_t *);
         int32_t rows = 0;
-        const int32_t spread_status =
-            reinterpret_cast<Spread>(vh_find_method(trail_type, "spread")->address)(trail.data(), 2, 3, &rows);
+        const int32_t spread_status = callable<Spread>(vh_find_method(trail_type, "spread"))(trail.data(), 2, 3, &rows);
         auto *typed = static_cast<DemoTrail *>(trail.data());
         report.line("spread status=%d rows=%d cell=%g marks=%d,%d missing=%d", spread_status, rows, typed->cells(1, 2),
                     typed->marks(0), typed->marks(1), typed->cells.get({2, 0}) == nullptr);
         typed->cells(0, 0) = 100.0f;
         using Total = int32_t (*)(void *, float *);
-        const auto trail_total = reinterpret_cast<Total>(vh_find_method(trail_type, "total")->address);
+        const auto trail_total = callable<Total>(vh_find_method(trail_type, "total"));
         float total = 0.0f;
         const int32_t total_status = trail_total(trail.data(), &total);
         report.line("trail_total status=%d value=%g", total_status, total);
@@ -357,8 +360,7 @@ void run(Report &report, const VhModule *module) {
 
     using Scaled = int32_t (*)(float, int32_t, float *);
     float scaled = 0.0f;
-    const int32_t scaled_status =
-        reinterpret_cast<Scaled>(vh_find_function(module, "scaled")->address)(1.5f, 3, &scaled);
+    const int32_t scaled_status = callable<Scaled>(vh_find_function(module, "scaled"))(1.5f, 3, &scaled);
     report.line("scaled status=%d value=%g", scaled_status, scaled);
 }
 

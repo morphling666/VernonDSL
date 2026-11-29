@@ -152,6 +152,12 @@ protected:
             descriptor.native.win32_window = native_->win32Window();
             presents = true;
         }
+#elif defined(__APPLE__)
+        if (GetParam().runtime == VERNON_RUNTIME_METAL) {
+            native_ = std::make_unique<vernon::host::GlfwWindowOwner>(kWidth, kHeight);
+            descriptor.native.metal_layer = native_->metalLayer();
+            presents = true;
+        }
 #endif
 #endif
 #if defined(_WIN32)
@@ -174,6 +180,18 @@ protected:
         }
         EXPECT_EQ(created, VERNON_HAL_OK) << lastError();
         return surface;
+    }
+
+    // Whether the device's views cover their whole image in the image's format: an OpenGL context without texture
+    // views, which OpenGL ES 3.0 lacks and desktop OpenGL gains in 4.3, past the 4.1 of macOS.
+    bool viewsOnlyWholeImages() const {
+        if (GetParam().runtime == VERNON_RUNTIME_OPENGL_ES)
+            return true;
+#if defined(VERNON_GLFW_CONTEXT_OWNER_AVAILABLE)
+        if (GetParam().runtime == VERNON_RUNTIME_OPENGL)
+            return callbacks_.get_proc_address(callbacks_.user_data, "glTextureView") == nullptr;
+#endif
+        return false;
     }
 
     // An OpenGL window reports the size the test sets, so a resize needs no window system.
@@ -368,8 +386,7 @@ TEST_P(HalResources, ViewsKeepTheirImage) {
     descriptor.dimension = VERNON_TEXTURE_2D;
     descriptor.format = VERNON_TEXTURE_RGBA8_SRGB;
     descriptor.subresources = {1, 1, 0, 1, VERNON_IMAGE_ASPECT_COLOR};
-    // OpenGL ES 3.0 has no texture views, so an ES view covers its whole image in the image's format.
-    if (GetParam().runtime == VERNON_RUNTIME_OPENGL_ES) {
+    if (viewsOnlyWholeImages()) {
         descriptor.format = VERNON_TEXTURE_RGBA8_UNORM;
         descriptor.subresources = {0, 2, 0, 1, VERNON_IMAGE_ASPECT_COLOR};
     }

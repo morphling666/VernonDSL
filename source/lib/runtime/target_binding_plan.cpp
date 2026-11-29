@@ -814,7 +814,7 @@ bool buildTargetBindingPlan(const ResolvedProgram &program, const Node &node, co
                 }
                 if (!compute && endpoint.viewDescriptor && backend != VERNON_RUNTIME_OPENGL &&
                     backend != VERNON_RUNTIME_OPENGL_ES && backend != VERNON_RUNTIME_VULKAN &&
-                    backend != VERNON_RUNTIME_DIRECTX12)
+                    backend != VERNON_RUNTIME_DIRECTX12 && backend != VERNON_RUNTIME_METAL)
                     return reject(diagnostic, "PROGRAM_GRAPHICS_STORAGE_UNSUPPORTED", "/endpoints",
                                   "graphics TensorView storage reads are not implemented for this backend");
                 if (target.projection.leaf && target.elementLayout.leaves.size() == 1) {

@@ -248,7 +248,7 @@ def finding(source: str, path: Path) -> Finding | None:
         mlir = compile_source(source, str(path))
     except CompileError as error:
         lines = source.count("\n") + 1
-        if Path(error.location.filename) != path or not 1 <= error.location.line <= lines:
+        if Path(error.location.filename).resolve() != path.resolve() or not 1 <= error.location.line <= lines:
             return Finding("CompileError location", f"{error.location} is outside {path} ({lines} lines)")
         return None
     except Exception as error:  # noqa: BLE001 - the finding is any error that is not a diagnostic

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import unittest
 from typing import Any
 
 from vernon_dsl import _native
@@ -15,6 +16,13 @@ _TARGETS = {
     "opengles": _native.Target.OPENGL_ES,
 }
 COMPILE_TARGETS = tuple(_TARGETS)
+
+
+def require_compile_target(target: str) -> None:
+    """Skip the running test where this platform does not build the `target` compiler."""
+
+    if not _native.target_capabilities(_TARGETS[target])["available"]:
+        raise unittest.SkipTest(f"{target} compiler target is not built on this platform")
 
 
 def _compile(mlir: str, target: str) -> Any:
@@ -43,4 +51,4 @@ def compile_kernel_artifact(kernel: Any, target: str) -> tuple[bytes, str]:
     return bytes(result.artifacts[0][1]), str(result.reflection)
 
 
-__all__ = ["COMPILE_TARGETS", "compile_kernel_artifact", "compile_mlir_artifacts"]
+__all__ = ["COMPILE_TARGETS", "compile_kernel_artifact", "compile_mlir_artifacts", "require_compile_target"]

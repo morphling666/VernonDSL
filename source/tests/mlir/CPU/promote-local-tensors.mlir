@@ -17,7 +17,10 @@
 // CHECK: tensor.from_elements
 // CHECK: return
 // SPIRV-LABEL: func.func @carried(
-// SPIRV: spirv.Variable : !spirv.ptr<!spirv.array<6 x f32>, Function>
+// SPIRV: spirv.Variable : !spirv.ptr<!spirv.array<2 x vector<4xf32>>, Function>
+// SPIRV: arith.divui
+// SPIRV: arith.remui
+// SPIRV: spirv.AccessChain %{{.*}}[%{{.*}}, %{{.*}}] : !spirv.ptr<!spirv.array<2 x vector<4xf32>>, Function>, i32, i32
 // SPIRV: spirv.Store "Function"
 //
 // While the old version is still read, two versions are live, so the Tensor keeps its register form and the insert

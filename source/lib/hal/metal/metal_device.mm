@@ -53,8 +53,8 @@ static_assert(sizeof(VernonRuntimeProviderDrawRecord) == sizeof(MTLDrawIndexedPr
 constexpr size_t kRecordings = 8;
 // The frame slots of one recording. A slot is written again only once its last submission completed.
 constexpr size_t kSlots = 3;
-// Descriptor set g is argument buffer g, for g below 8, and push constants are buffer 15 (compiler_spirv_cross.cpp);
-// vertex buffer binding b is buffer 16 + b, below Metal's 31 buffers.
+// Descriptor set g is argument buffer g, for g below 8, and graphics inline values are direct buffers from 8 to 14
+// (compiler_spirv_cross.cpp); vertex buffer binding b is buffer 16 + b, below Metal's 31 buffers.
 constexpr uint32_t kMaxSets = 8;
 constexpr uint32_t kFirstVertexBuffer = 16;
 constexpr uint32_t kMaxVertexBuffers = 31 - kFirstVertexBuffer;
@@ -248,20 +248,23 @@ MTLRenderStages renderStages(uint32_t role) {
     return role == runtime::kMetalVertex ? MTLRenderStageVertex : MTLRenderStageFragment;
 }
 
-// Packed values a stage reads from the slot arena: push values as its buffer 15, the rest through argument buffer
-// members, uniform blocks in the constant address space.
+// Packed values a stage reads from the slot arena: graphics inline values as direct buffers of their own, the rest
+// through argument buffer members, uniform blocks in the constant address space.
 enum class SlotKind : uint8_t { Push, Inline, Buffer, Image, Sampler };
 
-// Where a push value of a binding set goes in its stage's push constants: graphics stage 0 is vertex, 1 fragment.
+// Where a graphics inline value of a binding set goes in its stage's block of inline values, which binds it at direct
+// buffer `buffer`: graphics stage 0 is vertex, 1 fragment.
 struct PushPlacement {
     uint32_t stage{};
     uint32_t dataOffset{};
     uint32_t offset{};
     uint32_t size{};
+    uint32_t buffer{};
 };
 
-// How one prepared layout slot of a Stage binds: as member `member` of its stage's argument buffer `set`, or as a push
-// value. A slot whose stage does not read it, which SPIRV-Cross dropped from the MSL, binds nowhere.
+// How one prepared layout slot of a Stage binds: as member `member` of its stage's argument buffer `set`, or as an
+// inline value at direct buffer `directBuffer`. A slot whose stage does not read it, which SPIRV-Cross dropped from
+// the MSL, binds nowhere.
 struct SlotPlan {
     SlotKind kind{};
     VernonRuntimeProviderBindingKind providerKind{};
@@ -271,6 +274,7 @@ struct SlotPlan {
     uint32_t dataOffset{};
     uint32_t stage{};
     uint32_t member{kNone};
+    uint32_t directBuffer{kNone};
     bool read{};
     bool written{};
     bool constant{};
@@ -413,7 +417,7 @@ struct Site {
     bool push{};
 };
 
-// The push constants of one draw's stages, which a call composes in the arena from the push data of the set
+// The inline values of one draw's stages, which a call composes in the arena from the push data of the set
 // instances pushSets[first, first + count).
 struct PushBlock {
     const StageObjects *stage{};
@@ -433,8 +437,8 @@ struct VertexBuffer {
     uint64_t offset{};
 };
 
-// One frame of a recording: its arena, which holds the argument buffers, the inline values and the push constants,
-// and the draw arguments device draw streams expand to. A pooled slot keeps both.
+// One frame of a recording: its arena, which holds the argument buffers and the inline values, and the draw arguments
+// device draw streams expand to. A pooled slot keeps both.
 struct Slot {
     id<MTLBuffer> arena;
     uint64_t arenaCapacity{};
@@ -542,8 +546,7 @@ class MetalDevice;
 // Builds the recording of one call's planned passes.
 class Builder {
 public:
-    Builder(MetalDevice &device, Recording &recording, const PlannedPasses &planned,
-            const ComputeLaunches &launches);
+    Builder(MetalDevice &device, Recording &recording, const PlannedPasses &planned, const ComputeLaunches &launches);
     Made<void> build(const std::vector<const InternalBuffers::Internal *> &internals);
 
 private:
@@ -702,8 +705,7 @@ private:
                           std::vector<uint64_t> &key);
     Made<Slot *> acquire(Recording &recording);
     Made<void> createSlot(Recording &recording, Slot &slot);
-    Made<void> fill(Recording &recording, Slot &slot, const PlannedPasses &planned,
-                    const ComputeLaunches &launches);
+    Made<void> fill(Recording &recording, Slot &slot, const PlannedPasses &planned, const ComputeLaunches &launches);
     void writeArguments(Recording &recording, Slot &slot);
     Made<void> encode(const Recording &recording, Slot &slot, id<MTLCommandBuffer> commands,
                       const ComputeLaunches &launches);
@@ -799,7 +801,8 @@ Made<std::shared_ptr<StageObjects>> buildStageObjects(metal::DeviceState &device
             if (!alignment || (alignment & (alignment - 1)) != 0 || layout.element_size == 0)
                 return failure<std::shared_ptr<StageObjects>>("an inline value's alignment is invalid");
             slot.kind = SlotKind::Push;
-            slot.read = state.slots[index].directBuffer == runtime::kMetalPushConstantBuffer;
+            slot.directBuffer = state.slots[index].directBuffer;
+            slot.read = slot.directBuffer != kNone;
             slot.dataOffset = set.pushBytes;
             set.pushBytes += layout.element_size;
             continue;
@@ -843,21 +846,14 @@ Made<std::shared_ptr<StageObjects>> buildStageObjects(metal::DeviceState &device
         std::sort(set.parameters.begin(), set.parameters.end());
         set.parameters.erase(std::unique(set.parameters.begin(), set.parameters.end()), set.parameters.end());
     }
-    // Each stage's push values form its push constants sorted by entry argument order, which the members of the
-    // block the compiler declares follow, at offsets aligned to each value's alignment.
-    std::vector<uint32_t> pushSlots;
-    for (uint32_t index = 0; index < objects->slots.size(); ++index)
-        if (objects->slots[index].kind == SlotKind::Push && objects->slots[index].read)
-            pushSlots.push_back(index);
-    std::stable_sort(pushSlots.begin(), pushSlots.end(), [&](uint32_t left, uint32_t right) {
-        return layouts[left].argument_index < layouts[right].argument_index;
-    });
-    for (uint32_t index : pushSlots) {
-        const VernonRuntimeProviderBindingLayoutEntry &layout = layouts[index];
-        const SlotPlan &slot = objects->slots[index];
+    // Each stage's inline values share one block of the arena, each at an offset its own direct buffer binds at.
+    for (const SlotPlan &slot : objects->slots) {
+        if (slot.kind != SlotKind::Push || !slot.read)
+            continue;
         const uint32_t stageIndex = slot.stage == runtime::kMetalVertex ? 0 : 1;
-        const auto offset = static_cast<uint32_t>(align(objects->pushSizes[stageIndex], layout.element_alignment));
-        objects->sets[slot.set].placements.push_back({stageIndex, slot.dataOffset, offset, slot.size});
+        const auto offset = static_cast<uint32_t>(align(objects->pushSizes[stageIndex], kConstantAlignment));
+        objects->sets[slot.set].placements.push_back(
+            {stageIndex, slot.dataOffset, offset, slot.size, slot.directBuffer});
         objects->pushSizes[stageIndex] = offset + slot.size;
     }
     id<MTLDevice> native = device.native->device;
@@ -1729,9 +1725,8 @@ Made<void> Builder::buildScope(size_t begin, size_t end) {
     return Made<void>{ok()};
 }
 
-Made<std::unique_ptr<Recording>>
-MetalDevice::build(const MetalCommandBuffer &commands, const PlannedPasses &planned,
-                   const ComputeLaunches &launches) {
+Made<std::unique_ptr<Recording>> MetalDevice::build(const MetalCommandBuffer &commands, const PlannedPasses &planned,
+                                                    const ComputeLaunches &launches) {
     auto recording = std::make_unique<Recording>();
     recording->pool = pool_;
     auto used = internals_.used(commands.commands());
@@ -1875,7 +1870,7 @@ void MetalDevice::writeArguments(Recording &recording, Slot &slot) {
         }
 }
 
-// Writes the bytes a call varies: the sites' inline values and the push constants.
+// Writes the bytes a call varies: the sites' inline values and the stages' blocks of graphics inline values.
 Made<void> MetalDevice::fill(Recording &recording, Slot &slot, const PlannedPasses &planned,
                              const ComputeLaunches &launches) {
     VernonRuntimeProviderBindingValue value{};
@@ -2083,10 +2078,14 @@ Made<void> MetalDevice::encode(const Recording &recording, Slot &slot, id<MTLCom
         case Op::Push: {
             id<MTLRenderCommandEncoder> encoder = encoders.render();
             const PushBlock &block = recording.pushBlocks[op.a];
-            if (block.stage->pushSizes[0])
-                [encoder setVertexBuffer:arena offset:block.offsets[0] atIndex:runtime::kMetalPushConstantBuffer];
-            if (block.stage->pushSizes[1])
-                [encoder setFragmentBuffer:arena offset:block.offsets[1] atIndex:runtime::kMetalPushConstantBuffer];
+            for (const SetPlan &set : block.stage->sets)
+                for (const PushPlacement &placement : set.placements) {
+                    const uint64_t offset = block.offsets[placement.stage] + placement.offset;
+                    if (placement.stage == 0)
+                        [encoder setVertexBuffer:arena offset:offset atIndex:placement.buffer];
+                    else
+                        [encoder setFragmentBuffer:arena offset:offset atIndex:placement.buffer];
+                }
             break;
         }
         case Op::VertexBuffers: {
@@ -2198,9 +2197,8 @@ Made<TimelinePoint> MetalDevice::submit(const CommandBuffer &commands, const uin
             continue;
         }
         if (pass.compute) {
-            auto launched = computeLaunch(pass, key, [&](auto &launch, auto &words) {
-                return planLaunch(pass, launch, words);
-            });
+            auto launched =
+                computeLaunch(pass, key, [&](auto &launch, auto &words) { return planLaunch(pass, launch, words); });
             if (launched.isErr())
                 return failure<TimelinePoint>(std::move(launched).error());
             launches[at] = launched.value();

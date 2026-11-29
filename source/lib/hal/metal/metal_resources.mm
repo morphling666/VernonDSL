@@ -223,10 +223,10 @@ bool planCopies(const VernonImageDescriptor &descriptor, const VernonHalImageReg
             copy.plane = planes[which];
             copy.columns = (region.width + format.blockWidth - 1) / format.blockWidth;
             copy.rows = (region.height + format.blockHeight - 1) / format.blockHeight;
-            copy.texelBytes = format.compressed() ? format.pixelBytes
-                              : !depth            ? static_cast<uint32_t>(*bytes / texels)
-                              : copy.plane == 0   ? 4u
-                                                  : 1u;
+            copy.texelBytes = format.compressed()                       ? format.pixelBytes
+                              : !formats::hasStencil(descriptor.format) ? static_cast<uint32_t>(*bytes / texels)
+                              : copy.plane == 0                         ? 4u
+                                                                        : 1u;
             copy.rowPitch = alignUp(size_t{copy.columns} * copy.texelBytes, kRowAlignment);
             copy.imagePitch = copy.rowPitch * copy.rows;
             total = alignUp(total, kRowAlignment);

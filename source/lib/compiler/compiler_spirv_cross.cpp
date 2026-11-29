@@ -7,10 +7,8 @@
 #include "llvm/ADT/StringRef.h"
 
 #include <cstring>
-#include <exception>
 #include <map>
 #include <set>
-#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -338,6 +336,8 @@ bool crossCompileSpirv(std::vector<Artifact> &artifacts, std::string &diagnostic
                        uint32_t glslVersion, uint32_t hlslShaderModel, VernonMetalPlatform metalPlatform,
                        std::vector<TargetResourceSlot> *targetResourceSlots) {
     std::vector<Artifact> translated;
+    // SPIRV-Cross is built with RTTI and this file without, so a catch of a standard exception base names a private
+    // type_info that Apple's C++ ABI never matches; only SPIRV-Cross's own error type is shared.
     try {
         std::vector<MetalBinding> metalBindings;
         if (target == VERNON_TARGET_METAL) {
@@ -525,7 +525,7 @@ bool crossCompileSpirv(std::vector<Artifact> &artifacts, std::string &diagnostic
                                        binding.descriptorSet, binding.binding, binding.argumentBufferIndex,
                                        binding.memberId, binding.directBufferIndex, binding.count});
         }
-    } catch (const std::exception &exception) {
+    } catch (const spirv_cross::CompilerError &exception) {
         diagnostics = exception.what();
         return false;
     }

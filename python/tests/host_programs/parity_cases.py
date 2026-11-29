@@ -162,15 +162,16 @@ PYTHON_DIFFERENCES = {
     "negation55": "Python negates 0.0 to -0.0, compiled code computes 0.0 - x as device code does",
     "selection51": "Python min and max keep a NaN first operand",
     "selection52": "Python min and max keep a non-NaN first operand",
-    "vectors63": "numpy normalizes by dividing by the norm, compiled code multiplies by its reciprocal",
     "matrix_index66": "numpy raises IndexError",
     "matrix_index68": "numpy raises IndexError",
     "updated86": "numpy raises IndexError",
     "loops71": "range raises ValueError for a zero step",
 }
 
-# Out-of-range float-to-integer conversions follow the CPU in numpy, so they may or may not differ.
+# Out-of-range float-to-integer conversions follow the CPU in numpy, and numpy normalizes by a norm whose float32
+# dot product is as exact as the platform's BLAS, so these may or may not differ.
 PYTHON_PLATFORM_DEPENDENT = {
+    "vectors63",
     "to_integers30",
     "to_integers31",
     "to_integers32",

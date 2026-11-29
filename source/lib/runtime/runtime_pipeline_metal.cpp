@@ -38,11 +38,12 @@ const NativeResourceSlot *argumentSlot(const LoadedStageArtifact &stage, Resourc
     return nullptr;
 }
 
-bool hasPushConstants(const LoadedStageArtifact &stage) {
+// An inline value is a loose uniform of its stage's MSL, at a direct buffer of its own.
+const NativeResourceSlot *directSlot(const LoadedStageArtifact &stage, const std::string &name) {
     for (const NativeResourceSlot &slot : stage.nativeSlots)
-        if (slot.directBufferIndex == kMetalPushConstantBuffer)
-            return true;
-    return false;
+        if (slot.directBufferIndex != UINT32_MAX && slot.kind == "inline_constant" && slot.name == name)
+            return &slot;
+    return nullptr;
 }
 
 struct GraphicsStages {
@@ -62,6 +63,7 @@ bool resolveNativeBinding(void *userData, std::string_view stage, std::string_vi
 }
 
 bool assignSlots(const std::vector<VernonRuntimeProviderBindingLayoutEntry> &layouts,
+                 const std::vector<PreparedGraphicsBindingSource> *sources,
                  const LoadedStageArtifact *const (&stages)[3], bool graphics, MetalPipelineState &state,
                  std::string &error) {
     for (uint32_t role = 0; role < 3; ++role)
@@ -82,8 +84,8 @@ bool assignSlots(const std::vector<VernonRuntimeProviderBindingLayoutEntry> &lay
         }
         MetalBindingSlot &slot = state.slots[index];
         if (graphics && layout.kind == VERNON_RUNTIME_PROVIDER_INLINE_VALUE) {
-            if (hasPushConstants(*stages[role]))
-                slot.directBuffer = kMetalPushConstantBuffer;
+            if (const NativeResourceSlot *native = directSlot(*stages[role], (*sources)[index].nativeName))
+                slot.directBuffer = native->directBufferIndex;
             continue;
         }
         if (const NativeResourceSlot *native =
@@ -110,14 +112,15 @@ BackendPipelineResult resolveMetalPipeline(BackendStageBuildInputs &inputs, cons
                                                    artifact(plan.compute)};
         if (stages[kMetalCompute]) {
             if (!prepareComputeBindingPlan(context, *stages[kMetalCompute], plan, state->computePlan) ||
-                !assignSlots(state->computePlan.layouts, stages, false, *state, diagnostic))
+                !assignSlots(state->computePlan.layouts, nullptr, stages, false, *state, diagnostic))
                 return false;
         }
         if (stages[kMetalVertex]) {
             GraphicsStages graphics{stages[kMetalVertex], stages[kMetalFragment]};
             const PreparedGraphicsBindingOptions options{VERNON_RUNTIME_METAL, resolveNativeBinding, &graphics};
             if (!buildPreparedGraphicsBindingPlan(plan, options, state->graphicsPlan, diagnostic) ||
-                !assignSlots(state->graphicsPlan.layouts, stages, true, *state, diagnostic))
+                !assignSlots(state->graphicsPlan.layouts, &state->graphicsPlan.sources, stages, true, *state,
+                             diagnostic))
                 return false;
         }
         const auto code = [&](const LoadedStageArtifact *stage, MetalShaderCode &output) {

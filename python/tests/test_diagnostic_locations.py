@@ -8,7 +8,7 @@ import re
 import unittest
 from typing import Final
 
-from compiler_test_support import COMPILE_TARGETS, compile_mlir_artifacts
+from compiler_test_support import COMPILE_TARGETS, compile_mlir_artifacts, require_compile_target
 from diagnostic_outcomes import compile_diagnostics, located
 from language_contract_cases import LANGUAGE_CONTRACT_REGISTRY, STATIC_LOOP_INVALID_CASES
 from language_contract_runner import compile_loaded
@@ -178,6 +178,7 @@ class DiagnosticLocationTests(unittest.TestCase):
         self.assertEqual(without_locations(moved), without_locations(placed))
         for target in COMPILE_TARGETS:
             with self.subTest(target=target):
+                require_compile_target(target)
                 self.assertEqual(compile_mlir_artifacts(moved, target), compile_mlir_artifacts(placed, target))
 
     def test_natively_printed_modules_keep_their_identity(self) -> None:

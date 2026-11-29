@@ -565,8 +565,12 @@ TEST_P(HalGraphicsSchedule, StreamsDrawTheirCountedRecords) {
     stream.records = recordBuffer.reference;
     stream.counts = countBuffer.reference;
     if (vulkan) {
-        ASSERT_EQ(call(), VERNON_STATUS_OK) << lastError(runtime_);
-        EXPECT_TRUE(drewTriangles(target.pixels(), true, true));
+        // Counts need VK_KHR_draw_indirect_count, which MoltenVK lacks; a device without it rejects the stream.
+        if (call() == VERNON_STATUS_OK)
+            EXPECT_TRUE(drewTriangles(target.pixels(), true, true));
+        else
+            EXPECT_NE(lastError(runtime_).find("the device draws no device draw streams"), std::string::npos)
+                << lastError(runtime_);
     } else if (!desktopGl) {
         EXPECT_NE(call(), VERNON_STATUS_OK);
     }

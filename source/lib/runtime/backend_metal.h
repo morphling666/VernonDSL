@@ -19,9 +19,6 @@ struct DeviceState;
 namespace vernon::runtime {
 
 #if defined(VERNON_HAS_METAL_RUNTIME)
-// The buffer index of a stage's push constants in the MSL the compiler emits (compiler_spirv_cross.cpp).
-inline constexpr uint32_t kMetalPushConstantBuffer = 15;
-
 // The Metal state of the context's HAL device (hal/metal/metal_state.h).
 struct MetalContextState {
     std::shared_ptr<hal::metal::DeviceState> device;
@@ -41,8 +38,9 @@ struct MetalShaderCode {
     std::string entry;
 };
 
-// Where one layout of a Stage's binding plan binds in its stage's MSL: member `member` of argument buffer `set`, or
-// direct buffer `directBuffer`. A binding the stage's MSL does not read, which SPIRV-Cross drops, binds at neither.
+// Where one layout of a Stage's binding plan binds in its stage's MSL: member `member` of argument buffer `set`, or,
+// for a graphics inline value, direct buffer `directBuffer`. A binding the stage's MSL does not read, which
+// SPIRV-Cross drops, binds at neither.
 struct MetalBindingSlot {
     uint32_t member{UINT32_MAX};
     uint32_t directBuffer{UINT32_MAX};

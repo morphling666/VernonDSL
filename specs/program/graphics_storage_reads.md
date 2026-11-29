@@ -201,10 +201,9 @@ rejects these bundles at the version check instead of misreading them.
   extra samplers, and metadata carriers take provider slots after the highest
   parameter slot, because D3D12 places external parameters at their parameter
   slot.
-- Metal rejects graphics TensorView bindings when the Stage loads, with
-  `PROGRAM_GRAPHICS_STORAGE_UNSUPPORTED`, until its draw binding, meaning
-  per-stage buffer indices for storage leaves and carriers, is implemented
-  and tested on Apple hardware.
+- Metal uses the same SPIR-V lowering, cross-compiled to MSL; storage leaves
+  and metadata carriers are members of the stage's argument buffers, bound
+  like every other buffer resource of a draw.
 
 ## 7. Acceptance
 

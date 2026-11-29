@@ -511,6 +511,11 @@ class DirectXGraphicsStorageRuntimeTests(_GraphicsStorageRuntimeCases, unittest.
     requirements = BackendRequirements(graphics=True)
 
 
+class MetalGraphicsStorageRuntimeTests(_GraphicsStorageRuntimeCases, unittest.TestCase):
+    arch = vd.metal
+    requirements = BackendRequirements(graphics=True)
+
+
 def _link(modules: list[str]) -> list[str]:
     native = import_module("vernon_dsl._native")
     linked = native.Compiler().link_graphics_bindings_result(modules)

@@ -166,6 +166,10 @@ struct Web {
     SmallVector<Value> members;
 };
 
+/// Elements per vector of a SPIR-V private array. Apple's shader compiler drops stores to a dynamically indexed
+/// Function array of scalars once it fully unrolls the loops around them, and keeps those of an array of vectors.
+constexpr int64_t kSpirvLanes = 4;
+
 class PrivateArray {
 public:
     PrivateArray(FunctionOpInterface function, RankedTensorType type, bool useSpirv) : type(type), useSpirv(useSpirv) {
@@ -173,7 +177,8 @@ public:
         OpBuilder builder = OpBuilder::atBlockBegin(&function.getFunctionBody().front());
         const auto count = static_cast<unsigned>(type.getNumElements());
         if (useSpirv) {
-            auto array = spirv::ArrayType::get(type.getElementType(), count);
+            auto lanes = VectorType::get({kSpirvLanes}, type.getElementType());
+            auto array = spirv::ArrayType::get(lanes, static_cast<unsigned>((count + kSpirvLanes - 1) / kSpirvLanes));
             storage = spirv::VariableOp::create(builder, location,
                                                 spirv::PointerType::get(array, spirv::StorageClass::Function),
                                                 spirv::StorageClass::Function, /*initializer=*/nullptr)
@@ -224,8 +229,12 @@ public:
 private:
     Value pointer(OpBuilder &builder, Location location, Value linear) const {
         if (useSpirv) {
-            Value index = arith::IndexCastOp::create(builder, location, builder.getI32Type(), linear);
-            return spirv::AccessChainOp::create(builder, location, storage, ValueRange{index})->getResult(0);
+            Value lanes = arith::ConstantIndexOp::create(builder, location, kSpirvLanes);
+            Value vector = arith::DivUIOp::create(builder, location, linear, lanes);
+            Value lane = arith::RemUIOp::create(builder, location, linear, lanes);
+            Value indices[] = {arith::IndexCastOp::create(builder, location, builder.getI32Type(), vector),
+                               arith::IndexCastOp::create(builder, location, builder.getI32Type(), lane)};
+            return spirv::AccessChainOp::create(builder, location, storage, ValueRange(indices))->getResult(0);
         }
         Value index = arith::IndexCastOp::create(builder, location, builder.getI64Type(), linear);
         return LLVM::GEPOp::create(builder, location, LLVM::LLVMPointerType::get(builder.getContext()), arrayType,

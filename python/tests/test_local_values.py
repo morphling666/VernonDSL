@@ -44,6 +44,77 @@ def cholesky_dynamic(
 
 
 @vd.kernel(workgroup_size=(64, 1, 1))
+def cholesky_dynamic_8(
+    a: vd.TensorView[vd.f32, (vd.dyn, 8, 8), vd.read],
+    out: vd.TensorView[vd.f32, (vd.dyn, 8, 8), vd.write],
+    count: vd.u32,
+    gid: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("global_invocation_id")],
+) -> None:
+    e = gid[0]
+    if e < count:
+        m = a[e]
+        for j in range(8):
+            s = m[j, j]
+            for k in range(j):
+                s = s - m[j, k] * m[j, k]
+            m = m.at[j, j].set(vd.sqrt(s))
+            for i in range(j + 1, 8):
+                t = m[i, j]
+                for k in range(j):
+                    t = t - m[i, k] * m[j, k]
+                m = m.at[i, j].set(t / m[j, j])
+        for i in range(8):
+            for j in range(8):
+                out[e, i, j] = m[i, j] if j <= i else 0.0
+
+
+@vd.kernel(workgroup_size=(64, 1, 1))
+def cholesky_dynamic_10(
+    a: vd.TensorView[vd.f32, (vd.dyn, 10, 10), vd.read],
+    out: vd.TensorView[vd.f32, (vd.dyn, 10, 10), vd.write],
+    count: vd.u32,
+    gid: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("global_invocation_id")],
+) -> None:
+    e = gid[0]
+    if e < count:
+        m = a[e]
+        for j in range(10):
+            s = m[j, j]
+            for k in range(j):
+                s = s - m[j, k] * m[j, k]
+            m = m.at[j, j].set(vd.sqrt(s))
+            for i in range(j + 1, 10):
+                t = m[i, j]
+                for k in range(j):
+                    t = t - m[i, k] * m[j, k]
+                m = m.at[i, j].set(t / m[j, j])
+        for i in range(10):
+            for j in range(10):
+                out[e, i, j] = m[i, j] if j <= i else 0.0
+
+
+@vd.kernel(workgroup_size=(64, 1, 1))
+def bubble_sort_rows(
+    keys: vd.TensorView[vd.i32, (vd.dyn, 36), vd.read],
+    out: vd.TensorView[vd.i32, (vd.dyn, 36), vd.write],
+    count: vd.u32,
+    gid: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("global_invocation_id")],
+) -> None:
+    e = gid[0]
+    if e < count:
+        row = keys[e]
+        for i in range(36):
+            for j in range(35 - i):
+                left = row[j]
+                right = row[j + 1]
+                if left > right:
+                    row = row.at[j].set(right)
+                    row = row.at[j + 1].set(left)
+        for i in range(36):
+            out[e, i] = row[i]
+
+
+@vd.kernel(workgroup_size=(64, 1, 1))
 def cholesky_static(
     a: vd.TensorView[vd.f32, (vd.dyn, 6, 6), vd.read],
     out: vd.TensorView[vd.f32, (vd.dyn, 6, 6), vd.write],
@@ -127,10 +198,10 @@ def out_of_range_updates(
 dynamic_update_objective_vjp = vd.ad.vjp(dynamic_update_objective, wrt=("scale",), outputs=("output",))
 
 
-def _spd(count: int) -> np.ndarray:
+def _spd(count: int, size: int = 6) -> np.ndarray:
     rng = np.random.default_rng(3)
-    b = rng.standard_normal((count, 6, 6)).astype(np.float32)
-    return (b @ b.transpose(0, 2, 1) + 6.0 * np.eye(6, dtype=np.float32)).astype(np.float32)
+    b = rng.standard_normal((count, size, size)).astype(np.float32)
+    return (b @ b.transpose(0, 2, 1) + size * np.eye(size, dtype=np.float32)).astype(np.float32)
 
 
 def _objective(scale: float) -> np.ndarray:
@@ -147,16 +218,32 @@ def _objective(scale: float) -> np.ndarray:
 
 @expand_backend_matrix_tests
 class LocalValueTests(unittest.TestCase):
-    def _cholesky(self, backend: BackendRow, kernel: object) -> None:
+    def _cholesky(self, backend: BackendRow, kernel: object, size: int = 6) -> None:
         vd.init(arch=backend.architecture)  # type: ignore[arg-type]
-        a = _spd(_COUNT)
-        out = vd.storage.zeros(dtype=vd.f32, shape=(_COUNT, 6, 6))
+        a = _spd(_COUNT, size)
+        out = vd.storage.zeros(dtype=vd.f32, shape=(_COUNT, size, size))
         kernel(vd.storage.from_numpy(a), out, _COUNT, grid=(2, 1, 1))  # type: ignore[operator]
         np.testing.assert_allclose(out.to_numpy(), np.linalg.cholesky(a), rtol=1e-5, atol=1e-5)
 
     @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
     def test_dynamically_updated_local_tensor(self, backend: BackendRow) -> None:
         self._cholesky(backend, cholesky_dynamic)
+
+    # Apple's shader compiler drops stores to a dynamically indexed scalar array of about 36 to 81 elements once it
+    # unrolls the loops around them, so the sizes straddle that range.
+    @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
+    def test_dynamically_updated_local_tensors_of_several_sizes(self, backend: BackendRow) -> None:
+        for size, kernel in ((8, cholesky_dynamic_8), (10, cholesky_dynamic_10)):
+            with self.subTest(size=size):
+                self._cholesky(backend, kernel, size)
+
+    @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
+    def test_dynamically_swapped_integer_elements(self, backend: BackendRow) -> None:
+        vd.init(arch=backend.architecture)  # type: ignore[arg-type]
+        keys = np.random.default_rng(5).integers(-1000, 1000, size=(_COUNT, 36), dtype=np.int32)
+        out = vd.storage.zeros(dtype=vd.i32, shape=(_COUNT, 36))
+        bubble_sort_rows(vd.storage.from_numpy(keys), out, _COUNT, grid=(2, 1, 1))
+        np.testing.assert_array_equal(out.to_numpy(), np.sort(keys, axis=1))
 
     @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
     def test_static_loops_and_subtensor_store(self, backend: BackendRow) -> None:

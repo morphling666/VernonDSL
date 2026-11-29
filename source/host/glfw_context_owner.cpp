@@ -130,6 +130,8 @@ GlfwWindowOwner::GlfwWindowOwner(uint32_t width, uint32_t height) {
     glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
     glfwWindowHint(GLFW_DECORATED, GLFW_FALSE);
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+    // The framebuffer measures the window in points, the units of `resize`.
+    glfwWindowHint(GLFW_COCOA_RETINA_FRAMEBUFFER, GLFW_FALSE);
     GLFWwindow *window =
         glfwCreateWindow(static_cast<int>(width), static_cast<int>(height), "VernonDSL", nullptr, nullptr);
     glfwDefaultWindowHints();
@@ -157,6 +159,10 @@ void *GlfwWindowOwner::win32Window() const noexcept {
     return nullptr;
 #endif
 }
+
+#if !defined(__APPLE__)
+void *GlfwWindowOwner::metalLayer() noexcept { return nullptr; }
+#endif
 
 void GlfwWindowOwner::resize(uint32_t width, uint32_t height) {
     auto *window = static_cast<GLFWwindow *>(window_);

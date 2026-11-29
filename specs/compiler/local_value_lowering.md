@@ -92,7 +92,11 @@ needs it.
 
 - The array is allocated once, in the entry block of the enclosing function:
   an `llvm.alloca` on LLVM targets (CPU, CUDA), a `Function` storage class
-  `spirv.Variable` on SPIR-V targets. It is flat and row-major.
+  `spirv.Variable` on SPIR-V targets. It is flat and row-major. On SPIR-V the
+  array holds 4-element vectors and element `i` is lane `i % 4` of vector
+  `i / 4`: Apple's shader compiler, behind both Metal and MoltenVK, drops
+  stores to a dynamically indexed scalar array once it fully unrolls the
+  loops around them.
 - The root stores every element after its definition. A `construct` or
   `tensor.from_elements` root stores its operands directly.
 - A dynamic index is bounded per axis with an unsigned compare; an index with

@@ -895,6 +895,11 @@ private:
                                       entry->glType, nullptr);
             }
         }
+        // A fetch without a Sampler reads through the texture's own state, under which an integer image is complete
+        // only with nearest filtering and a mutable one only once its levels end at the last mip.
+        driver.texParameteri(target, gl::kTextureMinFilter, static_cast<gl::Int>(gl::kNearestMipmapNearest));
+        driver.texParameteri(target, gl::kTextureMagFilter, static_cast<gl::Int>(gl::kNearest));
+        driver.texParameteri(target, gl::kTextureMaxLevel, static_cast<gl::Int>(levels - 1));
         driver.bindTexture(target, 0);
         auto closed = closeScope(state_, "creating an image");
         if (closed.isErr())
@@ -932,6 +937,10 @@ private:
             state_.driver.textureView(view->owned.name, target, image.native.name,
                                       static_cast<gl::Enum>(entry->glInternalFormat), range.base_mip_level,
                                       range.mip_level_count, range.base_array_layer, range.array_layer_count);
+            state_.driver.bindTexture(target, view->owned.name);
+            state_.driver.texParameteri(target, gl::kTextureMinFilter, static_cast<gl::Int>(gl::kNearestMipmapNearest));
+            state_.driver.texParameteri(target, gl::kTextureMagFilter, static_cast<gl::Int>(gl::kNearest));
+            state_.driver.bindTexture(target, 0);
             view->texture.name = view->owned.name;
         }
         view->entry = {image.descriptor, descriptor, image.serial, &view->texture};

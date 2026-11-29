@@ -738,13 +738,13 @@ bool buildPreparedGraphicsBindingPlan(const StageBindingPlan &stagePlan, const P
                 const char *kind = layout.kind == VERNON_RUNTIME_PROVIDER_UNIFORM_BUFFER   ? "uniform_buffer"
                                    : layout.kind == VERNON_RUNTIME_PROVIDER_STORAGE_BUFFER ? "storage_buffer"
                                                                                            : "inline_constant";
-                const uint32_t set =
-                    layout.kind == VERNON_RUNTIME_PROVIDER_INLINE_VALUE ? UINT32_MAX : use.descriptorSet;
-                const uint32_t binding = layout.kind == VERNON_RUNTIME_PROVIDER_INLINE_VALUE ? UINT32_MAX : use.binding;
-                const std::string inlineName = use.uniformName.empty() ? parameter.name : use.uniformName;
-                const std::string *name = layout.kind == VERNON_RUNTIME_PROVIDER_INLINE_VALUE ? &inlineName : nullptr;
-                if (!options.resolveNativeBinding(options.nativeBindingUserData, use.stage, kind, set, binding, name,
-                                                  layout, error))
+                const bool inlineValue = layout.kind == VERNON_RUNTIME_PROVIDER_INLINE_VALUE;
+                const uint32_t set = inlineValue ? UINT32_MAX : use.descriptorSet;
+                const uint32_t binding = inlineValue ? UINT32_MAX : use.binding;
+                if (inlineValue && source.nativeName.empty())
+                    source.nativeName = parameter.name;
+                if (!options.resolveNativeBinding(options.nativeBindingUserData, use.stage, kind, set, binding,
+                                                  inlineValue ? &source.nativeName : nullptr, layout, error))
                     return false;
             }
             return append(layout, std::move(source));

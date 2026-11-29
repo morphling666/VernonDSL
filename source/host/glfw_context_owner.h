@@ -55,6 +55,9 @@ public:
 
     // The HWND on Windows; null elsewhere.
     void *win32Window() const noexcept;
+    // On macOS, the CAMetalLayer that hosts the window's content view and tracks its size, created on first use;
+    // null elsewhere.
+    void *metalLayer() noexcept;
     // Resizes the window's client area and waits until the window system reports the new size.
     void resize(uint32_t width, uint32_t height);
 
