@@ -259,6 +259,17 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes ninja-build
 
+      - name: Install external engine dependencies
+        if: matrix.python-version == '3.11'
+        run: |
+          sudo apt-get install --yes \
+            pkg-config \
+            libgl1-mesa-dev \
+            libegl1-mesa-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            xorg-dev
+
       - name: Validate wheel metadata
         run: uvx --from twine twine check wheelhouse/*.whl
 

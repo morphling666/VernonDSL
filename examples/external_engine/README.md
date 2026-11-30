@@ -45,6 +45,13 @@ ctest --test-dir split-desktop-build -C Release --output-on-failure
 ```
 
 The same CMake project and C++ sources build on Windows, macOS, and Linux.
+On Linux, GLFW needs the Wayland, X11 and OpenGL development packages, for
+example on Debian and Ubuntu:
+
+```sh
+sudo apt-get install pkg-config libgl1-mesa-dev libegl1-mesa-dev libwayland-dev libxkbcommon-dev xorg-dev
+```
+
 `ctest` runs the common CPU Program path headlessly; the interactive executable
 adds the OpenGL device and its window surface.
 
