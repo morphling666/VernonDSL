@@ -27,4 +27,10 @@ function(include_glfw)
         GIT_TAG "${GLFW_REVISION}"
         GIT_SHALLOW TRUE)
     FetchContent_MakeAvailable(glfw)
+    # GLFW compiles as strict C99 and restores POSIX 2008 on Linux with _DEFAULT_SOURCE, which glibc only knows from
+    # 2.19. The same features are _BSD_SOURCE, _SVID_SOURCE and _POSIX_C_SOURCE=200809L to manylinux2014's glibc 2.17;
+    # newer glibc accepts them without a deprecation warning beside _DEFAULT_SOURCE.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_compile_definitions(glfw PRIVATE _BSD_SOURCE _SVID_SOURCE _POSIX_C_SOURCE=200809L)
+    endif()
 endfunction()
