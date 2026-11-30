@@ -524,7 +524,7 @@ public:
         if (size > native.size())
             return Result<void, std::string>{err(std::string("the download overruns the buffer"))};
         const VernonHalBufferRead read{0, bytes, size};
-        return vulkan::readBuffer(*state_, native.buffer(), native.size(), &read, 1);
+        return vulkan::readBuffer(*state_, native.buffer(), native.size(), VERNON_HAL_MEMORY_DEVICE, &read, 1);
     }
 
 private:
@@ -601,7 +601,8 @@ public:
 
     Done<void> read(VernonHalBuffer &buffer, const VernonHalBufferRead *reads, size_t count) override {
         NativeBuffer &native = static_cast<VulkanHalBuffer &>(buffer).native;
-        auto read = vulkan::readBuffer(state_, native.buffer(), buffer.descriptor.size, reads, count);
+        auto read =
+            vulkan::readBuffer(state_, native.buffer(), buffer.descriptor.size, buffer.descriptor.memory, reads, count);
         if (read.isErr())
             return internal("cannot read the buffer", read.error());
         return Done<void>{ok()};
@@ -609,6 +610,14 @@ public:
 
     Done<void *> address(const VernonHalBuffer &) override {
         return fail<void *>(VERNON_HAL_UNSUPPORTED, "only CPU and CUDA buffers have an address");
+    }
+
+    uint32_t memories() const override {
+        return Resources::memories() | (state_.unifiedMemory ? 1u << VERNON_HAL_MEMORY_UNIFIED : 0u);
+    }
+
+    Done<void *> map(VernonHalBuffer &buffer) override {
+        return Done<void *>{ok(static_cast<void *>(static_cast<VulkanHalBuffer &>(buffer).native.buffer().mapped))};
     }
 
     Done<std::unique_ptr<VernonHalImage>> createImage(const VernonImageDescriptor &descriptor) override {
@@ -869,7 +878,12 @@ public:
         if (!surface)
             return fail<std::unique_ptr<VernonHalSurface>>(VERNON_HAL_RESOURCE_EXHAUSTED, "cannot allocate a surface");
         std::string error;
-        if (!vulkan::createPlatformSurface(state_.instance, descriptor.native.win32_window, surface->surface, error))
+#if defined(__APPLE__)
+        void *const window = descriptor.native.metal_layer;
+#else
+        void *const window = descriptor.native.win32_window;
+#endif
+        if (!vulkan::createPlatformSurface(state_.instance, window, surface->surface, error))
             return internal<std::unique_ptr<VernonHalSurface>>("cannot create the surface", error);
         VkBool32 presentable = VK_FALSE;
         if (vulkan::driver().getPhysicalDeviceSurfaceSupport(state_.physicalDevice, state_.queueFamily,

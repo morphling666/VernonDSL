@@ -16,6 +16,9 @@
 
 namespace vernon::hal::vulkan {
 
+inline constexpr VkMemoryPropertyFlags kUnifiedMemory =
+    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
 uint32_t physicalDeviceTypeRank(VkPhysicalDeviceType type);
 
 static_assert(VERNON_IMAGE_ASPECT_COLOR == VK_IMAGE_ASPECT_COLOR_BIT &&
@@ -153,6 +156,8 @@ struct DeviceState {
     bool beginUploadCommands(VkCommandBuffer &command, std::string &error);
     bool flushUploads(std::string &error);
     bool waitForSerial(uint64_t serial, std::string &error);
+    // Flushes the pending uploads and waits for every submission so far; the caller holds `mutex`.
+    bool waitForSubmitted(std::string &error);
     bool pollSerial(uint64_t serial, bool &completed, std::string &error);
     void abandonCommands(VkCommandBuffer command);
     void destroyAfterSubmittedWork(DeferredDestruction destruction);
@@ -210,6 +215,9 @@ struct DeviceState {
     bool textureCompressionBC{};
     bool textureCompressionETC2{};
     bool textureCompressionASTC_LDR{};
+    // An integrated or CPU device with device-local memory the host maps coherently. A discrete GPU's host-visible
+    // device memory (resizable BAR) is excluded, since the host reads it across the bus.
+    bool unifiedMemory{};
     // VK_KHR_surface, the platform's surface extension and VK_KHR_swapchain are enabled.
     bool presentation{};
     bool portabilityEnumeration{};
@@ -269,11 +277,11 @@ Result<bool, std::string> submissionCompleted(DeviceState &state, uint64_t seria
 Result<void, std::string> createBuffer(DeviceState &state, uint64_t size, uint32_t usage, VernonHalMemory memory,
                                        Buffer &buffer);
 // Writes `writes` into `buffer` of `size` bytes in queue order: after the work submitted before, without a host wait.
-// UPLOAD memory is written directly.
+// UPLOAD memory is written directly, UNIFIED memory directly once the work submitted before completes.
 Result<void, std::string> writeBuffer(DeviceState &state, Buffer &buffer, uint64_t size, VernonHalMemory memory,
                                       const VernonHalBufferWrite *writes, size_t count);
-// Reads `reads` of `buffer` of `size` bytes once the work submitted before completes.
-Result<void, std::string> readBuffer(DeviceState &state, Buffer &buffer, uint64_t size,
+// Reads `reads` of `buffer` of `size` bytes once the work submitted before completes; UNIFIED memory directly.
+Result<void, std::string> readBuffer(DeviceState &state, Buffer &buffer, uint64_t size, VernonHalMemory memory,
                                      const VernonHalBufferRead *reads, size_t count);
 // Destroys `buffer` once every submission made so far completes.
 void destroyBuffer(DeviceState &state, Buffer &buffer);

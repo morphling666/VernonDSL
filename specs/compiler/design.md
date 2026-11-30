@@ -1123,9 +1123,13 @@ CUDA (libdevice `__nv_fmodf`, called directly because the NVVM pipeline turns
 Shading languages define it through approximate division (D3D12 as
 `frac(x / y) * y`), so it loses precision for quotients near an integer or of
 large magnitude. That definition is also NaN for a finite dividend over an
-infinite divisor, so both SPIR-V converters select the dividend there, as C's
-`fmod` does; the guard is two compares and a select, and CPU and CUDA keep a
-bare `fmod`.
+infinite divisor, and Vulkan leaves an infinite dividend, a zero divisor and
+NaN operands undefined (MoltenVK returns a finite `fmod(inf, y)` on some Metal
+compilers). Both SPIR-V converters therefore select C's `fmod` result for each:
+the dividend over an infinite divisor, and NaN for an infinite or NaN dividend
+or a zero or NaN divisor. The driver's fast-math mode is user-configurable and
+may fold float compares and `OpIsInf`, so the guard classifies operands by
+integer compares on their magnitude bits. CPU and CUDA keep a bare `fmod`.
 
 ## Reference interpreter
 

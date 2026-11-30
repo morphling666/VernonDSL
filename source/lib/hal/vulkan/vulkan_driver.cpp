@@ -128,6 +128,8 @@ bool Driver::loadInstance(VkInstance instance) {
         getInstanceProcAddr(instance, "vkGetPhysicalDeviceSurfacePresentModesKHR"));
 #if defined(_WIN32)
     createPlatformSurface = getInstanceProcAddr(instance, "vkCreateWin32SurfaceKHR");
+#elif defined(__APPLE__)
+    createPlatformSurface = getInstanceProcAddr(instance, "vkCreateMetalSurfaceEXT");
 #else
     createPlatformSurface = nullptr;
 #endif

@@ -438,6 +438,40 @@ TEST_P(HalGraphicsSchedule, AProgramLinksAsOnePass) {
     EXPECT_TRUE(drewTriangles(target.pixels(), true, true));
 }
 
+// A call that reuses the pass plan and records anew, for another target, reads its own extents and strides: those the
+// planning call pointed to may be gone.
+TEST_P(HalGraphicsSchedule, AReusedPlanOutlivesThePlanningCallsExtentsAndStrides) {
+    Linked schedule(runtime_, linkProgram(executable_));
+    ASSERT_TRUE(schedule) << lastError(runtime_);
+    uint64_t firstShape[]{3, 2};
+    int64_t firstStrides[]{2 * sizeof(float), sizeof(float)};
+    uint64_t secondShape[]{3, 2};
+    int64_t secondStrides[]{2 * sizeof(float), sizeof(float)};
+    VernonProgramArgument vertices = passVertices(left_);
+    vertices.tensor.shape = firstShape;
+    vertices.tensor.byte_strides = firstStrides;
+
+    Target first(device_);
+    PassControls firstControls(first.reference());
+    schedule.write(0, vertices);
+    schedule.write(1, firstControls.pointer);
+    schedule.write(3, firstControls.dynamic);
+    ASSERT_EQ(schedule.call(), VERNON_STATUS_OK) << lastError(runtime_);
+    EXPECT_TRUE(drewTriangles(first.pixels(), true, false));
+
+    std::fill(std::begin(firstShape), std::end(firstShape), 0);
+    std::fill(std::begin(firstStrides), std::end(firstStrides), 0);
+    Target second(device_);
+    PassControls secondControls(second.reference());
+    vertices.tensor.shape = secondShape;
+    vertices.tensor.byte_strides = secondStrides;
+    schedule.write(0, vertices);
+    schedule.write(1, secondControls.pointer);
+    schedule.write(3, secondControls.dynamic);
+    ASSERT_EQ(schedule.call(), VERNON_STATUS_OK) << lastError(runtime_);
+    EXPECT_TRUE(drewTriangles(second.pixels(), true, false));
+}
+
 // A clear covers only the render area, whose row 0 is the image's top row; a render area outside the attachments is
 // rejected.
 TEST_P(HalGraphicsSchedule, ClearsOnlyTheRenderArea) {
@@ -818,6 +852,11 @@ TEST_P(HalGraphicsSchedule, PassesDrawIntoAcquiredSurfaceImages) {
     if (GetParam().runtime == VERNON_RUNTIME_VULKAN) {
         native = std::make_unique<vernon::host::GlfwWindowOwner>(kSurfaceExtent, kSurfaceExtent);
         descriptor.native.win32_window = native->win32Window();
+    }
+#elif defined(__APPLE__)
+    if (GetParam().runtime == VERNON_RUNTIME_VULKAN || GetParam().runtime == VERNON_RUNTIME_METAL) {
+        native = std::make_unique<vernon::host::GlfwWindowOwner>(kSurfaceExtent, kSurfaceExtent);
+        descriptor.native.metal_layer = native->metalLayer();
     }
 #endif
 #endif

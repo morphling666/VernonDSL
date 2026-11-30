@@ -73,10 +73,18 @@ public:
     virtual ~Resources() = default;
 
     virtual Done<uint32_t> formatCapabilities(VernonTextureFormat format) = 0;
+    // 1u << VernonHalMemory per home createBuffer accepts; the C API rejects the others as unsupported.
+    virtual uint32_t memories() const {
+        return (1u << VERNON_HAL_MEMORY_DEVICE) | (1u << VERNON_HAL_MEMORY_UPLOAD) | (1u << VERNON_HAL_MEMORY_READBACK);
+    }
     virtual Done<std::unique_ptr<VernonHalBuffer>> createBuffer(const VernonHalBufferDescriptor &descriptor) = 0;
     virtual Done<void> write(VernonHalBuffer &buffer, const VernonHalBufferWrite *writes, size_t count) = 0;
     virtual Done<void> read(VernonHalBuffer &buffer, const VernonHalBufferRead *reads, size_t count) = 0;
     virtual Done<void *> address(const VernonHalBuffer &buffer) = 0;
+    // Called only for a UNIFIED buffer, which only backends whose memories() name it create.
+    virtual Done<void *> map(VernonHalBuffer &) {
+        return fail<void *>(VERNON_HAL_UNSUPPORTED, "the device has no unified memory");
+    }
     virtual Done<std::unique_ptr<VernonHalImage>> createImage(const VernonImageDescriptor &descriptor) = 0;
     virtual Done<void> write(VernonHalImage &image, const VernonHalImageWrite *writes, size_t count) = 0;
     virtual Done<void> read(VernonHalImage &image, const VernonHalImageRead *reads, size_t count) = 0;

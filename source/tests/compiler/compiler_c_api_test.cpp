@@ -12,11 +12,13 @@
 #include "llvm/Object/ObjectFile.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/SHA256.h"
+#include "llvm/Support/thread.h"
 
 #include <cstdint>
 #include <cstring>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <stdio.h>
 #include <string.h>
 #include <string>
@@ -2643,6 +2645,72 @@ TEST(CompilerCApi, ValidatesAndCompilesAllTargets) {
     vernonCompileResultDestroy(cpu_texture_compile);
 
     vernonCompilerDestroy(context);
+}
+
+TEST(CompilerCApi, CompilesDeepControlFlowFromASmallStackThread) {
+    // SPIRV-Cross proves a loop variable unused after the loop by recursively walking every block from the loop's merge
+    // block, one frame per block. Each scf.if after the loop stores, so it stays a branch.
+    constexpr int branchCount = 2000;
+    const std::string viewType = "!vernon.tensor_view<f32, [1], \"read_write\", \"device\">";
+    std::string module = "module attributes {" VERNON_MLIR_VERSION_ATTRIBUTES "} {\n"
+                         "  func.func @deep(%values: " +
+                         viewType +
+                         " {vernon.interface = \"resource\", vernon.set = 0 : i64, vernon.binding = 0 : i64}) "
+                         "attributes {vernon.entry, vernon.stage = \"compute\", "
+                         "vernon.workgroup_size = array<i32: 1, 1, 1>} {\n"
+                         "    %zero = arith.constant 0 : index\n"
+                         "    %one = arith.constant 1 : index\n"
+                         "    %four = arith.constant 4 : index\n"
+                         "    %threshold = arith.constant 0.0 : f32\n"
+                         "    %acc0 = scf.for %i = %zero to %four step %one iter_args(%sum = %threshold) -> (f32) {\n"
+                         "      %loaded = \"vernon.load\"(%values, %zero) : (" +
+                         viewType +
+                         ", index) -> f32\n"
+                         "      %next = arith.addf %sum, %loaded : f32\n"
+                         "      scf.yield %next : f32\n"
+                         "    }\n";
+    for (int branch = 0; branch < branchCount; ++branch) {
+        const std::string index = std::to_string(branch);
+        const std::string next = std::to_string(branch + 1);
+        module += "    %v" + index + " = \"vernon.load\"(%values, %zero) : (" + viewType + ", index) -> f32\n";
+        module += "    %c" + index + " = arith.cmpf ogt, %v" + index + ", %threshold : f32\n";
+        module += "    %acc" + next + " = scf.if %c" + index + " -> (f32) {\n";
+        module += "      %s" + index + " = arith.addf %acc" + index + ", %v" + index + " : f32\n";
+        module += "      \"vernon.store\"(%s" + index + ", %values, %zero) : (f32, " + viewType + ", index) -> ()\n";
+        module += "      scf.yield %s" + index + " : f32\n";
+        module += "    } else {\n";
+        module += "      scf.yield %acc" + index + " : f32\n";
+        module += "    }\n";
+    }
+    module += "    \"vernon.store\"(%acc" + std::to_string(branchCount) + ", %values, %zero) : (f32, " + viewType +
+              ", index) -> ()\n"
+              "    return\n"
+              "  }\n"
+              "}\n";
+
+    VernonCompilerContext *compiler = vernonCompilerCreate();
+    ASSERT_TRUE(compiler);
+    vernon::tests::BackendTestRequirements requirements;
+    requirements.compute = true;
+    for (const vernon::tests::BackendTestRow &backend : vernon::tests::backendTestMatrix) {
+        const vernon::tests::BackendProbeResult probe =
+            vernon::tests::probeCompilerBackend(compiler, backend, requirements);
+        if (!probe.available()) {
+            EXPECT_TRUE(probe.skippable()) << probe.reason;
+            continue;
+        }
+        SCOPED_TRACE(backend.name);
+        VernonCompileResult *result = nullptr;
+        llvm::thread caller(std::optional<unsigned>(256u << 10), [&] {
+            result = vernonCompilerCompileMlir(compiler, module.data(), module.size(), backend.compiler);
+        });
+        caller.join();
+        ASSERT_TRUE(result);
+        EXPECT_EQ(vernonCompileResultGetStatus(result), VERNON_STATUS_OK) << std::string_view(
+            vernonCompileResultGetDiagnostics(result).data, vernonCompileResultGetDiagnostics(result).size);
+        vernonCompileResultDestroy(result);
+    }
+    vernonCompilerDestroy(compiler);
 }
 
 TEST(CompilerCApi, IgnoresOptionalInputVersionMetadata) {

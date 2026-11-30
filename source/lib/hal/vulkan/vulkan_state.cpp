@@ -301,6 +301,8 @@ bool DeviceState::createInstanceAndDevice(uint32_t deviceIndex, uint32_t flags, 
     maxPushConstantsSize = properties.limits.maxPushConstantsSize;
     maxVertexInputAttributes = properties.limits.maxVertexInputAttributes;
     apiVersion = properties.apiVersion;
+    unifiedMemory = properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
+                    properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
     descriptorBufferOffsetAlignment = (std::max)(properties.limits.minUniformBufferOffsetAlignment,
                                                  properties.limits.minStorageBufferOffsetAlignment);
     {
@@ -432,6 +434,7 @@ bool DeviceState::createInstanceAndDevice(uint32_t deviceIndex, uint32_t flags, 
                    api.destroySwapchain && api.getSwapchainImages && api.acquireNextImage && api.queuePresent;
     api.getDeviceQueue(device, queueFamily, 0, &queue);
     api.getPhysicalDeviceMemoryProperties(physicalDevice, &memoryProperties);
+    unifiedMemory = unifiedMemory && findMemoryType(~0u, kUnifiedMemory).has_value();
     CommandFrame initialFrame;
     if (!createCommandFrame(initialFrame, error)) {
         shutdown();
@@ -508,6 +511,7 @@ void DeviceState::shutdown() {
     textureCompressionBC = false;
     textureCompressionETC2 = false;
     textureCompressionASTC_LDR = false;
+    unifiedMemory = false;
     cmdBeginDebugUtilsLabel = nullptr;
     cmdEndDebugUtilsLabel = nullptr;
     cmdInsertDebugUtilsLabel = nullptr;
@@ -914,6 +918,10 @@ bool DeviceState::retireCommandFrames(uint64_t through, std::string &error) {
     return true;
 }
 
+bool DeviceState::waitForSubmitted(std::string &error) {
+    return flushUploads(error) && waitForSerial(submittedSerial, error);
+}
+
 bool DeviceState::waitForSerial(uint64_t serial, std::string &error) {
     if (serial > submittedSerial) {
         error = "Vulkan serial was never submitted";
@@ -1204,7 +1212,8 @@ Result<bool, std::string> submissionCompleted(DeviceState &state, uint64_t seria
 
 Result<void, std::string> createBuffer(DeviceState &state, uint64_t size, uint32_t usage, VernonHalMemory memory,
                                        Buffer &buffer) {
-    if (size == 0 || size > (std::numeric_limits<VkDeviceSize>::max)() - 3 || memory > VERNON_HAL_MEMORY_READBACK)
+    if (size == 0 || size > (std::numeric_limits<VkDeviceSize>::max)() - 3 || memory > VERNON_HAL_MEMORY_UNIFIED ||
+        (memory == VERNON_HAL_MEMORY_UNIFIED && !state.unifiedMemory))
         return failed("the Vulkan buffer's size or memory is invalid");
     VkBufferUsageFlags native = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     constexpr std::pair<uint32_t, VkBufferUsageFlags> kUsages[] = {
@@ -1219,10 +1228,16 @@ Result<void, std::string> createBuffer(DeviceState &state, uint64_t size, uint32
             native |= vulkan;
     const VkDeviceSize allocationSize = (size + 3) & ~VkDeviceSize{3};
     const bool device = memory == VERNON_HAL_MEMORY_DEVICE;
-    const VkMemoryPropertyFlags required =
-        device ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
-               : VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    const VkMemoryPropertyFlags preferred = device ? 0 : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    VkMemoryPropertyFlags required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    VkMemoryPropertyFlags preferred = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    if (device) {
+        required = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        preferred = 0;
+    } else if (memory == VERNON_HAL_MEMORY_UNIFIED) {
+        // The host reads unified memory as often as it writes it, which uncached memory makes slow.
+        required = kUnifiedMemory;
+        preferred = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    }
     std::lock_guard<std::mutex> guard(state.mutex);
     std::string error;
     if (!state.createBuffer(buffer, allocationSize, native, required, error, preferred))
@@ -1246,9 +1261,17 @@ Result<void, std::string> writeBuffer(DeviceState &state, Buffer &buffer, uint64
     for (size_t index = 0; index < count; ++index)
         if (!writes[index].source || !validRange(writes[index].offset, writes[index].size, size))
             return failed("a Vulkan buffer write overruns the buffer");
-    if (memory == VERNON_HAL_MEMORY_UPLOAD) {
+    if (memory == VERNON_HAL_MEMORY_UPLOAD || memory == VERNON_HAL_MEMORY_UNIFIED) {
         if (!buffer.mapped)
-            return failed("the Vulkan upload buffer is not mapped");
+            return failed("the Vulkan host-visible buffer is not mapped");
+        // Unified memory is in place once the submissions before the write are done; upload memory no device writes.
+        std::unique_lock<std::mutex> guard(state.mutex, std::defer_lock);
+        if (memory == VERNON_HAL_MEMORY_UNIFIED) {
+            guard.lock();
+            std::string error;
+            if (!state.waitForSubmitted(error))
+                return failed(std::move(error));
+        }
         for (size_t index = 0; index < count; ++index)
             std::memcpy(buffer.mapped + writes[index].offset, writes[index].source,
                         static_cast<size_t>(writes[index].size));
@@ -1332,10 +1355,23 @@ Result<void, std::string> writeBuffer(DeviceState &state, Buffer &buffer, uint64
                               [&](uint8_t *staged) { std::memcpy(staged, contents.data(), contents.size()); });
 }
 
-Result<void, std::string> readBuffer(DeviceState &state, Buffer &buffer, uint64_t size,
+Result<void, std::string> readBuffer(DeviceState &state, Buffer &buffer, uint64_t size, VernonHalMemory memory,
                                      const VernonHalBufferRead *reads, size_t count) {
     if (!buffer.buffer || !reads || count == 0 || count > (std::numeric_limits<uint32_t>::max)())
         return failed("the Vulkan buffer read is invalid");
+    if (memory == VERNON_HAL_MEMORY_UNIFIED) {
+        for (size_t index = 0; index < count; ++index)
+            if (!reads[index].destination || !validRange(reads[index].offset, reads[index].size, size))
+                return failed("a Vulkan buffer read overruns the buffer");
+        std::lock_guard<std::mutex> guard(state.mutex);
+        std::string error;
+        if (!buffer.mapped || !state.waitForSubmitted(error))
+            return failed(buffer.mapped ? std::move(error) : std::string("the Vulkan unified buffer is not mapped"));
+        for (size_t index = 0; index < count; ++index)
+            std::memcpy(reads[index].destination, buffer.mapped + reads[index].offset,
+                        static_cast<size_t>(reads[index].size));
+        return Result<void, std::string>{ok()};
+    }
     std::vector<VkBufferCopy> copies;
     copies.reserve(count);
     VkDeviceSize stagingSize = 0;

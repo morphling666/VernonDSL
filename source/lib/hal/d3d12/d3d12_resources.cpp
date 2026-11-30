@@ -241,7 +241,15 @@ void moveTexels(const PlaneCopy &copy, const VernonHalImageRegion &region, uint8
 Result<void, std::string> writeBuffer(DeviceState &state, d3d12::Buffer &buffer, const VernonHalBufferWrite *writes,
                                       size_t count) {
     using Written = Result<void, std::string>;
-    if (buffer.memory == VERNON_HAL_MEMORY_UPLOAD) {
+    if (buffer.memory == VERNON_HAL_MEMORY_UPLOAD || buffer.memory == VERNON_HAL_MEMORY_UNIFIED) {
+        // Unified memory is in place once the queue drains; upload memory no device writes.
+        std::unique_lock<std::mutex> guard(state.mutex, std::defer_lock);
+        if (buffer.memory == VERNON_HAL_MEMORY_UNIFIED) {
+            guard.lock();
+            std::string error;
+            if (!state.synchronize(error))
+                return Written{err(std::move(error))};
+        }
         for (size_t index = 0; index < count; ++index)
             std::memcpy(buffer.mapped + writes[index].offset, writes[index].source,
                         static_cast<size_t>(writes[index].size));
@@ -278,8 +286,8 @@ Result<void, std::string> readBuffer(DeviceState &state, d3d12::Buffer &buffer, 
     using Read = Result<void, std::string>;
     std::lock_guard<std::mutex> guard(state.mutex);
     std::string error;
-    // A readback buffer is never a copy source; once the queue drains, its mapping holds what was written to it.
-    if (buffer.memory == VERNON_HAL_MEMORY_READBACK) {
+    // A readback or unified buffer is read in place: once the queue drains, its mapping holds what was written to it.
+    if (buffer.memory == VERNON_HAL_MEMORY_READBACK || buffer.memory == VERNON_HAL_MEMORY_UNIFIED) {
         if (!state.synchronize(error))
             return Read{err(std::move(error))};
         for (size_t index = 0; index < count; ++index)
@@ -607,6 +615,14 @@ public:
 
     Done<void *> address(const VernonHalBuffer &) override {
         return fail<void *>(VERNON_HAL_UNSUPPORTED, "only CPU and CUDA buffers have an address");
+    }
+
+    uint32_t memories() const override {
+        return Resources::memories() | (state_.unifiedMemory ? 1u << VERNON_HAL_MEMORY_UNIFIED : 0u);
+    }
+
+    Done<void *> map(VernonHalBuffer &buffer) override {
+        return Done<void *>{ok(static_cast<void *>(static_cast<D3D12HalBuffer &>(buffer).native.buffer().mapped))};
     }
 
     Done<std::unique_ptr<VernonHalImage>> createImage(const VernonImageDescriptor &descriptor) override {

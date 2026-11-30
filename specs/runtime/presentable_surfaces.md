@@ -1,7 +1,7 @@
 # Presentable surfaces
 
-Status: implemented on Vulkan (Windows), DirectX 12, OpenGL and OpenGL ES.
-Metal is implemented and unverified on hardware.
+Status: implemented on Vulkan (Windows, and Apple platforms through
+MoltenVK), DirectX 12, Metal, OpenGL and OpenGL ES.
 
 A presentable surface lets a linked schedule draw into an operating-system
 window. The HAL owns the surface and its images; the host owns the window
@@ -81,8 +81,9 @@ supports, `MAILBOX`, `IMMEDIATE`), and `vernonHalCreateSurface`,
 `vernonHalSurfaceGetCapabilities`, `vernonHalSurfaceConfigure`,
 `vernonHalSurfaceAcquire`, `vernonHalSurfacePresent` and
 `vernonHalDestroySurface`. The descriptor's `native` member is the one the
-device's backend reads: a window on Vulkan and D3D12, a layer on Metal,
-callbacks on OpenGL and OpenGL ES (section 5), copied at creation.
+device's backend reads: a window on D3D12 and Windows Vulkan, a layer on
+Metal and Apple Vulkan, callbacks on OpenGL and OpenGL ES (section 5),
+copied at creation.
 
 - A device that cannot present fails surface creation with
   `VERNON_HAL_UNSUPPORTED`. There is no capability bit for it, because no
@@ -118,7 +119,7 @@ submission:
 
 | Backend | Native input | Present |
 |---|---|---|
-| Vulkan | `HWND` | acquire a swapchain image, blit the surface image into it, `vkQueuePresentKHR` |
+| Vulkan | `HWND`; `CAMetalLayer` on Apple platforms | acquire a swapchain image, blit the surface image into it, `vkQueuePresentKHR` |
 | OpenGL, OpenGL ES | `VernonOpenGLSurfaceCallbacks` | make the window current, blit with rows reversed, swap |
 | DirectX 12 | `HWND` | flip-discard `IDXGISwapChain3` on the device's direct queue |
 | Metal | `CAMetalLayer` | `nextDrawable`, draw the surface image into it, `presentDrawable:` after the last submission |
@@ -127,8 +128,9 @@ submission:
 
 The Vulkan device enables `VK_KHR_surface` and the platform surface
 extension when the loader offers them, and creates the `VkSurfaceKHR` from
-the window itself (`hal/vulkan/vulkan_platform_surface.cpp`, Win32 for now),
-as wgpu and Dawn do. Exposing the instance for the host to create the
+the window itself (`hal/vulkan/vulkan_platform_surface.cpp`:
+`VK_KHR_win32_surface` on Windows, `VK_EXT_metal_surface` on Apple
+platforms), as wgpu and Dawn do. Exposing the instance for the host to create the
 surface was rejected: the host would have to name instance extensions at
 device creation and link the platform's Vulkan surface code.
 
@@ -238,9 +240,9 @@ applies to transient textures.
 
 1. **Python.** Whether `RuntimeSession` exposes surfaces, or only the C++
    host path does.
-2. **Vulkan surfaces off Windows.** `vulkan_platform_surface.cpp` creates
-   Win32 surfaces only; Linux and macOS (MoltenVK) need their platform
-   surface extensions and native handles in the descriptor.
+2. **Vulkan surfaces on Linux.** `vulkan_platform_surface.cpp` creates
+   Win32 and Metal surfaces only; Linux needs its platform surface
+   extensions and X11 or Wayland handles in the descriptor.
 
 ## 10. Acceptance
 
@@ -252,7 +254,8 @@ creates surfaces:
   with `VERNON_HAL_UNSUPPORTED`;
 - a read of a freshly acquired image fails, and after a host write the image
   reads back exactly before present;
-- two surfaces on one device present their own images (Vulkan);
+- two surfaces on one device present their own images (Vulkan, DirectX 12
+  and Metal);
 - rejected before native work: acquire twice; present without acquire;
   configure, destroy, or destroying the image or view while an image is
   acquired; a zero extent, a usage without `COLOR_ATTACHMENT` or an unknown

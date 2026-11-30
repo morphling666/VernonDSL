@@ -10,6 +10,8 @@
 #include <windows.h>
 
 #include <vulkan/vulkan_win32.h>
+#elif defined(__APPLE__)
+#include <vulkan/vulkan_metal.h>
 #endif
 
 namespace vernon::hal::vulkan {
@@ -27,6 +29,20 @@ bool createPlatformSurface(VkInstance instance, void *window, VkSurfaceKHR &surf
     const VkResult result = create(instance, &info, nullptr, &surface);
     if (result != VK_SUCCESS) {
         error = "vkCreateWin32SurfaceKHR failed with Vulkan error " + std::to_string(static_cast<int>(result));
+        return false;
+    }
+    return true;
+#elif defined(__APPLE__)
+    const auto create = reinterpret_cast<PFN_vkCreateMetalSurfaceEXT>(driver().createPlatformSurface);
+    if (!create || !window) {
+        error = "Vulkan surfaces need VK_EXT_metal_surface and a CAMetalLayer";
+        return false;
+    }
+    VkMetalSurfaceCreateInfoEXT info{VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT};
+    info.pLayer = static_cast<const CAMetalLayer *>(window);
+    const VkResult result = create(instance, &info, nullptr, &surface);
+    if (result != VK_SUCCESS) {
+        error = "vkCreateMetalSurfaceEXT failed with Vulkan error " + std::to_string(static_cast<int>(result));
         return false;
     }
     return true;

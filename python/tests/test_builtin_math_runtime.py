@@ -172,6 +172,10 @@ def _floor_division_operands() -> tuple[np.ndarray, np.ndarray]:
         (-3.0, float("inf")),
         (3.0, float("-inf")),
         (float("inf"), 2.0),
+        (2.0, float("nan")),
+        (float("inf"), float("inf")),
+        (float("nan"), float("inf")),
+        (float("-inf"), 3.0),
     )
     dividends, divisors = (np.array(axis, dtype=np.float32) for axis in zip(*pairs, strict=True))
     return dividends, divisors

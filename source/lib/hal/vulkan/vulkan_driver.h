@@ -127,8 +127,9 @@ struct Driver {
     PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR getPhysicalDeviceSurfaceCapabilities{};
     PFN_vkGetPhysicalDeviceSurfaceFormatsKHR getPhysicalDeviceSurfaceFormats{};
     PFN_vkGetPhysicalDeviceSurfacePresentModesKHR getPhysicalDeviceSurfacePresentModes{};
-    // The platform's surface constructor, such as vkCreateWin32SurfaceKHR; null unless the instance enabled
-    // `platformSurfaceExtension`. Its type needs the platform's headers, which only createPlatformSurface includes.
+    // The platform's surface constructor, vkCreateWin32SurfaceKHR or vkCreateMetalSurfaceEXT; null unless the instance
+    // enabled `platformSurfaceExtension`. Its type needs the platform's headers, which only createPlatformSurface
+    // includes.
     PFN_vkVoidFunction createPlatformSurface{};
     // Null unless the device enabled VK_KHR_swapchain.
     PFN_vkCreateSwapchainKHR createSwapchain{};
@@ -143,12 +144,14 @@ Driver &driver();
 // The instance extension that creates surfaces for the platform's windows, or null where the device presents none.
 #if defined(_WIN32)
 inline constexpr const char *platformSurfaceExtension = "VK_KHR_win32_surface";
+#elif defined(__APPLE__)
+inline constexpr const char *platformSurfaceExtension = "VK_EXT_metal_surface";
 #else
 inline constexpr const char *platformSurfaceExtension = nullptr;
 #endif
 
-// Creates a surface for the platform window `window` (an HWND on Windows), with the instance's platform surface
-// extension.
+// Creates a surface for the platform window `window` (an HWND on Windows, a CAMetalLayer on Apple platforms), with the
+// instance's platform surface extension.
 bool createPlatformSurface(VkInstance instance, void *window, VkSurfaceKHR &surface, std::string &error);
 
 } // namespace vernon::hal::vulkan

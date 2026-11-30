@@ -907,6 +907,24 @@ the RHI, RuntimeCore and the Core device are deleted.
   timeline points. It has no command encoder: commands are recorded only
   from linked schedules, so Vernon's UI draws through a linked graphics
   Program whose table is ImGui's draw lists.
+- **Unified memory is a home of its own.** `VERNON_HAL_MEMORY_UNIFIED` is one
+  allocation the device and the host both read and write in place at full
+  speed, and every backend whose device integrates with the host has it: the
+  CPU device's memory; a shared-storage buffer on a Metal device with unified
+  memory (Apple silicon); device-local, host-coherent memory, preferably
+  host-cached, on an integrated or CPU Vulkan device; and a write-back L0
+  custom heap on a cache-coherent UMA D3D12 adapter. A discrete GPU, whose
+  host-visible device memory (resizable BAR) the host reads across the bus,
+  has none, and rejects the home as unsupported; `vernonHalDeviceGetMemories`
+  says which homes a device has, so a caller picks the home from it rather
+  than from the backend. Buffer writes and reads stay on the timeline: on
+  unified memory they wait for the submissions made before them and copy in
+  place, never staging, so a write is in the mapping when it returns.
+  `vernonHalBufferMap` returns the host address, which is not ordered on the
+  timeline: the host touches it only after waiting for the submissions that
+  use it, and later submissions read what it wrote. Unified memory lets a host
+  framework, such as torch on Apple silicon, view a device's buffers without a
+  copy; device memory stays the default elsewhere.
 - **Handles are objects.** A handle is a pointer to the backend's object,
   with no registry, lease or lookup on the call path. Destroying a resource
   frees it after the device's latest submitted point, O(1); a recording

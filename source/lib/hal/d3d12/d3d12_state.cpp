@@ -55,6 +55,10 @@ void queryCapabilities(DeviceState &state) {
         shaderModel.HighestShaderModel >= D3D_SHADER_MODEL_6_0 &&
         SUCCEEDED(state.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &options1, sizeof(options1))) &&
         options1.WaveOps;
+    D3D12_FEATURE_DATA_ARCHITECTURE1 architecture{};
+    state.unifiedMemory = SUCCEEDED(state.device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, &architecture,
+                                                                      sizeof(architecture))) &&
+                          architecture.UMA && architecture.CacheCoherentUMA;
 }
 
 } // namespace
@@ -609,6 +613,10 @@ bool DeviceState::frameHeap(CommandFrame &frame, D3D12_DESCRIPTOR_HEAP_TYPE type
 
 bool DeviceState::createBuffer(Buffer &buffer, uint64_t size, uint32_t, VernonHalMemory memory, std::string &error) {
     buffer = {};
+    if (memory == VERNON_HAL_MEMORY_UNIFIED && !unifiedMemory) {
+        error = "the D3D12 adapter has no unified memory";
+        return false;
+    }
     const bool onDevice = memory == VERNON_HAL_MEMORY_DEVICE;
     const D3D12_RESOURCE_DESC description = bufferDescription(size, true);
     // Host-visible buffers are in custom heaps rather than the upload and readback ones, whose buffers can never be
@@ -627,7 +635,7 @@ bool DeviceState::createBuffer(Buffer &buffer, uint64_t size, uint32_t, VernonHa
     buffer.size = size;
     buffer.memory = memory;
     if (!onDevice) {
-        const D3D12_RANGE read{0, memory == VERNON_HAL_MEMORY_READBACK ? static_cast<SIZE_T>(description.Width) : 0};
+        const D3D12_RANGE read{0, memory == VERNON_HAL_MEMORY_UPLOAD ? 0 : static_cast<SIZE_T>(description.Width)};
         if (!check(buffer.resource->Map(0, &read, reinterpret_cast<void **>(&buffer.mapped)), "ID3D12Resource::Map",
                    error)) {
             release(buffer.resource);

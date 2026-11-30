@@ -771,7 +771,9 @@ Made<PlannedPass *> PassPlanner::planGraphics(const PassExecutable &executable, 
         if (plan.table != table || plan.revision != revision || plan.key != key)
             continue;
         PlannedPass &reused = plan.pass;
+        // The node arguments point into this call's internal shapes, which the fresh pass would free.
         std::copy(pass.nodeArguments.begin(), pass.nodeArguments.end(), reused.nodeArguments.begin());
+        reused.internalShapes = std::move(pass.internalShapes);
         for (const auto &[draw, parameter, node] : plan.hostArguments)
             draw->arguments[parameter].tensor.host_data = reused.nodeArguments[node].tensor.host_data;
         reused.targets = std::move(pass.targets);
@@ -994,6 +996,18 @@ Made<void> PassPlanner::planDraw(const std::string &pass, size_t entry, const Ve
     const runtime::GraphicsDrawLayout &layout = draw.stage->drawLayout;
     for (uint32_t parameter = 0; parameter < draw.arguments.size(); ++parameter) {
         draw.argumentPointers[parameter] = &draw.arguments[parameter];
+        if (VernonTensorView &tensor = draw.arguments[parameter].tensor;
+            draw.arguments[parameter].kind == VERNON_PROGRAM_TENSOR && tensor.rank) {
+            StagedView &view = draw.views[parameter];
+            if (tensor.shape) {
+                view.shape.assign(tensor.shape, tensor.shape + tensor.rank);
+                tensor.shape = view.shape.data();
+            }
+            if (tensor.byte_strides) {
+                view.strides.assign(tensor.byte_strides, tensor.byte_strides + tensor.rank);
+                tensor.byte_strides = view.strides.data();
+            }
+        }
         const bool sampled = std::find(layout.sampledImages.begin(), layout.sampledImages.end(), parameter) !=
                              layout.sampledImages.end();
         if (const runtime::capi::InvocationSetFrame *frame = draw.lowered[parameter]) {

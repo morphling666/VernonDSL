@@ -153,7 +153,7 @@ protected:
             presents = true;
         }
 #elif defined(__APPLE__)
-        if (GetParam().runtime == VERNON_RUNTIME_METAL) {
+        if (GetParam().runtime == VERNON_RUNTIME_METAL || GetParam().runtime == VERNON_RUNTIME_VULKAN) {
             native_ = std::make_unique<vernon::host::GlfwWindowOwner>(kWidth, kHeight);
             descriptor.native.metal_layer = native_->metalLayer();
             presents = true;
@@ -305,6 +305,52 @@ TEST_P(HalResources, BuffersHaveAnAddressOnlyWhereKernelsTakeOne) {
     }
     EXPECT_EQ(vernonHalBufferGetAddress(nullptr, &address), VERNON_HAL_INVALID_ARGUMENT);
     vernonHalDestroyBuffer(buffer);
+}
+
+TEST_P(HalResources, AUnifiedBufferIsMappedInPlaceWhereTheDeviceHasOne) {
+    VernonHalBufferDescriptor descriptor{};
+    descriptor.struct_size = sizeof(descriptor);
+    descriptor.size = 256;
+    descriptor.usage = VERNON_HAL_BUFFER_STORAGE;
+    descriptor.memory = VERNON_HAL_MEMORY_UNIFIED;
+    VernonHalBuffer *buffer = nullptr;
+    if (!(vernonHalDeviceGetMemories(device_) & (1u << VERNON_HAL_MEMORY_UNIFIED))) {
+        EXPECT_EQ(vernonHalCreateBuffer(device_, &descriptor, &buffer), VERNON_HAL_UNSUPPORTED);
+        EXPECT_EQ(buffer, nullptr);
+        GTEST_SKIP() << "the device has no memory the host shares";
+    }
+    ASSERT_EQ(vernonHalCreateBuffer(device_, &descriptor, &buffer), VERNON_HAL_OK) << lastError();
+    void *mapped = nullptr;
+    ASSERT_EQ(vernonHalBufferMap(buffer, &mapped), VERNON_HAL_OK) << lastError();
+    ASSERT_NE(mapped, nullptr);
+    void *again = nullptr;
+    ASSERT_EQ(vernonHalBufferMap(buffer, &again), VERNON_HAL_OK) << lastError();
+    EXPECT_EQ(again, mapped);
+
+    // A host write through the mapping is what the buffer holds, and a transfer into the buffer is in the mapping as
+    // soon as it returns, at any offset and size.
+    auto *bytes = static_cast<uint8_t *>(mapped);
+    for (size_t index = 0; index < 64; ++index)
+        bytes[index] = static_cast<uint8_t>(index);
+    std::array<uint8_t, 64> read{};
+    const VernonHalBufferRead whole{0, read.data(), read.size()};
+    ASSERT_EQ(vernonHalBufferRead(buffer, &whole, 1), VERNON_HAL_OK) << lastError();
+    EXPECT_EQ(std::memcmp(read.data(), bytes, read.size()), 0);
+    std::array<uint8_t, 7> written{};
+    written.fill(0xA5);
+    bytes[128] = bytes[136] = 0x11;
+    const VernonHalBufferWrite write{129, written.data(), written.size()};
+    ASSERT_EQ(vernonHalBufferWrite(buffer, &write, 1), VERNON_HAL_OK) << lastError();
+    EXPECT_EQ(std::memcmp(bytes + 129, written.data(), written.size()), 0);
+    EXPECT_EQ(bytes[128], 0x11);
+    EXPECT_EQ(bytes[136], 0x11);
+    vernonHalDestroyBuffer(buffer);
+
+    VernonHalBuffer *device = createBuffer(256);
+    ASSERT_NE(device, nullptr);
+    EXPECT_EQ(vernonHalBufferMap(device, &mapped), VERNON_HAL_INVALID_ARGUMENT);
+    EXPECT_EQ(mapped, nullptr);
+    vernonHalDestroyBuffer(device);
 }
 
 TEST_P(HalResources, RejectsTransfersOutsideTheBuffer) {
@@ -848,18 +894,27 @@ TEST_P(HalResources, ASurfaceImageIsReadOnlyOnceWritten) {
     EXPECT_EQ(vernonHalDestroySurface(surface), VERNON_HAL_OK);
 }
 
-#if defined(VERNON_GLFW_CONTEXT_OWNER_AVAILABLE) && defined(_WIN32)
+#if defined(VERNON_GLFW_CONTEXT_OWNER_AVAILABLE) && (defined(_WIN32) || defined(__APPLE__))
 // Each surface presents its own window and keeps its own images, so one device presents both in turn.
 TEST_P(HalResources, TwoSurfacesPresentTheirOwnImages) {
+#if defined(_WIN32)
     if (GetParam().runtime != VERNON_RUNTIME_VULKAN && GetParam().runtime != VERNON_RUNTIME_DIRECTX12)
         GTEST_SKIP() << "only Vulkan and DirectX 12 surfaces present windows the test opens";
+#else
+    if (GetParam().runtime != VERNON_RUNTIME_VULKAN && GetParam().runtime != VERNON_RUNTIME_METAL)
+        GTEST_SKIP() << "only Vulkan and Metal surfaces present windows the test opens";
+#endif
     VernonHalSurface *first = createSurface();
     if (!first)
         return;
-    const vernon::host::GlfwWindowOwner secondWindow(kWidth, kHeight);
+    vernon::host::GlfwWindowOwner secondWindow(kWidth, kHeight);
     VernonHalSurfaceDescriptor descriptor{};
     descriptor.struct_size = sizeof(descriptor);
+#if defined(_WIN32)
     descriptor.native.win32_window = secondWindow.win32Window();
+#else
+    descriptor.native.metal_layer = secondWindow.metalLayer();
+#endif
     VernonHalSurface *second = nullptr;
     ASSERT_EQ(vernonHalCreateSurface(device_, &descriptor, &second), VERNON_HAL_OK) << lastError();
 

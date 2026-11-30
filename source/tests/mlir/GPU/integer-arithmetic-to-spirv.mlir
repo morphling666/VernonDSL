@@ -6,7 +6,21 @@
 // CHECK: spirv.ConvertFToU %{{.*}} : f32 to i32
 // CHECK: spirv.UDiv %{{.*}}, %{{.*}} : i32
 // CHECK: spirv.UMod %{{.*}}, %{{.*}} : i32
-// CHECK: spirv.FRem %{{.*}}, %{{.*}} : f32
+// CHECK: %[[INF:.*]] = spirv.Constant 2139095040 : i32
+// CHECK: %[[X_BITS:.*]] = spirv.Bitcast %[[X:.*]] : f32 to i32
+// CHECK: %[[X_MAG:.*]] = spirv.BitwiseAnd %[[X_BITS]], %{{.*}} : i32
+// CHECK: %[[Y_BITS:.*]] = spirv.Bitcast %[[Y:.*]] : f32 to i32
+// CHECK: %[[Y_MAG:.*]] = spirv.BitwiseAnd %[[Y_BITS]], %{{.*}} : i32
+// CHECK: %[[REM:.*]] = spirv.FRem %[[X]], %[[Y]] : f32
+// CHECK: %[[Y_INF:.*]] = spirv.IEqual %[[Y_MAG]], %[[INF]] : i32
+// CHECK: %[[FINITE_REM:.*]] = spirv.Select %[[Y_INF]], %[[X]], %[[REM]] : i1, f32
+// CHECK: %[[X_SPECIAL:.*]] = spirv.UGreaterThanEqual %[[X_MAG]], %[[INF]] : i32
+// CHECK: %[[Y_NAN:.*]] = spirv.UGreaterThan %[[Y_MAG]], %[[INF]] : i32
+// CHECK: %[[Y_ZERO:.*]] = spirv.IEqual %[[Y_MAG]], %{{.*}} : i32
+// CHECK: %[[Y_INVALID:.*]] = spirv.LogicalOr %[[Y_NAN]], %[[Y_ZERO]] : i1
+// CHECK: %[[UNDEFINED:.*]] = spirv.LogicalOr %[[X_SPECIAL]], %[[Y_INVALID]] : i1
+// CHECK: %[[NAN:.*]] = spirv.Constant 0x7FC00000 : f32
+// CHECK: spirv.Select %[[UNDEFINED]], %[[NAN]], %[[FINITE_REM]] : i1, f32
 
 module attributes {vernon.compiler_contract_version = 1 : i64, vernon.program_version = 2 : i64} {
   func.func @fragment_main(

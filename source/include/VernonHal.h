@@ -87,11 +87,18 @@ typedef enum VernonHalBufferUsageBits {
     VERNON_HAL_BUFFER_INDIRECT = 1u << 4
 } VernonHalBufferUsageBits;
 
-/* A buffer's one home. UPLOAD memory is host-written and device-read, READBACK device-written and host-read. */
+/*
+ * A buffer's one home. UPLOAD memory is host-written and device-read, READBACK device-written and host-read. UNIFIED
+ * memory is one allocation the device and the host both read and write in place at full speed, the host through
+ * vernonHalBufferMap: the CPU device's memory, and the memory of a GPU integrated with the host, as Apple silicon and
+ * integrated Vulkan or D3D12 adapters are. A discrete GPU, which reads host memory across the bus, has none.
+ * vernonHalDeviceGetMemories says which homes a device has.
+ */
 typedef enum VernonHalMemory {
     VERNON_HAL_MEMORY_DEVICE = 0,
     VERNON_HAL_MEMORY_UPLOAD = 1,
-    VERNON_HAL_MEMORY_READBACK = 2
+    VERNON_HAL_MEMORY_READBACK = 2,
+    VERNON_HAL_MEMORY_UNIFIED = 3
 } VernonHalMemory;
 
 typedef struct VernonHalBufferDescriptor {
@@ -170,8 +177,8 @@ typedef enum VernonHalPresentMode {
     VERNON_HAL_PRESENT_IMMEDIATE = 2
 } VernonHalPresentMode;
 
-/* The member of `native` the device's backend reads: a window on Vulkan and D3D12, a layer on Metal, callbacks on
- * OpenGL and OpenGL ES, which are copied at creation. */
+/* The member of `native` the device's backend reads: a window on D3D12 and Windows Vulkan, a layer on Metal and Apple
+ * Vulkan, callbacks on OpenGL and OpenGL ES, which are copied at creation. */
 typedef struct VernonHalSurfaceDescriptor {
     uint32_t struct_size;
     union {
@@ -239,13 +246,16 @@ VERNON_RUNTIME_CAPI VernonRuntimeContext *vernonHalDeviceGetRuntime(VernonHalDev
 VERNON_RUNTIME_CAPI VernonHalStatus vernonHalDeviceGetFormatCapabilities(VernonHalDevice *device,
                                                                          VernonTextureFormat format,
                                                                          uint32_t *capabilities);
+/* 1u << VernonHalMemory for each home the device creates buffers in; 0 for a null device. */
+VERNON_RUNTIME_CAPI uint32_t vernonHalDeviceGetMemories(const VernonHalDevice *device);
 /* Waits until the device completed `point`, a point a schedule call on its runtime returned. */
 VERNON_RUNTIME_CAPI VernonHalStatus vernonHalDeviceWait(VernonHalDevice *device, uint64_t point);
 
 /*
  * Host transfers are ordered on the device's timeline: a write takes effect after every submission made before it and
  * before every later one, and its source bytes are free when it returns; a read waits for the submissions made before
- * it, then copies. Ranges must lie inside the buffer.
+ * it, then copies. On UNIFIED memory both wait for the submissions made before them and copy in place, so a write is
+ * in the bytes vernonHalBufferMap shows when it returns. Ranges must lie inside the buffer.
  */
 VERNON_RUNTIME_CAPI VernonHalStatus vernonHalCreateBuffer(VernonHalDevice *device,
                                                           const VernonHalBufferDescriptor *descriptor,
@@ -262,6 +272,13 @@ VERNON_RUNTIME_CAPI VernonHalStatus vernonHalBufferRead(VernonHalBuffer *buffer,
  * CUDA. It does not change while the buffer lives. Other devices return VERNON_HAL_UNSUPPORTED.
  */
 VERNON_RUNTIME_CAPI VernonHalStatus vernonHalBufferGetAddress(const VernonHalBuffer *buffer, void **output);
+/*
+ * The host address of a UNIFIED buffer's bytes, which does not change while the buffer lives. Host accesses through
+ * it are not ordered on the device's timeline: the host may touch the bytes only once every submission that uses the
+ * buffer has been waited for, and what it writes then is what later submissions read. Other homes return
+ * VERNON_HAL_INVALID_ARGUMENT.
+ */
+VERNON_RUNTIME_CAPI VernonHalStatus vernonHalBufferMap(VernonHalBuffer *buffer, void **output);
 
 /*
  * Image transfers follow the ordering of buffer transfers. OpenGL and OpenGL ES write the depth and stencil of a

@@ -123,6 +123,11 @@ public:
         return Done<void *>{ok(static_cast<void *>(static_cast<const CpuBuffer &>(buffer).bytes))};
     }
 
+    // Every home is host memory.
+    uint32_t memories() const override { return Resources::memories() | (1u << VERNON_HAL_MEMORY_UNIFIED); }
+
+    Done<void *> map(VernonHalBuffer &buffer) override { return address(buffer); }
+
     Done<std::unique_ptr<VernonHalImage>> createImage(const VernonImageDescriptor &descriptor) override {
         using Created = Done<std::unique_ptr<VernonHalImage>>;
         const formats::Format *format = formats::find(descriptor.format);

@@ -112,8 +112,10 @@ private:
     std::vector<std::shared_ptr<const RuntimeBindingSetMatch>> retained_;
 };
 
-// The byte strides a Stage argument points into when the Stage reads a view of the caller's Value.
+// The extents and byte strides a Stage argument points into. A cached plan outlives the call whose record and set
+// frames the planned arguments came from, so the draw keeps its own copy; the pass key holds their values.
 struct StagedView {
+    std::vector<uint64_t> shape;
     std::vector<int64_t> strides;
 };
 

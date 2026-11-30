@@ -177,6 +177,8 @@ struct DeviceState {
     bool labels{};
     // Shader Model 6.0 wave operations, which subgroup operations translate to.
     bool waveOperations{};
+    // A cache-coherent UMA adapter, whose write-back L0 custom heap is the memory its shaders run on at full speed.
+    bool unifiedMemory{};
     DescriptorAllocator resourceDescriptors;
     DescriptorAllocator samplerDescriptors;
     DescriptorAllocator renderTargets;

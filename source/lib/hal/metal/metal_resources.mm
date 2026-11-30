@@ -59,6 +59,7 @@ MTLResourceOptions bufferOptions(VernonHalMemory memory) {
     case VERNON_HAL_MEMORY_UPLOAD:
         return MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined;
     case VERNON_HAL_MEMORY_READBACK:
+    case VERNON_HAL_MEMORY_UNIFIED:
         return MTLResourceStorageModeShared;
     case VERNON_HAL_MEMORY_DEVICE:
         break;
@@ -83,15 +84,26 @@ bool createBuffer(DeviceState &state, metal::Buffer &buffer, uint64_t size, Vern
     return true;
 }
 
-// An upload buffer is written in place, as on every backend; other buffers through a staged blit, which the queue
-// orders after every earlier submission.
+// An upload buffer is written in place, as on every backend, and a unified one in place once the queue drains; other
+// buffers through a staged blit, which the queue orders after every earlier submission.
 Result<void, std::string> writeBuffer(DeviceState &state, metal::Buffer &buffer, const VernonHalBufferWrite *writes,
                                       size_t count) {
     using Written = Result<void, std::string>;
-    if (buffer.memory == VERNON_HAL_MEMORY_UPLOAD) {
+    const auto inPlace = [&] {
         auto *mapped = static_cast<uint8_t *>(buffer.buffer.contents);
         for (size_t index = 0; index < count; ++index)
             std::memcpy(mapped + writes[index].offset, writes[index].source, static_cast<size_t>(writes[index].size));
+    };
+    if (buffer.memory == VERNON_HAL_MEMORY_UPLOAD) {
+        inPlace();
+        return Written{ok()};
+    }
+    if (buffer.memory == VERNON_HAL_MEMORY_UNIFIED) {
+        std::lock_guard<std::mutex> guard(state.mutex);
+        std::string error;
+        if (!state.synchronize(error))
+            return Written{err(std::move(error))};
+        inPlace();
         return Written{ok()};
     }
     std::vector<size_t> offsets(count);
@@ -499,6 +511,16 @@ public:
 
     Done<void *> address(const VernonHalBuffer &) override {
         return fail<void *>(VERNON_HAL_UNSUPPORTED, "only CPU and CUDA buffers have an address");
+    }
+
+    // A shared buffer of a discrete GPU (an Intel Mac's) lives in system memory, which its kernels read across the bus.
+    uint32_t memories() const override {
+        return Resources::memories() |
+               (state_.native->device.hasUnifiedMemory ? (1u << VERNON_HAL_MEMORY_UNIFIED) : 0u);
+    }
+
+    Done<void *> map(VernonHalBuffer &buffer) override {
+        return Done<void *>{ok(static_cast<MetalHalBuffer &>(buffer).native.buffer().buffer.contents)};
     }
 
     Done<std::unique_ptr<VernonHalImage>> createImage(const VernonImageDescriptor &descriptor) override {

@@ -346,6 +346,10 @@ VernonHalStatus vernonHalDeviceGetFormatCapabilities(VernonHalDevice *device, Ve
     });
 }
 
+uint32_t vernonHalDeviceGetMemories(const VernonHalDevice *device) {
+    return device ? device->resources->memories() : 0;
+}
+
 VernonHalStatus vernonHalDeviceWait(VernonHalDevice *device, uint64_t point) {
     return boundary([&] {
         if (!device)
@@ -365,8 +369,10 @@ VernonHalStatus vernonHalCreateBuffer(VernonHalDevice *device, const VernonHalBu
         constexpr uint32_t kUsage = VERNON_HAL_BUFFER_UNIFORM | VERNON_HAL_BUFFER_STORAGE | VERNON_HAL_BUFFER_VERTEX |
                                     VERNON_HAL_BUFFER_INDEX | VERNON_HAL_BUFFER_INDIRECT;
         if (!device || !descriptor || descriptor->struct_size < sizeof(*descriptor) || !descriptor->size ||
-            (descriptor->usage & ~kUsage) || descriptor->memory > VERNON_HAL_MEMORY_READBACK)
+            (descriptor->usage & ~kUsage) || descriptor->memory > VERNON_HAL_MEMORY_UNIFIED)
             return invalid("the buffer descriptor is invalid");
+        if (!(device->resources->memories() & (1u << descriptor->memory)))
+            return report(VERNON_HAL_UNSUPPORTED, "the device has no memory of the buffer's home");
         auto created = device->resources->createBuffer(*descriptor);
         if (created.isErr())
             return report(created.error());
@@ -423,6 +429,21 @@ VernonHalStatus vernonHalBufferGetAddress(const VernonHalBuffer *buffer, void **
         if (address.isErr())
             return report(address.error());
         *output = address.value();
+        return VERNON_HAL_OK;
+    });
+}
+
+VernonHalStatus vernonHalBufferMap(VernonHalBuffer *buffer, void **output) {
+    return boundary([&] {
+        if (!buffer || !output)
+            return invalid("the buffer or the output is null");
+        *output = nullptr;
+        if (buffer->descriptor.memory != VERNON_HAL_MEMORY_UNIFIED)
+            return invalid("only a unified buffer is mapped");
+        auto mapped = buffer->device->resources->map(*buffer);
+        if (mapped.isErr())
+            return report(mapped.error());
+        *output = mapped.value();
         return VERNON_HAL_OK;
     });
 }

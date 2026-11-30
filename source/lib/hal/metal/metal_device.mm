@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <deque>
@@ -347,6 +348,8 @@ enum class Op : uint8_t {
     DrawIndexed,
     DrawIndirect,
     DrawHost,
+    // Samples the device clock into sample `a` of the slot's timestamps, on an empty encoder of its own.
+    Timestamp,
 };
 
 // One command of a recording; its arguments depend on `op`. A null source names the slot's draw arguments.
@@ -445,6 +448,9 @@ struct Slot {
     uint8_t *mapped{};
     id<MTLBuffer> arguments;
     uint64_t argumentCapacity{};
+    // The begin and end edge samples of a timed recording's scopes.
+    id<MTLCounterSampleBuffer> timestamps;
+    uint64_t timestampCapacity{};
     uint64_t serial{};
     // The argument buffers and fixed bytes are written.
     bool written{};
@@ -518,6 +524,9 @@ struct Recording {
     // Arena bytes that never change, written once per slot.
     std::vector<std::pair<uint64_t, std::vector<uint8_t>>> fixed;
     std::vector<HostStream> streams;
+    // The scopes a timed recording measures, scope i between samples 2i and 2i + 1.
+    std::vector<ScopeTiming> timers;
+    bool timed{};
     uint64_t arenaBytes{};
     uint64_t argumentBytes{};
     // Serials of the images the commands read before writing them, and of the attachments they write.
@@ -532,6 +541,12 @@ struct Recording {
         if (pool)
             pool->keep(slots);
     }
+};
+
+// The scopes of one timed submission and the samples its command buffer resolves for them.
+struct TimingCapture {
+    std::vector<ScopeTiming> scopes;
+    id<MTLBuffer> resolved;
 };
 
 class MetalCommandBuffer final : public PassCommandBuffer {
@@ -572,6 +587,11 @@ private:
     using Uses = std::map<void *, size_t>;
 
     void add(const Command &command) { recording_.commands.push_back(command); }
+    // An edge of the latest timer.
+    void timer(bool begin) {
+        if (recording_.timed)
+            add({Op::Timestamp, static_cast<uint32_t>((2 * (recording_.timers.size() - 1)) + (begin ? 0 : 1))});
+    }
     uint64_t arena(uint64_t size, uint64_t alignment) {
         const uint64_t offset = align(recording_.arenaBytes, alignment);
         recording_.arenaBytes = offset + size;
@@ -619,7 +639,16 @@ class MetalDevice final : public Device {
 public:
     MetalDevice(VernonRuntimeContext &context, std::shared_ptr<metal::DeviceState> state)
         : context_(context), state_(*state), pool_(std::make_shared<SlotPool>(state)),
-          buffers_(createMetalDeviceBuffers(state)), internals_(buffers_.get()) {}
+          buffers_(createMetalDeviceBuffers(state)), internals_(buffers_.get()) {
+        id<MTLDevice> device = state_.native->device;
+        if (![device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary])
+            return;
+        for (id<MTLCounterSet> set in device.counterSets)
+            if ([set.name isEqualToString:MTLCommonCounterSetTimestamp])
+                timestampCounters_ = set;
+        if (timestampCounters_)
+            calibration_ = calibrate();
+    }
 
     ~MetalDevice() override {
         std::lock_guard<std::mutex> lock(state_.mutex);
@@ -664,12 +693,14 @@ public:
 
     Made<TimelinePoint> submit(const CommandBuffer &commands, const uint8_t *record, size_t) override;
 
-    // Metal devices measure no scopes.
     SubmissionTimings timings(TimelinePoint point) override {
         retireCompleted();
         std::lock_guard<std::mutex> lock(mutex_);
         if (point >= next_ || (!pending_.empty() && pending_.front().point <= point))
             return {};
+        for (const auto &[at, scopes] : timings_)
+            if (at == point)
+                return {true, scopes};
         return {true, std::nullopt};
     }
 
@@ -679,10 +710,13 @@ public:
             return failure<void>("the timeline point was not signalled yet");
         std::optional<std::string> reason;
         while (!pending_.empty() && pending_.front().point <= point) {
-            const Pending retired = pending_.front();
+            const Pending retired = std::move(pending_.front());
             pending_.pop_front();
-            if (auto waited = waitForValue(state_, retired.value); waited.isErr() && !reason)
-                reason = waited.error();
+            if (auto waited = waitForValue(state_, retired.value); waited.isErr()) {
+                if (!reason)
+                    reason = waited.error();
+            } else
+                keepTimings(retired);
         }
         if (reason)
             return failure<void>("a pass submission failed on the device: " + *reason);
@@ -697,10 +731,62 @@ private:
     struct Pending {
         TimelinePoint point{};
         uint64_t value{};
+        std::shared_ptr<TimingCapture> timing;
     };
 
+    // A device clock reading and the host steady clock at the same moment.
+    struct Calibration {
+        uint64_t gpu{};
+        uint64_t host{};
+    };
+
+    static constexpr size_t kKeptTimings = 32;
+
+    Calibration calibrate() const {
+        MTLTimestamp cpu = 0;
+        MTLTimestamp gpu = 0;
+        [state_.native->device sampleTimestamps:&cpu gpuTimestamp:&gpu];
+        const auto host = std::chrono::steady_clock::now().time_since_epoch();
+        return {gpu, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(host).count())};
+    }
+
+    // Scales device ticks to nanoseconds by the clocks' rates since the device was created. An error sample, which a
+    // GPU that drops an empty encoder writes, fails the read.
+    std::optional<std::vector<ScopeTiming>> capture(const TimingCapture &timing) const {
+        std::vector<ScopeTiming> scopes = timing.scopes;
+        if (scopes.empty())
+            return scopes;
+        const auto *samples = static_cast<const MTLCounterResultTimestamp *>(timing.resolved.contents);
+        for (size_t index = 0; index < 2 * scopes.size(); ++index)
+            if (samples[index].timestamp == MTLCounterErrorValue)
+                return std::nullopt;
+        const Calibration now = calibrate();
+        if (now.gpu <= calibration_.gpu || now.host <= calibration_.host)
+            return std::nullopt;
+        const double scale =
+            static_cast<double>(now.host - calibration_.host) / static_cast<double>(now.gpu - calibration_.gpu);
+        const uint64_t origin = samples[0].timestamp;
+        const auto nanoseconds = [&](uint64_t ticks) {
+            return static_cast<uint64_t>(static_cast<double>(ticks - std::min(origin, ticks)) * scale);
+        };
+        for (size_t index = 0; index < scopes.size(); ++index) {
+            scopes[index].begin = nanoseconds(samples[2 * index].timestamp);
+            scopes[index].end = std::max(nanoseconds(samples[(2 * index) + 1].timestamp), scopes[index].begin);
+        }
+        return scopes;
+    }
+
+    // Called with mutex_ held.
+    void keepTimings(const Pending &retired) {
+        if (!retired.timing)
+            return;
+        if (timings_.size() == kKeptTimings)
+            timings_.pop_front();
+        timings_.emplace_back(retired.point, capture(*retired.timing));
+    }
+
     Made<std::unique_ptr<Recording>> build(const MetalCommandBuffer &commands, const PlannedPasses &planned,
-                                           const ComputeLaunches &launches);
+                                           const ComputeLaunches &launches, bool timed);
     Made<void> planLaunch(const PlannedPass &pass, std::optional<runtime::PlannedComputeLaunch> &launch,
                           std::vector<uint64_t> &key);
     Made<Slot *> acquire(Recording &recording);
@@ -708,7 +794,7 @@ private:
     Made<void> fill(Recording &recording, Slot &slot, const PlannedPasses &planned, const ComputeLaunches &launches);
     void writeArguments(Recording &recording, Slot &slot);
     Made<void> encode(const Recording &recording, Slot &slot, id<MTLCommandBuffer> commands,
-                      const ComputeLaunches &launches);
+                      const ComputeLaunches &launches, id<MTLBuffer> resolved);
 
     // Retires the submissions that completed, oldest first.
     void retireCompleted() {
@@ -717,6 +803,7 @@ private:
             auto completed = valueCompleted(state_, pending_.front().value);
             if (completed.isErr() || !completed.value())
                 return;
+            keepTimings(pending_.front());
             pending_.pop_front();
         }
     }
@@ -726,8 +813,12 @@ private:
     std::shared_ptr<SlotPool> pool_;
     std::unique_ptr<DeviceBuffers> buffers_;
     InternalBuffers internals_;
+    // Nil when the device cannot sample timestamps at encoder boundaries, which times no call.
+    id<MTLCounterSet> timestampCounters_;
+    Calibration calibration_;
     std::mutex mutex_;
     std::deque<Pending> pending_;
+    std::deque<std::pair<TimelinePoint, std::optional<std::vector<ScopeTiming>>>> timings_;
     TimelinePoint next_{1};
 };
 
@@ -1253,18 +1344,26 @@ Made<void> Builder::build(const std::vector<const InternalBuffers::Internal *> &
             continue;
         }
         if (pass.compute) {
+            if (recording_.timed)
+                recording_.timers.push_back({pass.command->node, 1, 0, 0});
+            timer(true);
             debug(VERNON_GRAPHICS_COMMAND_PUSH_DEBUG_GROUP, pass.command->label);
             if (auto built = buildCompute(at); built.isErr())
                 return built;
             debug(VERNON_GRAPHICS_COMMAND_POP_DEBUG_GROUP, {});
+            timer(false);
             ++at;
             continue;
         }
         size_t end = at + 1;
         while (end < passes.size() && !passes[end]->compute && !passes[end]->copy && passes[end]->scope == pass.scope)
             ++end;
+        if (recording_.timed)
+            recording_.timers.push_back({pass.command->node, static_cast<uint32_t>(end - at), 0, 0});
+        timer(true);
         if (auto built = buildScope(at, end); built.isErr())
             return built;
+        timer(false);
         at = end;
     }
     return Made<void>{ok()};
@@ -1726,9 +1825,10 @@ Made<void> Builder::buildScope(size_t begin, size_t end) {
 }
 
 Made<std::unique_ptr<Recording>> MetalDevice::build(const MetalCommandBuffer &commands, const PlannedPasses &planned,
-                                                    const ComputeLaunches &launches) {
+                                                    const ComputeLaunches &launches, bool timed) {
     auto recording = std::make_unique<Recording>();
     recording->pool = pool_;
+    recording->timed = timed;
     auto used = internals_.used(commands.commands());
     if (used.isErr())
         return failure<std::unique_ptr<Recording>>(std::move(used).error());
@@ -1805,6 +1905,19 @@ Made<void> MetalDevice::createSlot(Recording &recording, Slot &slot) {
         if (!slot.arguments)
             return failure<void>("cannot create a recording's draw arguments");
         slot.argumentCapacity = capacity;
+    }
+    const uint64_t samples = 2 * recording.timers.size();
+    if (samples && slot.timestampCapacity < samples) {
+        MTLCounterSampleBufferDescriptor *descriptor = [[MTLCounterSampleBufferDescriptor alloc] init];
+        descriptor.counterSet = timestampCounters_;
+        descriptor.storageMode = MTLStorageModePrivate;
+        descriptor.sampleCount = roundUp(samples, 64);
+        NSError *error = nil;
+        slot.timestamps = [device newCounterSampleBufferWithDescriptor:descriptor error:&error];
+        if (!slot.timestamps)
+            return failure<void>("cannot create a recording's timestamp samples: " +
+                                 std::string(error ? error.localizedDescription.UTF8String : "unknown error"));
+        slot.timestampCapacity = descriptor.sampleCount;
     }
     return Made<void>{ok()};
 }
@@ -1939,6 +2052,19 @@ public:
         return render_;
     }
     id<MTLRenderCommandEncoder> render() const { return render_; }
+    // Tile GPUs sample counters only where an encoder begins or ends, so an edge is an empty encoder's start.
+    bool stamp(id<MTLCounterSampleBuffer> samples, uint32_t sample) {
+        end();
+        MTLBlitPassDescriptor *pass = [MTLBlitPassDescriptor blitPassDescriptor];
+        pass.sampleBufferAttachments[0].sampleBuffer = samples;
+        pass.sampleBufferAttachments[0].startOfEncoderSampleIndex = sample;
+        pass.sampleBufferAttachments[0].endOfEncoderSampleIndex = MTLCounterDontSample;
+        id<MTLBlitCommandEncoder> encoder = [commands_ blitCommandEncoderWithDescriptor:pass];
+        if (!encoder)
+            return false;
+        [encoder endEncoding];
+        return true;
+    }
     // Debug groups outside render scopes belong to the compute encoder, which a compute pass dispatches on.
     id<MTLCommandEncoder> debugged() {
         if (render_)
@@ -1980,9 +2106,10 @@ void useResources(id<MTLRenderCommandEncoder> encoder, const Use *uses, size_t c
     }
 }
 
-// Encodes the recording's commands for one call, with its group counts and host draw streams.
+// Encodes the recording's commands for one call, with its group counts and host draw streams, resolving a timed
+// recording's samples into `resolved`.
 Made<void> MetalDevice::encode(const Recording &recording, Slot &slot, id<MTLCommandBuffer> commands,
-                               const ComputeLaunches &launches) {
+                               const ComputeLaunches &launches, id<MTLBuffer> resolved) {
     Encoders encoders(commands);
     id<MTLBuffer> arena = slot.arena;
     for (const Command &op : recording.commands) {
@@ -2163,8 +2290,17 @@ Made<void> MetalDevice::encode(const Recording &recording, Slot &slot, id<MTLCom
             }
             break;
         }
+        case Op::Timestamp:
+            if (!encoders.stamp(slot.timestamps, op.a))
+                return failure<void>("cannot sample a scope's timestamp");
+            break;
         }
     }
+    if (resolved)
+        [encoders.blit() resolveCounters:slot.timestamps
+                                 inRange:NSMakeRange(0, 2 * recording.timers.size())
+                       destinationBuffer:resolved
+                       destinationOffset:0];
     encoders.end();
     return Made<void>{ok()};
 }
@@ -2212,6 +2348,8 @@ Made<TimelinePoint> MetalDevice::submit(const CommandBuffer &commands, const uin
         addScopeKey(key, scope);
     for (const VernonRuntimeProviderResourceReference &range : planned.zeroed)
         addReference(key, range);
+    const bool timed = buffer.timed() && timestampCounters_ != nil;
+    key.push_back(timed ? 1 : 0);
     Recording *recording = nullptr;
     std::unique_ptr<Recording> once;
     if (cacheable)
@@ -2224,7 +2362,7 @@ Made<TimelinePoint> MetalDevice::submit(const CommandBuffer &commands, const uin
                 break;
             }
     if (!recording) {
-        auto built = build(buffer, planned, launches);
+        auto built = build(buffer, planned, launches, timed);
         if (built.isErr())
             return failure<TimelinePoint>(std::move(built).error());
         std::unique_ptr<Recording> fresh = std::move(built).value();
@@ -2248,12 +2386,24 @@ Made<TimelinePoint> MetalDevice::submit(const CommandBuffer &commands, const uin
         return failure<TimelinePoint>(std::move(filled).error());
     if (anyUndefined(recording->reads.data(), recording->reads.size()))
         return failure<TimelinePoint>("a pass reads an image whose contents are undefined");
+    std::shared_ptr<TimingCapture> timing;
+    if (timed) {
+        timing = std::make_shared<TimingCapture>();
+        timing->scopes = recording->timers;
+        if (!timing->scopes.empty()) {
+            timing->resolved =
+                [state_.native->device newBufferWithLength:2 * timing->scopes.size() * sizeof(MTLCounterResultTimestamp)
+                                                   options:MTLResourceStorageModeShared];
+            if (!timing->resolved)
+                return failure<TimelinePoint>("cannot create a call's resolved timestamps");
+        }
+    }
     uint64_t value = 0;
     @autoreleasepool {
         id<MTLCommandBuffer> native = [state_.native->queue commandBuffer];
         if (!native)
             return failure<TimelinePoint>("cannot create a Metal command buffer");
-        if (auto encoded = encode(*recording, slot, native, launches); encoded.isErr())
+        if (auto encoded = encode(*recording, slot, native, launches, timing ? timing->resolved : nil); encoded.isErr())
             return failure<TimelinePoint>("cannot encode the passes: " + encoded.error());
         std::lock_guard<std::mutex> lock(state_.mutex);
         if (state_.lost)
@@ -2268,7 +2418,7 @@ Made<TimelinePoint> MetalDevice::submit(const CommandBuffer &commands, const uin
     buffer.setTelemetry(planned.scopes.size(), draws);
     std::lock_guard<std::mutex> lock(mutex_);
     const TimelinePoint point = next_++;
-    pending_.push_back({point, value});
+    pending_.push_back({point, value, std::move(timing)});
     return Made<TimelinePoint>{ok(point)};
 }
 

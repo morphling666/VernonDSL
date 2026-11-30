@@ -63,13 +63,44 @@ FailureOr<Value> lowerAtan2ToSpirv(Location location, Type resultType, Value y, 
 }
 
 Value lowerRemFToSpirv(Location location, Value dividend, Value divisor, OpBuilder &builder) {
-    // GLSL, HLSL and MSL define fmod through x - y * trunc(x / y), which is NaN for an infinite divisor where C's
-    // fmod returns a finite dividend unchanged.
+    // GLSL, HLSL and MSL define fmod through x - y * trunc(x / y). That is NaN for an infinite divisor, where C's fmod
+    // returns a finite dividend unchanged, and Vulkan leaves an infinite dividend, a zero divisor and NaN operands
+    // undefined, where C's fmod is NaN; MoltenVK returns a finite fmod(inf, y) on some Metal compilers. The operands
+    // are classified by their magnitude bits because a driver's fast-math mode may fold float compares and OpIsInf.
+    Type type = dividend.getType();
+    auto elementType = cast<FloatType>(getElementTypeOrSelf(type));
+    const llvm::fltSemantics &semantics = elementType.getFloatSemantics();
+    const unsigned width = elementType.getWidth();
+    Type integerElementType = builder.getIntegerType(width);
+    Type integerType = integerElementType;
+    if (auto vectorType = dyn_cast<mlir::VectorType>(type))
+        integerType = mlir::VectorType::get(vectorType.getShape(), integerElementType);
+    auto constant = [&](Type constantType, Attribute attribute) -> Value {
+        if (auto vectorType = dyn_cast<mlir::VectorType>(constantType))
+            attribute = DenseElementsAttr::get(vectorType, cast<TypedAttr>(attribute));
+        return spirv::ConstantOp::create(builder, location, constantType, cast<TypedAttr>(attribute));
+    };
+    auto integerConstant = [&](const APInt &value) {
+        return constant(integerType, builder.getIntegerAttr(integerElementType, value));
+    };
+    auto magnitude = [&](Value value) -> Value {
+        Value bits = spirv::BitcastOp::create(builder, location, integerType, value);
+        return spirv::BitwiseAndOp::create(builder, location, bits, integerConstant(APInt::getSignedMaxValue(width)));
+    };
+    Value infinity = integerConstant(APFloat::getInf(semantics).bitcastToAPInt());
+    Value dividendMagnitude = magnitude(dividend);
+    Value divisorMagnitude = magnitude(divisor);
     Value remainder = spirv::FRemOp::create(builder, location, dividend, divisor);
-    Value finiteOverInfinite = spirv::LogicalAndOp::create(
-        builder, location, spirv::IsInfOp::create(builder, location, divisor),
-        spirv::LogicalNotOp::create(builder, location, spirv::IsInfOp::create(builder, location, dividend)));
-    return spirv::SelectOp::create(builder, location, dividend.getType(), finiteOverInfinite, dividend, remainder);
+    Value divisorInfinite = spirv::IEqualOp::create(builder, location, divisorMagnitude, infinity);
+    remainder = spirv::SelectOp::create(builder, location, type, divisorInfinite, dividend, remainder);
+    Value dividendNotFinite = spirv::UGreaterThanEqualOp::create(builder, location, dividendMagnitude, infinity);
+    Value divisorNan = spirv::UGreaterThanOp::create(builder, location, divisorMagnitude, infinity);
+    Value divisorZero =
+        spirv::IEqualOp::create(builder, location, divisorMagnitude, integerConstant(APInt::getZero(width)));
+    Value undefined = spirv::LogicalOrOp::create(
+        builder, location, dividendNotFinite, spirv::LogicalOrOp::create(builder, location, divisorNan, divisorZero));
+    Value nan = constant(type, builder.getFloatAttr(elementType, APFloat::getQNaN(semantics)));
+    return spirv::SelectOp::create(builder, location, type, undefined, nan, remainder).getResult();
 }
 
 FailureOr<Value> lowerTruncToSpirv(Location location, Type resultType, Value value, OpBuilder &builder) {

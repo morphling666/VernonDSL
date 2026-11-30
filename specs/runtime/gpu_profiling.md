@@ -2,7 +2,6 @@
 
 Status: labels (section 2) and timings (section 3) are implemented (Engine
 extension E8, profiling), and the engine uses them as section 5 describes.
-Metal records labels, is unverified on hardware, and reports no timings.
 The contracts that carry them are listed in section 7.
 
 A renderer is profiled by pass and inspected by draw: a capture tool
@@ -145,10 +144,12 @@ without debug groups drops them when it builds its recording.
   CUDA `cuEventRecord`, read with `cuEventElapsedTime` from the first event,
   whose half-microsecond resolution bounds the span. D3D12 uses timestamp
   query heaps resolved with `ResolveQueryData` and `GetTimestampFrequency`;
-  Metal timings are to use an empty blit encoder per edge, sampled
-  at its start into a timestamp counter sample buffer and scaled to
-  nanoseconds with `sampleTimestamps` pairs; a GPU that drops the empty
-  encoder reports an error sample, which fails the read.
+  Metal uses an empty blit encoder per edge, sampled at its start into the
+  frame slot's timestamp counter sample buffer, which the command buffer
+  resolves into the call's own buffer; ticks are scaled to nanoseconds by
+  the rate of `sampleTimestamps` GPU readings against the host steady clock
+  since device creation. A GPU that drops the empty encoder reports an error
+  sample, which fails the read.
 - A span covers the time the device reached its end edge after its begin
   edge. Commands are recorded before the call (section 8), so a span does not
   cover host recording time; on GL and CUDA, which execute as the call issues

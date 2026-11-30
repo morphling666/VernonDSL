@@ -5,9 +5,11 @@
 #include "spirv_hlsl.hpp"
 #include "spirv_msl.hpp"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/Support/thread.h"
 
 #include <cstring>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <tuple>
@@ -330,11 +332,9 @@ bool leadWithDirectXPosition(std::string &source, spv::ExecutionModel stage, std
     return true;
 }
 
-} // namespace
-
-bool crossCompileSpirv(std::vector<Artifact> &artifacts, std::string &diagnostics, VernonTarget target,
-                       uint32_t glslVersion, uint32_t hlslShaderModel, VernonMetalPlatform metalPlatform,
-                       std::vector<TargetResourceSlot> *targetResourceSlots) {
+bool crossCompileSpirvOnThisThread(std::vector<Artifact> &artifacts, std::string &diagnostics, VernonTarget target,
+                                   uint32_t glslVersion, uint32_t hlslShaderModel, VernonMetalPlatform metalPlatform,
+                                   std::vector<TargetResourceSlot> *targetResourceSlots) {
     std::vector<Artifact> translated;
     // SPIRV-Cross is built with RTTI and this file without, so a catch of a standard exception base names a private
     // type_info that Apple's C++ ABI never matches; only SPIRV-Cross's own error type is shared.
@@ -535,6 +535,23 @@ bool crossCompileSpirv(std::vector<Artifact> &artifacts, std::string &diagnostic
     }
     artifacts = std::move(translated);
     return true;
+}
+
+} // namespace
+
+bool crossCompileSpirv(std::vector<Artifact> &artifacts, std::string &diagnostics, VernonTarget target,
+                       uint32_t glslVersion, uint32_t hlslShaderModel, VernonMetalPlatform metalPlatform,
+                       std::vector<TargetResourceSlot> *targetResourceSlots) {
+    // SPIRV-Cross walks the control-flow graph recursively, one frame per block, so a large kernel overflows the
+    // stack of a caller's secondary thread (512 KiB by default on Apple platforms). Its exceptions are caught inside.
+    const std::optional<unsigned> spirvCrossStackBytes = 64u << 20;
+    bool result = false;
+    llvm::thread worker(spirvCrossStackBytes, [&] {
+        result = crossCompileSpirvOnThisThread(artifacts, diagnostics, target, glslVersion, hlslShaderModel,
+                                               metalPlatform, targetResourceSlots);
+    });
+    worker.join();
+    return result;
 }
 
 } // namespace vernon::compiler
