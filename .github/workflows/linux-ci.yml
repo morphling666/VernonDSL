@@ -313,10 +313,12 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v6
-        with:
-          version: ${{ env.UV_VERSION }}
+      # The runner's uv is linked against its own glibc (2.28 on aarch64), so the containers get the static musl build.
+      - name: Download static uv
+        run: >
+          curl -fsSL --retry 3
+          "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${{ matrix.arch }}-unknown-linux-musl.tar.gz"
+          | tar -xz -C "$RUNNER_TEMP" --strip-components 1
 
       - name: Download wheel
         uses: actions/download-artifact@v6
@@ -327,7 +329,7 @@ jobs:
       - name: Install and run the wheel
         run: >
           docker run --rm
-          -v "$GITHUB_WORKSPACE:/io:ro" -v "$(command -v uv):/usr/local/bin/uv:ro" -w /io
+          -v "$GITHUB_WORKSPACE:/io:ro" -v "$RUNNER_TEMP/uv:/usr/local/bin/uv:ro" -w /io
           "${{ matrix.image }}"
           sh -c 'ldd --version | head -n 1
           && uv venv /tmp/venv --python "$0"
