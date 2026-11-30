@@ -127,6 +127,34 @@ def _transcendental_tolerance(backend: BackendRow) -> dict[str, float]:
     return {"rtol": 1e-4, "atol": 2e-5}
 
 
+def _ulp(value: np.ndarray) -> np.ndarray:
+    return np.spacing(np.abs(np.asarray(value, dtype=np.float32))).astype(np.float64)
+
+
+def _glsl_asin_bound(x: np.ndarray) -> np.ndarray:
+    """The error the Vulkan specification allows GLSL.std.450 Asin: that of atan2(x, sqrt(1 - x * x)), where atan2
+    has 4096 ULP and sqrt is 1 / inversesqrt. Mesa's Asin uses most of it near |x| = 0.93."""
+
+    square = x * x
+    radicand = 1.0 - square
+    root = np.sqrt(radicand)
+    radicand_error = 0.5 * _ulp(square) + 0.5 * _ulp(radicand)
+    # inversesqrt has 2 ULP and the division 2.5 ULP.
+    root_error = root - np.sqrt(np.maximum(radicand - radicand_error, 0.0)) + 4.5 * _ulp(root)
+    # d/dr atan2(x, r) = -x / (x * x + r * r), and x * x + r * r = 1.
+    return 4096.0 * _ulp(np.arcsin(x)) + np.abs(x) * root_error
+
+
+def _assert_transcendentals_match(
+    actual: np.ndarray, expected: np.ndarray, backend: BackendRow, asin_column: int, asin_operand: np.ndarray
+) -> None:
+    tolerance = _transcendental_tolerance(backend)
+    allowed = tolerance["atol"] + tolerance["rtol"] * np.abs(expected)
+    if backend.name not in ("CPU", "CUDA"):
+        allowed[:, asin_column] = np.maximum(allowed[:, asin_column], _glsl_asin_bound(asin_operand))
+    np.testing.assert_array_less(np.abs(actual - expected), allowed)
+
+
 class MathIntrinsicKernelTests(unittest.TestCase):
     @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
     def test_rounding_and_classification_match_numpy(self, backend: BackendRow) -> None:
@@ -144,17 +172,18 @@ class MathIntrinsicKernelTests(unittest.TestCase):
         output = vd.storage.zeros(dtype=vd.f32, shape=(values.size, 5))
         transcendentals(output, vd.storage.from_numpy(values), grid=(values.size // 4, 1, 1))
         wide = values.astype(np.float64)
+        clamped = np.clip(wide, -1.0, 1.0)
         expected = np.stack(
             (
                 np.tan(wide),
-                np.arcsin(np.clip(wide, -1.0, 1.0)),
+                np.arcsin(clamped),
                 np.arctan(wide * 4.0),
                 np.tanh(wide * 16.0),
                 1.0 / np.sqrt(np.abs(wide) + 0.25),
             ),
             axis=1,
         )
-        np.testing.assert_allclose(output.to_numpy(), expected, **_transcendental_tolerance(backend))
+        _assert_transcendentals_match(output.to_numpy(), expected, backend, 1, clamped)
 
     @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
     def test_vector_operands_apply_elementwise(self, backend: BackendRow) -> None:
@@ -294,7 +323,9 @@ class _MathIntrinsicFragmentCases:
         expected = np.stack(
             (np.tan(a), np.arcsin(b), np.arctan(c), np.tanh(d) + 1.0 / np.sqrt(np.abs(c) + 1.0)), axis=1
         )
-        np.testing.assert_allclose(_draw_columns(transcendental_fragment, rows), expected, rtol=1e-4, atol=2e-5)
+        _assert_transcendentals_match(
+            _draw_columns(transcendental_fragment, rows), expected, backend_row(self.arch), 1, b
+        )
 
 
 class OpenGLMathIntrinsicFragmentTests(_MathIntrinsicFragmentCases, unittest.TestCase):

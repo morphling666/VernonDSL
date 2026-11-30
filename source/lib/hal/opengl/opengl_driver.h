@@ -289,6 +289,8 @@ struct Driver {
     void(VERNON_GL_CALL *generateMipmap)(Enum){};
     void(VERNON_GL_CALL *pixelStorei)(Enum, Int){};
     void(VERNON_GL_CALL *readPixels)(Int, Int, Size, Size, Enum, Enum, void *){};
+    // Called only on desktop OpenGL, which alone clamps the colors glReadPixels returns.
+    void(VERNON_GL_CALL *clampColor)(Enum, Enum){};
     void(VERNON_GL_CALL *genSamplers)(Size, Uint *){};
     void(VERNON_GL_CALL *deleteSamplers)(Size, const Uint *){};
     void(VERNON_GL_CALL *samplerParameteri)(Uint, Enum, Int){};

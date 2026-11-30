@@ -190,6 +190,7 @@ bool loadDriver(const VernonOpenGLContextCallbacks &callbacks, Driver &driver, s
             pointer = reinterpret_cast<std::remove_reference_t<decltype(pointer)>>(
                 callbacks.get_proc_address(callbacks.user_data, name));
         };
+        optional(driver.clampColor, "glClampColor");
         optional(driver.bindVertexBuffer, "glBindVertexBuffer");
         optional(driver.vertexAttribFormat, "glVertexAttribFormat");
         optional(driver.vertexAttribIFormat, "glVertexAttribIFormat");

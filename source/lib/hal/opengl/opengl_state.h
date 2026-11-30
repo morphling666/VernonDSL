@@ -173,6 +173,8 @@ struct DeviceState {
 private:
     // A new framebuffer, bound, that reads `image` at `attachment`; zero, deleted, when it is incomplete.
     Uint readFramebuffer(const Image &image, Enum target, Int mipLevel, Int layer, Enum attachment);
+    // Sets the pixel-pack state under which glReadPixels returns the texels as stored.
+    void preparePixelPack();
     Uint depthStencilCopyProgram(Enum target, DepthStencilAspect aspect, std::string &error);
     Size debugLabelLength(std::string_view label) const;
     // A deletion on a thread other than the context's would have to make the context current there, which fails

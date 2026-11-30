@@ -17,6 +17,10 @@ include_guard(GLOBAL)
 # INTERFACE library <name>. Linking <name> orders the consumer after the cook; for a CPU Program it also links the
 # cooked objects, which register their entries from static constructors.
 #
+# The cooked CPU objects call the Runtime's static entry registry. A consumer whose own code never calls the Runtime,
+# such as a module that only contributes Programs, sets its VERNON_PROGRAM_RUNTIME property to the Runtime target it
+# links (Vernon::Runtime): the objects then link before that Runtime, so an --as-needed linker keeps it.
+#
 # The cook re-runs when a Python source it imported or compiled changes, which the cooker reports in a depfile, or when
 # a file in DEPENDS changes. List there the data files the declaration reads. AFTER cooks once the named assets have:
 # cooks of one declaration for several targets compile the same frontend requests, and a later cook loads them from the
@@ -232,7 +236,8 @@ function(vernon_add_program_asset name)
             message(FATAL_ERROR "Linking CPU Program ${name} requires CMake 3.24 for the WHOLE_ARCHIVE link feature")
         endif()
         # Nothing references the objects' registration constructors, so a plain archive link would drop every member.
-        target_link_libraries(${name} INTERFACE "$<LINK_LIBRARY:WHOLE_ARCHIVE,${archive}>")
+        target_link_libraries(${name} INTERFACE "$<LINK_LIBRARY:WHOLE_ARCHIVE,${archive}>"
+                                                "$<TARGET_PROPERTY:VERNON_PROGRAM_RUNTIME>")
         _vernon_host_include_dir("${python}" "${environment}" host_include_dir)
         file(MAKE_DIRECTORY "${output_directory}")
         target_include_directories(${name} INTERFACE "${output_directory}" "${host_include_dir}")

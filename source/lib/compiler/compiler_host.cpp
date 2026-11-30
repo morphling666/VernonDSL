@@ -77,6 +77,8 @@ bool compileHostObject(llvm::StringRef ir, llvm::StringRef triple, llvm::StringR
         return false;
     }
     llvm::TargetOptions options;
+    // ELF otherwise places the registration constructors in the legacy .ctors section.
+    options.UseInitArray = true;
     std::unique_ptr<llvm::TargetMachine> machine(
         target->createTargetMachine(parsedTriple, cpu, features, options, llvm::Reloc::PIC_));
     if (!machine) {

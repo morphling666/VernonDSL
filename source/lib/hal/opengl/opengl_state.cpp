@@ -598,6 +598,17 @@ std::pair<Enum, Enum> DeviceState::implementationColorReadPair(const Image &imag
     return {static_cast<Enum>(format), static_cast<Enum>(type)};
 }
 
+void DeviceState::preparePixelPack() {
+    constexpr Enum packAlignment = 0x0D05;
+    driver.pixelStorei(packAlignment, 1);
+    // Desktop OpenGL clamps fixed-point colors to [0, 1] by default, which loses every negative snorm component.
+    if (!embeddedProfile && driver.clampColor) {
+        constexpr Enum clampReadColor = 0x891C;
+        constexpr Enum noClamping = 0;
+        driver.clampColor(clampReadColor, noClamping);
+    }
+}
+
 bool DeviceState::downloadImage2D(const Image &image, Enum target, Int mipLevel, Int layer, Int x, Int y, Size width,
                                   Size height, Enum externalFormat, Enum type, void *destination, std::string &error) {
     if (!image.name || !destination)
@@ -612,8 +623,7 @@ bool DeviceState::downloadImage2D(const Image &image, Enum target, Int mipLevel,
         error = "OpenGL image is not readable as an attachment";
         return false;
     }
-    constexpr Enum packAlignment = 0x0D05;
-    driver.pixelStorei(packAlignment, 1);
+    preparePixelPack();
     driver.readPixels(x, y, width, height, externalFormat, type, destination);
     driver.deleteFramebuffers(1, &framebuffer);
     return true;
@@ -632,8 +642,7 @@ bool DeviceState::downloadImage3D(const Image &image, Int mipLevel, Int x, Int y
         return false;
     }
     driver.bindFramebuffer(kFramebuffer, framebuffer);
-    constexpr Enum packAlignment = 0x0D05;
-    driver.pixelStorei(packAlignment, 1);
+    preparePixelPack();
     auto *output = static_cast<unsigned char *>(destination);
     for (Int layer = 0; layer < depth; ++layer) {
         driver.framebufferTextureLayer(kFramebuffer, kColorAttachment0, image.name, mipLevel, z + layer);

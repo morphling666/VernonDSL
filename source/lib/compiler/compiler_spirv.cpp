@@ -544,8 +544,10 @@ bool compileSpirv(PreparedModule &prepared, const TargetProfile &profile, std::v
         passManager.addNestedPass<mlir::spirv::ModuleOp>(std::make_unique<ForwardCompositeMembersPass>());
         if (target == VERNON_TARGET_DIRECTX)
             passManager.addNestedPass<mlir::spirv::ModuleOp>(std::make_unique<StoreEscapingCompositesPass>());
-        if (target == VERNON_TARGET_OPENGL || target == VERNON_TARGET_OPENGL_ES)
+        if (target == VERNON_TARGET_OPENGL || target == VERNON_TARGET_OPENGL_ES) {
             passManager.addNestedPass<mlir::spirv::ModuleOp>(std::make_unique<SplitNarrowingTruncationsPass>());
+            passManager.addNestedPass<mlir::spirv::ModuleOp>(mlir::vernon::createVernonExpandSpirvAsinPass());
+        }
         passManager.addNestedPass<mlir::spirv::ModuleOp>(mlir::spirv::createSPIRVLowerABIAttributesPass());
         passManager.addNestedPass<mlir::spirv::ModuleOp>(mlir::vernon::createVernonDecorateNonWritableStoragePass());
         passManager.addNestedPass<mlir::spirv::ModuleOp>(std::make_unique<AttachSpirvTargetPass>(requireF32AtomicAdd));

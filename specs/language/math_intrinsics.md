@@ -87,6 +87,10 @@ element.
   its shader conversion maps all of them. The shader conversion also lowers
   the `ord` and `uno` comparisons, which `sign` emits, through `OpIsNan`,
   since `OpOrdered` and `OpUnordered` need the Kernel capability too.
+  For OpenGL and OpenGL ES, `Asin` is expanded to
+  `atan2(x, sqrt((1 - x) * (1 + x)))`, the formula Vulkan derives its
+  precision from: GLSL leaves the precision of `asin` undefined, and
+  Mesa's GLSL `asin` is a polynomial whose absolute error reaches `3.9e-4`.
 - **Host code** calls the LLVM intrinsics (`tan`, `ceil`, `rint`,
   `trunc`, `fma`, ...) or libm (`asinf`, `atanf`, `tanhf`), and expands
   `sign`, `rsqrt`, `isnan` and `isfinite` into compares and selects.
@@ -97,7 +101,7 @@ element.
   `atan`, `tanh`) have the driver's GLSL.std.450 precision, as `sin` does.
   The Vulkan specification bounds `sin` and `cos` to an absolute error of
   `2^-11` in [-π, π] and derives the precision of the others from the
-  formulas that define them. Kernels that need libm accuracy run on the CPU
-  or CUDA.
+  formulas that define them: `asin` inherits the 4096 ULP of `atan2`.
+  Kernels that need libm accuracy run on the CPU or CUDA.
 - `isinf`, `exp2`, `log2`, `fract`, `mix`, `step` and `smoothstep` remain
   absent; [`../../docs/kernel_limitations.md`](../../docs/kernel_limitations.md) lists them.

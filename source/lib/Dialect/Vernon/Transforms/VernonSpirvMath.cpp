@@ -1,8 +1,10 @@
 #include "VernonSpirvMath.h"
 
 #include "mlir/Dialect/SPIRV/IR/SPIRVOps.h"
+#include "mlir/Dialect/Vernon/Transforms/VernonToSpirv.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "llvm/ADT/APInt.h"
+#include "llvm/ADT/SmallVector.h"
 
 namespace mlir::vernon {
 
@@ -132,5 +134,39 @@ Value lowerIsFiniteToSpirv(Location location, Value value, OpBuilder &builder) {
                                                spirv::IsInfOp::create(builder, location, value));
     return spirv::LogicalNotOp::create(builder, location, special);
 }
+
+namespace {
+
+struct ExpandSpirvAsinPass : public PassWrapper<ExpandSpirvAsinPass, OperationPass<spirv::ModuleOp>> {
+    MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ExpandSpirvAsinPass)
+
+    void runOnOperation() override {
+        SmallVector<spirv::GLAsinOp> asins;
+        getOperation().walk([&](spirv::GLAsinOp asin) { asins.push_back(asin); });
+        for (spirv::GLAsinOp asin : asins) {
+            OpBuilder builder(asin);
+            const Location location = asin.getLoc();
+            const Type type = asin->getResult(0).getType();
+            const Value x = asin->getOperand(0);
+            // (1 - x) * (1 + x) rather than 1 - x * x: 1 - x is exact for |x| in [0.5, 1], where 1 - x * x cancels.
+            const Value one = spirv::ConstantOp::getOne(type, location, builder);
+            const Value radicand =
+                spirv::FMulOp::create(builder, location, spirv::FSubOp::create(builder, location, one, x),
+                                      spirv::FAddOp::create(builder, location, one, x));
+            const Value root = spirv::GLSqrtOp::create(builder, location, type, radicand);
+            FailureOr<Value> angle = lowerAtan2ToSpirv(location, type, x, root, builder);
+            if (failed(angle)) {
+                asin.emitError("cannot expand GLSL.std.450 Asin of this type");
+                return signalPassFailure();
+            }
+            asin->replaceAllUsesWith(ValueRange{*angle});
+            asin->erase();
+        }
+    }
+};
+
+} // namespace
+
+std::unique_ptr<Pass> createVernonExpandSpirvAsinPass() { return std::make_unique<ExpandSpirvAsinPass>(); }
 
 } // namespace mlir::vernon

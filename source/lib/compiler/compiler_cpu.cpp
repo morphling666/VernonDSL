@@ -552,6 +552,8 @@ CpuCompileResult compileCpu(PreparedModule &prepared, const CpuCodegenOptions &o
         features = features.empty() ? hostFeatures : hostFeatures + "," + features;
     }
     llvm::TargetOptions targetOptions;
+    // ELF otherwise places the registration constructors in the legacy .ctors section.
+    targetOptions.UseInitArray = true;
     std::unique_ptr<llvm::TargetMachine> objectTargetMachine(
         target->createTargetMachine(parsedTriple, processor, features, targetOptions, llvm::Reloc::PIC_));
     if (!objectTargetMachine) {

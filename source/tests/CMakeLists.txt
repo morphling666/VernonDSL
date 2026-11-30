@@ -119,9 +119,8 @@ function(
     set_target_properties(${target} PROPERTIES OUTPUT_NAME "${module}")
     target_compile_definitions(${target} PRIVATE VERNON_AUTODIFF_FIXTURE_MODULE=${module})
     target_include_directories(${target} PRIVATE "${VERNON_REPOSITORY_ROOT}/source/include")
-    # GNU linkers process static archives from left to right and may discard shared libraries under --as-needed before
-    # an archive introduces a use.
-    target_link_libraries(${target} PRIVATE ${fixture_target} Vernon::Runtime)
+    set_target_properties(${target} PROPERTIES VERNON_PROGRAM_RUNTIME Vernon::Runtime)
+    target_link_libraries(${target} PRIVATE ${fixture_target})
     vernon_stage_target_files(${target} VernonRuntime)
 endfunction()
 
