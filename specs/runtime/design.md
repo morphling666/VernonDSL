@@ -593,7 +593,10 @@ are `NonWritable` blocks too.
 
 The Metal HAL device (`source/lib/hal/metal`, Objective-C++ under ARC) needs
 macOS 12 or iOS 15 and Tier 2 argument buffers, and compiles the cooked MSL 2.4
-with fast math off, so floating-point results match the SPIR-V targets.
+with fast math off, so floating-point results match the SPIR-V targets. A
+Tier 1 device, such as the iOS simulator's, is rejected with
+`VERNON_HAL_UNSUPPORTED`; the iOS smoke host (`VERNON_BUILD_IOS_METAL_SMOKE_HOST`)
+checks that rejection there and runs its full smoke only on Tier 2 devices.
 
 - Bindings: set g is one argument buffer at `[[buffer(g)]]`, encoded per
   binding slot through the function's own argument encoder
