@@ -22,7 +22,8 @@ retained through aliases, adapters, or a second execution path.
 Beginning with 0.1.2, published patch releases preserve their documented Python
 API and public C ABI. Wheels are supported only on their tagged Python,
 operating-system, and architecture combination. The release matrix targets
-CPython 3.11–3.14 on Windows x64, Linux x64, and macOS arm64. VernonDSL is
+CPython 3.11–3.14 on Windows x64, Linux x86_64 and aarch64 (manylinux2014),
+and macOS arm64. VernonDSL is
 wheel-only: no source distribution, Intel macOS wheel, PyPy wheel, or 32-bit
 wheel is published.
 

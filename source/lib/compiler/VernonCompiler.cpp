@@ -2,12 +2,16 @@
 #include "compiler_dispatch.h"
 #include "compiler_frontend.h"
 #include "compiler_internal.h"
+#include "compiler_json.h"
 #include "compiler_program_aggregation.h"
+#include "compiler_program_capture.h"
 #include "compiler_program_finalization.h"
 #include "compiler_program_implementation.h"
 #include "compiler_program_stage.h"
 #include "compiler_program_storage.h"
 #include "compiler_python_bridge.h"
+#include "mlir/Dialect/Vernon/Transforms/VernonGraphicsBindings.h"
+#include "mlir/IR/BuiltinOps.h"
 
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
@@ -19,6 +23,8 @@
 #include <map>
 #include <memory>
 #include <new>
+#include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -60,15 +66,119 @@ std::unique_ptr<VernonCompileResult> validate(VernonCompilerContext *context, co
     return result;
 }
 
+llvm::json::Value graphicsBindingLayoutJson(const mlir::vernon::GraphicsBindingLayout &layout) {
+    llvm::json::Array rows;
+    for (const auto &[request, assignment] : layout.assignments) {
+        llvm::json::Array values;
+        for (uint32_t binding : assignment.bindings)
+            values.emplace_back(static_cast<int64_t>(binding));
+        rows.emplace_back(llvm::json::Object{
+            {"entry", request.entry},
+            {"argument", request.argument ? llvm::json::Value(static_cast<int64_t>(*request.argument))
+                                          : llvm::json::Value(nullptr)},
+            {"kind", request.kind},
+            {"source_name", request.sourceName},
+            {"set", static_cast<int64_t>(assignment.set)},
+            {"bindings", std::move(values)},
+        });
+    }
+    return llvm::json::Object{{"assignments", std::move(rows)}};
+}
+
+std::optional<mlir::vernon::GraphicsBindingLayout> parseGraphicsBindingLayout(llvm::StringRef text) {
+    llvm::Expected<llvm::json::Value> parsed = llvm::json::parse(text);
+    if (!parsed) {
+        llvm::consumeError(parsed.takeError());
+        return std::nullopt;
+    }
+    const llvm::json::Object *root = parsed->getAsObject();
+    const llvm::json::Array *rows = root ? root->getArray("assignments") : nullptr;
+    if (!rows)
+        return std::nullopt;
+    mlir::vernon::GraphicsBindingLayout layout;
+    for (const llvm::json::Value &rowValue : *rows) {
+        const llvm::json::Object *row = rowValue.getAsObject();
+        std::optional<llvm::StringRef> entry = row ? row->getString("entry") : std::nullopt;
+        const llvm::json::Value *argument = row ? row->get("argument") : nullptr;
+        const llvm::json::Array *bindings = row ? row->getArray("bindings") : nullptr;
+        const std::optional<int64_t> set = row ? row->getInteger("set") : std::nullopt;
+        if (!entry || !argument || !bindings || !set || *set < 0 ||
+            *set >= int64_t{mlir::vernon::kGraphicsDescriptorSetLimit})
+            return std::nullopt;
+        mlir::vernon::GraphicsBindingRequest request;
+        request.entry = entry->str();
+        if (argument->getAsNull()) {
+            request.argument = std::nullopt;
+        } else if (std::optional<int64_t> index = argument->getAsInteger(); index && *index >= 0) {
+            request.argument = static_cast<unsigned>(*index);
+        } else {
+            return std::nullopt;
+        }
+        mlir::vernon::GraphicsBindingAssignment assignment{static_cast<uint32_t>(*set), {}};
+        for (const llvm::json::Value &binding : *bindings) {
+            std::optional<int64_t> value = binding.getAsInteger();
+            if (!value || *value < 0 || *value > std::numeric_limits<int32_t>::max())
+                return std::nullopt;
+            assignment.bindings.push_back(static_cast<uint32_t>(*value));
+        }
+        layout.assignments.emplace_back(std::move(request), std::move(assignment));
+    }
+    return layout;
+}
+
 } // namespace
 
 extern "C" {
+
+VernonCompileResult *vernonCompilerLinkGraphicsBindings(VernonCompilerContext *context, const VernonStringView *modules,
+                                                        size_t moduleCount) {
+    auto result = std::make_unique<VernonCompileResult>();
+    if (!context || (!modules && moduleCount != 0)) {
+        result->status = VERNON_STATUS_INVALID_ARGUMENT;
+        result->diagnostics = "context and graphics modules must be valid";
+        return result.release();
+    }
+    std::vector<mlir::vernon::GraphicsBindingRequests> requests;
+    for (size_t index = 0; index < moduleCount; ++index) {
+        vernon::compiler::PreparedModulePtr prepared;
+        auto validated = validate(context, modules[index].data, modules[index].size, &prepared);
+        if (validated->status != VERNON_STATUS_OK) {
+            validated->artifacts.clear();
+            validated->reflection.clear();
+            return validated.release();
+        }
+        std::string diagnostics;
+        mlir::FailureOr<mlir::vernon::GraphicsBindingRequests> collected =
+            vernon::compiler::collectPreparedGraphicsBindingRequests(*prepared, diagnostics);
+        if (mlir::failed(collected)) {
+            result->status = VERNON_STATUS_VERIFICATION_ERROR;
+            result->diagnostics = std::move(diagnostics);
+            return result.release();
+        }
+        requests.push_back(std::move(*collected));
+    }
+    std::string error;
+    mlir::FailureOr<std::vector<mlir::vernon::GraphicsBindingLayout>> layouts =
+        mlir::vernon::linkGraphicsBindings(requests, error);
+    if (mlir::failed(layouts)) {
+        result->status = VERNON_STATUS_VERIFICATION_ERROR;
+        result->diagnostics = std::move(error);
+        return result.release();
+    }
+    llvm::json::Array rows;
+    for (const mlir::vernon::GraphicsBindingLayout &layout : *layouts)
+        rows.push_back(graphicsBindingLayoutJson(layout));
+    llvm::raw_string_ostream stream(result->reflection);
+    stream << llvm::json::Value(llvm::json::Object{{"layouts", std::move(rows)}});
+    result->status = VERNON_STATUS_OK;
+    return result.release();
+}
 
 VernonStatus vernonCompilerRegisterCpuRuntimeHelpers(VernonCompilerContext *context,
                                                      const VernonCpuRuntimeHelpers *helpers) {
     if (!context || !helpers || helpers->struct_size != sizeof(VernonCpuRuntimeHelpers) ||
         !helpers->workgroup_address || !helpers->lane_address || !helpers->workgroup_barrier ||
-        !helpers->workgroup_is_leader)
+        !helpers->workgroup_lane)
         return VERNON_STATUS_INVALID_ARGUMENT;
     context->cpuRuntimeHelpers = *helpers;
     return VERNON_STATUS_OK;
@@ -145,9 +255,43 @@ VernonCompileResult *vernonCompilerCompileMlirWithOptions(VernonCompilerContext 
         result->artifacts.clear();
         return result.release();
     }
+    if (const VernonStringView layout = vernon::compiler::graphicsBindingLayout(*options); layout.size != 0) {
+        std::optional<mlir::vernon::GraphicsBindingLayout> parsed =
+            layout.data ? parseGraphicsBindingLayout(llvm::StringRef(layout.data, layout.size)) : std::nullopt;
+        if (!parsed) {
+            result->status = VERNON_STATUS_INVALID_ARGUMENT;
+            result->diagnostics = "graphics binding layout is not a layout from vernonCompilerLinkGraphicsBindings";
+            result->artifacts.clear();
+            return result.release();
+        }
+        mlir::vernon::attachGraphicsBindingLayout(prepared->logicalModule(), *parsed);
+    }
     result->status =
         vernon::compiler::compileTarget(*prepared, parsedOptions, result->artifacts, result->reflection,
                                         result->diagnostics, &context->cpuRuntimeHelpers, result->cpuExecution);
+    return result.release();
+}
+
+VernonCompileResult *vernonCompilerLoadCompiled(VernonCompilerContext *context, VernonTarget target,
+                                                VernonStringView reflection, const VernonStringView *artifactNames,
+                                                const VernonStringView *artifactData, size_t artifactCount) {
+    auto result = std::make_unique<VernonCompileResult>();
+    if (!context || (!reflection.data && reflection.size != 0) ||
+        ((!artifactNames || !artifactData) && artifactCount != 0)) {
+        result->status = VERNON_STATUS_INVALID_ARGUMENT;
+        result->diagnostics = "context, reflection and artifacts must be valid";
+        return result.release();
+    }
+    result->reflection = stringOf(reflection);
+    for (size_t index = 0; index < artifactCount; ++index)
+        result->artifacts.push_back({stringOf(artifactNames[index]), stringOf(artifactData[index])});
+    result->status =
+        vernon::compiler::loadCompiledTarget(target, result->artifacts, result->reflection, result->diagnostics,
+                                             &context->cpuRuntimeHelpers, result->cpuExecution);
+    if (result->status != VERNON_STATUS_OK) {
+        result->artifacts.clear();
+        result->reflection.clear();
+    }
     return result.release();
 }
 
@@ -183,6 +327,10 @@ VernonCompileResult *vernonCompilerFinalizeProgramWithShapes(VernonCompilerConte
         result->diagnostics = "Program plan has no kernel requests or executable values";
         return result.release();
     }
+    if (!vernon::compiler::validateProgramValueIds(*values, result->diagnostics)) {
+        result->status = VERNON_STATUS_INVALID_ARGUMENT;
+        return result.release();
+    }
     std::map<std::string, llvm::json::Object *> requestById;
     for (llvm::json::Value &requestValue : *requests) {
         llvm::json::Object *request = requestValue.getAsObject();
@@ -194,16 +342,14 @@ VernonCompileResult *vernonCompilerFinalizeProgramWithShapes(VernonCompilerConte
         }
     }
     const auto valueById = [&](int64_t id) -> llvm::json::Object * {
-        for (llvm::json::Value &value : *values)
-            if (llvm::json::Object *object = value.getAsObject())
-                if (object->getInteger("id") == id)
-                    return object;
-        return nullptr;
+        return vernon::compiler::programValueById(*values, id) ? (*values)[static_cast<size_t>(id)].getAsObject()
+                                                               : nullptr;
     };
     llvm::json::Object canonicalProgram;
     llvm::json::Object stageContracts;
     std::vector<vernon::compiler::CanonicalProgramStage> canonicalStages;
     std::map<std::string, size_t> canonicalStageByRequest;
+    std::set<std::string> normalizedGraphs;
     for (size_t index = 0; index < kernelCount; ++index) {
         const VernonCompiledKernel &kernel = kernels[index];
         const std::string requestId = stringOf(kernel.request_id);
@@ -246,10 +392,13 @@ VernonCompileResult *vernonCompilerFinalizeProgramWithShapes(VernonCompilerConte
             result->diagnostics = "compiled kernel entry or stage does not match Program request '" + requestId + "'";
             return result.release();
         }
-        if (expectedStage == "compute" &&
-            !vernon::compiler::normalizeProgramImplementationAbi(*execution, *request, *entry, result->diagnostics)) {
-            result->status = VERNON_STATUS_VERIFICATION_ERROR;
-            return result.release();
+        if (expectedStage == "compute") {
+            if (!vernon::compiler::normalizeProgramImplementationAbi(*execution, *request, *entry,
+                                                                     result->diagnostics)) {
+                result->status = VERNON_STATUS_VERIFICATION_ERROR;
+                return result.release();
+            }
+            normalizedGraphs.insert(request->getString("graph").value_or("").str());
         }
         for (size_t factIndex = 0; factIndex < shapeFactCount; ++factIndex) {
             const VernonProgramShapeFact &fact = shapeFacts[factIndex];
@@ -427,9 +576,8 @@ VernonCompileResult *vernonCompilerFinalizeProgramWithShapes(VernonCompilerConte
                         if (llvm::json::Array *dtypes = parameterRow->getArray("vernon.abi_leaf_dtypes");
                             dtypes && *physicalLeaf >= 0 && static_cast<size_t>(*physicalLeaf) < dtypes->size())
                             physicalDtype = (*dtypes)[static_cast<size_t>(*physicalLeaf)].getAsString();
-                    const bool shapeMatches = vernon::compiler::compatibleProgramBindingShape(
-                        role.value_or(""), parameterRow->getString("vernon.autodiff_carrier").value_or(""),
-                        &logicalShape, &physicalShape);
+                    const bool shapeMatches =
+                        vernon::compiler::programAbiShapesCompatible(&logicalShape, &physicalShape);
                     if (!logical || logical->getString("dtype") != physicalDtype || !shapeMatches) {
                         const auto shapeText = [](const llvm::json::Array &shape) {
                             std::string text = "[";
@@ -464,7 +612,7 @@ VernonCompileResult *vernonCompilerFinalizeProgramWithShapes(VernonCompilerConte
                                 expectedDtype = leaf->getString("dtype");
                 llvm::json::Array aggregateExpectedShape;
                 if (expectedStage == "compute" && (!expectedShape || expectedShape->empty()) &&
-                    !value->getInteger("storage"))
+                    !value->getInteger("storage") && !value->getString("type").value_or("").starts_with("tensor_view<"))
                     if (llvm::json::Object *layout = value->getObject("value_layout"))
                         if (llvm::json::Array *leaves = layout->getArray("leaves"); leaves && leaves->size() == 1)
                             if (llvm::json::Object *leaf = (*leaves)[0].getAsObject())
@@ -530,14 +678,8 @@ VernonCompileResult *vernonCompilerFinalizeProgramWithShapes(VernonCompilerConte
                 const bool compiledCanonicalValue =
                     parameterRow->getObject("value_layout") != nullptr && !projectedLeafIndex;
                 const vernon::compiler::ProgramEndpointExpectation expectation{
-                    expectedDtype,
-                    expectedShape,
-                    actualShape,
-                    expectedLayout,
-                    role.value_or(""),
-                    parameterRow->getString("vernon.autodiff_carrier").value_or(""),
-                    false,
-                    compiledCanonicalValue,
+                    expectedDtype, expectedShape,          actualShape, expectedLayout, role.value_or(""),
+                    false,         compiledCanonicalValue,
                 };
                 std::string abiError;
                 if (!vernon::compiler::verifyProgramEndpointAbi(expectation, *parameterRow, abiError)) {
@@ -570,6 +712,10 @@ VernonCompileResult *vernonCompilerFinalizeProgramWithShapes(VernonCompilerConte
             }
         }
     }
+    for (const std::string &graph : normalizedGraphs)
+        vernon::compiler::rebuildProgramDependencies(*execution, graph);
+    if (!normalizedGraphs.empty())
+        vernon::compiler::rebuildProgramCaptures(*execution);
     if (canonicalStageByRequest.size() != requestById.size()) {
         result->status = VERNON_STATUS_INVALID_ARGUMENT;
         result->diagnostics = "compiled kernels do not exactly cover Program kernel requests";
@@ -638,6 +784,14 @@ VernonCpuEntryPoint vernonCompileResultGetCpuEntry(const VernonCompileResult *re
         return nullptr;
     const std::string_view name(entryName ? entryName : "", entryNameSize);
     return vernon::compiler::findCompiledCpuEntry(result->cpuExecution.get(), name);
+}
+
+VernonCpuChunkEntryPoint vernonCompileResultGetCpuChunkEntry(const VernonCompileResult *result, const char *entryName,
+                                                             size_t entryNameSize) {
+    if (!result || result->status != VERNON_STATUS_OK || (!entryName && entryNameSize != 0))
+        return nullptr;
+    const std::string_view name(entryName ? entryName : "", entryNameSize);
+    return vernon::compiler::findCompiledCpuChunkEntry(result->cpuExecution.get(), name);
 }
 
 } // extern "C"

@@ -14,6 +14,7 @@
 #include "llvm/Support/Error.h"
 #include "llvm/TargetParser/Triple.h"
 #include "llvm/Transforms/Utils/Cloning.h"
+#include "llvm/Transforms/Utils/ModuleUtils.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -154,6 +155,8 @@ llvm::Expected<llvm::Function *> createPhaseCoroutine(llvm::Module &module, llvm
         returnInstruction->eraseFromParent();
     }
 
+    // The frame lives in the lane's arena and owns nothing else, so a workgroup that fails mid-phase abandons its
+    // suspended lanes without destroying them. A frame allocated or holding memory of its own would leak there.
     builder.SetInsertPoint(cleanup);
     llvm::Function *coroFree = llvm::Intrinsic::getOrInsertDeclaration(&module, llvm::Intrinsic::coro_free);
     builder.CreateCall(coroFree, {id, handle});
@@ -250,8 +253,11 @@ llvm::Error emitCpuAbiWrapper(llvm::Module &module, const CpuAbiWrapperMetadata 
     llvm::IntegerType *sizeType = llvm::IntegerType::get(context, pointerBits);
     auto *invocationType = llvm::StructType::get(context, {pointerType, sizeType, pointerType, sizeType, pointerType});
     auto wrapperType = llvm::FunctionType::get(llvm::Type::getInt32Ty(context), {pointerType}, false);
-    llvm::Function *laneWrapper = llvm::Function::Create(wrapperType, llvm::GlobalValue::InternalLinkage,
-                                                         metadata.exportedWrapperSymbol + ".lane", module);
+    llvm::Function *laneWrapper =
+        llvm::Function::Create(metadata.requiresPhases ? llvm::FunctionType::get(llvm::Type::getInt32Ty(context),
+                                                                                 {pointerType, pointerType}, false)
+                                                       : wrapperType,
+                               llvm::GlobalValue::InternalLinkage, metadata.exportedWrapperSymbol + ".lane", module);
     laneWrapper->addFnAttr(llvm::Attribute::AlwaysInline);
     llvm::BasicBlock *entryBlock = llvm::BasicBlock::Create(context, "entry", laneWrapper);
     llvm::BasicBlock *sizeBlock = llvm::BasicBlock::Create(context, "check_sizes", laneWrapper);
@@ -331,6 +337,11 @@ llvm::Error emitCpuAbiWrapper(llvm::Module &module, const CpuAbiWrapperMetadata 
         llvm::Value *rawPointer = builder.CreateIntToPtr(rawPointerBits, pointerType, "buffer");
         for (size_t leafIndex = 0; leafIndex < packing.tensorLeafElementSizes.size(); ++leafIndex) {
             llvm::Type *allocatedType = function->getArg(loweredIndex++)->getType();
+            // Every dispatch path rejects a written view that overlaps another argument (the language contract's
+            // writable-overlap rule), so a view's accesses never meet another's writes. The leaves of one view share a
+            // base, so only a single-leaf view is marked.
+            if (packing.tensorLeafElementSizes.size() == 1)
+                function->addParamAttr(static_cast<unsigned>(loweredIndex), llvm::Attribute::NoAlias);
             llvm::Type *alignedType = function->getArg(loweredIndex++)->getType();
             llvm::Type *offsetType = function->getArg(loweredIndex++)->getType();
             llvm::Type *sizeType = function->getArg(loweredIndex++)->getType();
@@ -350,73 +361,34 @@ llvm::Error emitCpuAbiWrapper(llvm::Module &module, const CpuAbiWrapperMetadata 
     argumentsToCall.push_back(textures);
     if (metadata.requiresPhases) {
         argumentsToCall.push_back(results);
-        llvm::FunctionCallee laneAddress = module.getOrInsertFunction(
-            VERNON_CPU_LANE_ADDRESS_SYMBOL,
-            llvm::FunctionType::get(
-                builder.getInt64Ty(),
-                {builder.getInt64Ty(), builder.getInt64Ty(), builder.getInt64Ty(), builder.getInt64Ty()}, false));
-        llvm::Value *slotInteger =
-            builder.CreateCall(laneAddress, {builder.getInt64(VERNON_CPU_LANE_COROUTINE_HANDLE_SITE),
-                                             builder.getInt64(module.getDataLayout().getPointerSize()),
-                                             builder.getInt64(module.getDataLayout().getPointerABIAlignment(0).value()),
-                                             builder.getInt64(0)});
-        llvm::BasicBlock *slotReady = llvm::BasicBlock::Create(context, "phase.slot.ready", laneWrapper);
-        llvm::BasicBlock *slotFailed = llvm::BasicBlock::Create(context, "phase.slot.failed", laneWrapper);
-        builder.CreateCondBr(builder.CreateICmpNE(slotInteger, builder.getInt64(0)), slotReady, slotFailed);
-        builder.SetInsertPoint(slotFailed);
-        builder.CreateRet(builder.getInt32(VERNON_STATUS_INTERNAL_ERROR));
-        builder.SetInsertPoint(slotReady);
-        llvm::Value *slot = builder.CreateIntToPtr(slotInteger, pointerType);
-        llvm::LoadInst *existingHandle = builder.CreateLoad(pointerType, slot, "coro.handle");
-        existingHandle->setAlignment(module.getDataLayout().getPointerABIAlignment(0));
-
-        llvm::BasicBlock *create = llvm::BasicBlock::Create(context, "phase.create", laneWrapper);
-        llvm::BasicBlock *resume = llvm::BasicBlock::Create(context, "phase.resume", laneWrapper);
-        llvm::BasicBlock *joined = llvm::BasicBlock::Create(context, "phase.join", laneWrapper);
         llvm::BasicBlock *createReady = llvm::BasicBlock::Create(context, "phase.create.ready", laneWrapper);
         llvm::BasicBlock *createFailed = llvm::BasicBlock::Create(context, "phase.create.failed", laneWrapper);
         llvm::BasicBlock *completed = llvm::BasicBlock::Create(context, "phase.complete", laneWrapper);
         llvm::BasicBlock *yielded = llvm::BasicBlock::Create(context, "phase.yield", laneWrapper);
-        builder.CreateCondBr(builder.CreateICmpEQ(existingHandle, llvm::ConstantPointerNull::get(
-                                                                      llvm::cast<llvm::PointerType>(pointerType))),
-                             create, resume);
-
-        builder.SetInsertPoint(create);
         llvm::Value *createdHandle = builder.CreateCall(function, argumentsToCall, "coro.created");
-        builder.CreateCondBr(builder.CreateICmpNE(createdHandle, llvm::ConstantPointerNull::get(
-                                                                     llvm::cast<llvm::PointerType>(pointerType))),
-                             createReady, createFailed);
+        builder.CreateCondBr(builder.CreateIsNotNull(createdHandle), createReady, createFailed);
 
         builder.SetInsertPoint(createFailed);
         builder.CreateRet(builder.getInt32(VERNON_STATUS_INTERNAL_ERROR));
 
         builder.SetInsertPoint(createReady);
-        builder.CreateStore(createdHandle, slot)->setAlignment(module.getDataLayout().getPointerABIAlignment(0));
-        builder.CreateBr(joined);
-
-        builder.SetInsertPoint(resume);
-        llvm::Function *coroResume = llvm::Intrinsic::getOrInsertDeclaration(&module, llvm::Intrinsic::coro_resume);
-        builder.CreateCall(coroResume, {existingHandle});
-        builder.CreateBr(joined);
-
-        builder.SetInsertPoint(joined);
-        llvm::PHINode *handle = builder.CreatePHI(pointerType, 2, "coro.active");
-        handle->addIncoming(createdHandle, createReady);
-        handle->addIncoming(existingHandle, resume);
         llvm::Function *coroDone = llvm::Intrinsic::getOrInsertDeclaration(&module, llvm::Intrinsic::coro_done);
-        builder.CreateCondBr(builder.CreateCall(coroDone, {handle}), completed, yielded);
+        builder.CreateCondBr(builder.CreateCall(coroDone, {createdHandle}), completed, yielded);
 
         builder.SetInsertPoint(completed);
         llvm::Function *coroDestroy = llvm::Intrinsic::getOrInsertDeclaration(&module, llvm::Intrinsic::coro_destroy);
-        builder.CreateCall(coroDestroy, {handle});
-        builder.CreateStore(llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(pointerType)), slot)
-            ->setAlignment(module.getDataLayout().getPointerABIAlignment(0));
+        builder.CreateCall(coroDestroy, {createdHandle});
         builder.CreateRet(builder.getInt32(kLanePhaseComplete));
 
         builder.SetInsertPoint(yielded);
+        builder.CreateStore(createdHandle, laneWrapper->getArg(1))
+            ->setAlignment(module.getDataLayout().getPointerABIAlignment(0));
         builder.CreateRet(builder.getInt32(0));
     } else {
         llvm::CallInst *call = builder.CreateCall(function, argumentsToCall);
+        // Both range loops call the lane wrapper, so the entry has two call sites and the inliner's single-caller
+        // bonus no longer applies. The fast loop hoists and vectorizes only with the body inlined.
+        call->addFnAttr(llvm::Attribute::AlwaysInline);
         if (!metadata.resultCallLanes.empty()) {
             llvm::SmallVector<llvm::Value *> lanes;
             if (metadata.resultCallLanes.size() == 1) {
@@ -454,17 +426,34 @@ llvm::Error emitCpuAbiWrapper(llvm::Module &module, const CpuAbiWrapperMetadata 
     llvm::Type *i8 = llvm::Type::getInt8Ty(context);
     llvm::Type *i32 = llvm::Type::getInt32Ty(context);
     llvm::Type *i64 = llvm::Type::getInt64Ty(context);
-    auto *rangeType = llvm::StructType::get(
-        context, {sizeType, pointerType, sizeType, pointerType, sizeType, pointerType, llvm::ArrayType::get(i32, 3),
-                  llvm::ArrayType::get(i32, 3), llvm::ArrayType::get(i32, 3), sizeType, sizeType, sizeType, i64, i64,
-                  sizeType, i32, pointerType, pointerType, sizeType});
+    auto *rangeType = llvm::StructType::get(context, {sizeType,
+                                                      pointerType,
+                                                      sizeType,
+                                                      pointerType,
+                                                      sizeType,
+                                                      pointerType,
+                                                      llvm::ArrayType::get(i32, 3),
+                                                      llvm::ArrayType::get(i32, 3),
+                                                      llvm::ArrayType::get(i32, 3),
+                                                      sizeType,
+                                                      sizeType,
+                                                      sizeType,
+                                                      i64,
+                                                      i64,
+                                                      sizeType,
+                                                      i32,
+                                                      pointerType,
+                                                      pointerType,
+                                                      sizeType,
+                                                      pointerType});
     const llvm::StructLayout *rangeLayout = module.getDataLayout().getStructLayout(rangeType);
     if (pointerBits == sizeof(void *) * 8 &&
         (rangeLayout->getSizeInBytes() != sizeof(VernonCpuRange) ||
          rangeLayout->getElementOffset(6) != offsetof(VernonCpuRange, grid) ||
          rangeLayout->getElementOffset(9) != offsetof(VernonCpuRange, lane_begin) ||
          rangeLayout->getElementOffset(16) != offsetof(VernonCpuRange, lane_arguments) ||
-         rangeLayout->getElementOffset(18) != offsetof(VernonCpuRange, lane_table_count)))
+         rangeLayout->getElementOffset(18) != offsetof(VernonCpuRange, lane_table_count) ||
+         rangeLayout->getElementOffset(19) != offsetof(VernonCpuRange, lane_coroutines)))
         return invalidAbi("CPU range descriptor layout does not match the host ABI");
     const uint64_t targetRangeSize = rangeLayout->getSizeInBytes();
 
@@ -544,6 +533,7 @@ llvm::Error emitCpuAbiWrapper(llvm::Module &module, const CpuAbiWrapperMetadata 
     llvm::Value *groupValidationPointer = builder.CreateStructGEP(rangeType, rangePointer, 8);
     llvm::SmallVector<llvm::Value *, 3> validationWorkgroup;
     llvm::SmallVector<llvm::Value *, 3> validationGrid;
+    llvm::SmallVector<llvm::Value *, 3> validationGroup;
     llvm::Value *validDimensions = llvm::ConstantInt::getTrue(context);
     for (uint64_t dimension = 0; dimension < 3; ++dimension) {
         llvm::Value *index[] = {builder.getInt64(0), builder.getInt64(dimension)};
@@ -558,6 +548,7 @@ llvm::Error emitCpuAbiWrapper(llvm::Module &module, const CpuAbiWrapperMetadata 
             i64);
         validationWorkgroup.push_back(workgroupDimension);
         validationGrid.push_back(gridDimension);
+        validationGroup.push_back(groupDimension);
         validDimensions =
             builder.CreateAnd(validDimensions, builder.CreateICmpNE(workgroupDimension, builder.getInt64(0)));
         validDimensions = builder.CreateAnd(validDimensions, builder.CreateICmpNE(gridDimension, builder.getInt64(0)));
@@ -583,6 +574,14 @@ llvm::Error emitCpuAbiWrapper(llvm::Module &module, const CpuAbiWrapperMetadata 
     validRange = builder.CreateAnd(validRange, builder.CreateNot(globalXYOverflow));
     validRange = builder.CreateAnd(validRange, builder.CreateNot(globalVolumeOverflow));
     validRange = builder.CreateAnd(validRange, builder.CreateICmpULE(laneEnd, workgroupVolume));
+    llvm::Value *laneCoroutines = nullptr;
+    if (metadata.requiresPhases) {
+        llvm::LoadInst *coroutines =
+            builder.CreateLoad(pointerType, builder.CreateStructGEP(rangeType, rangePointer, 19), "lane_coroutines");
+        coroutines->setAlignment(llvm::Align(1));
+        laneCoroutines = coroutines;
+        validRange = builder.CreateAnd(validRange, builder.CreateIsNotNull(laneCoroutines));
+    }
     llvm::Value *hasLaneArguments =
         builder.CreateICmpNE(laneArguments, llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(pointerType)));
     llvm::Value *hasLaneResults =
@@ -610,10 +609,12 @@ llvm::Error emitCpuAbiWrapper(llvm::Module &module, const CpuAbiWrapperMetadata 
                                                                        llvm::cast<llvm::PointerType>(pointerType)))),
                 builder.CreateICmpUGE(rangeResultsSize, builder.getInt64(metadata.resultsSize))));
 
+    // Entry-block allocas are static, so SROA and mem2reg can promote the packed record after inlining.
+    llvm::IRBuilder<> allocaBuilder(dispatchEntry, dispatchEntry->getFirstInsertionPt());
     auto *packedType = llvm::ArrayType::get(i8, std::max<uint64_t>(metadata.argumentsSize, 1));
-    llvm::AllocaInst *packed = builder.CreateAlloca(packedType, nullptr, "range_arguments");
+    llvm::AllocaInst *packed = allocaBuilder.CreateAlloca(packedType, nullptr, "range_arguments");
     packed->setAlignment(llvm::Align(16));
-    llvm::AllocaInst *laneInvocation = builder.CreateAlloca(invocationType, nullptr, "lane_invocation");
+    llvm::AllocaInst *laneInvocation = allocaBuilder.CreateAlloca(invocationType, nullptr, "lane_invocation");
     laneInvocation->setAlignment(module.getDataLayout().getABITypeAlign(invocationType));
     builder.CreateStore(packed, builder.CreateStructGEP(invocationType, laneInvocation, 0));
     builder.CreateStore(llvm::ConstantInt::get(sizeType, metadata.argumentsSize),
@@ -621,11 +622,457 @@ llvm::Error emitCpuAbiWrapper(llvm::Module &module, const CpuAbiWrapperMetadata 
     builder.CreateStore(llvm::ConstantInt::get(sizeType, metadata.resultsSize),
                         builder.CreateStructGEP(invocationType, laneInvocation, 3));
     builder.CreateStore(rangeTextures, builder.CreateStructGEP(invocationType, laneInvocation, 4));
-    builder.CreateCondBr(validRange, rangeLoop, rangeInvalid);
+    llvm::BasicBlock *rangeDispatch = llvm::BasicBlock::Create(context, "range_dispatch", wrapper);
+    builder.CreateCondBr(validRange, rangeDispatch, rangeInvalid);
+
+    auto copyArguments = [&](llvm::Value *target, llvm::Value *source, llvm::Value *sourceSize) {
+        if (!metadata.argumentsSize)
+            return;
+        builder.CreateMemSet(target, builder.getInt8(0), metadata.argumentsSize, llvm::MaybeAlign(16));
+        if (hostProvidedArgumentsSize(metadata)) {
+            llvm::Value *copySize =
+                builder.CreateSelect(builder.CreateICmpULT(sourceSize, builder.getInt64(metadata.argumentsSize)),
+                                     sourceSize, builder.getInt64(metadata.argumentsSize));
+            builder.CreateMemCpy(target, llvm::Align(16), source, llvm::Align(1), copySize);
+        }
+    };
+    auto storeBuiltins = [&](llvm::Value *packed, llvm::ArrayRef<llvm::Value *> global,
+                             llvm::ArrayRef<llvm::Value *> local, llvm::ArrayRef<llvm::Value *> group) {
+        for (const CpuAbiArgumentPacking &packing : metadata.sourceArguments) {
+            llvm::ArrayRef<llvm::Value *> coordinates = packing.builtin == "global_invocation_id"  ? global
+                                                        : packing.builtin == "local_invocation_id" ? local
+                                                        : packing.builtin == "workgroup_id"
+                                                            ? group
+                                                            : llvm::ArrayRef<llvm::Value *>();
+            if (coordinates.empty())
+                continue;
+            llvm::Value *target = builder.CreateGEP(i8, packed, builder.getInt64(packing.offset));
+            if (packing.size == sizeof(uint64_t)) {
+                llvm::StoreInst *store = builder.CreateStore(coordinates.front(), target);
+                store->setAlignment(llvm::Align(1));
+                continue;
+            }
+            for (size_t dimension = 0; dimension < 3 && (dimension + 1) * sizeof(uint32_t) <= packing.size;
+                 ++dimension) {
+                llvm::Value *component = builder.CreateTrunc(coordinates[dimension], i32);
+                llvm::StoreInst *store =
+                    builder.CreateStore(component, builder.CreateGEP(i8, target, builder.getInt64(dimension * 4)));
+                store->setAlignment(llvm::Align(1));
+            }
+        }
+    };
+
+    auto countCompletedLane = [&](llvm::BasicBlock *next) {
+        llvm::Value *completedAddress = builder.CreateStructGEP(rangeType, rangePointer, 14);
+        llvm::Value *completed = builder.CreateLoad(sizeType, completedAddress);
+        builder.CreateStore(builder.CreateAdd(completed, llvm::ConstantInt::get(sizeType, 1)), completedAddress);
+        builder.CreateBr(next);
+    };
+    // A lane that finishes must find every other lane of its phase finishing too, which the range's outcome records.
+    auto recordPhaseCompletion = [&](llvm::BasicBlock *next) {
+        llvm::LoadInst *outcome = builder.CreateLoad(i32, builder.CreateStructGEP(rangeType, rangePointer, 15));
+        llvm::BasicBlock *recordCompletion = llvm::BasicBlock::Create(context, "record_completion", wrapper);
+        builder.CreateCondBr(builder.CreateICmpEQ(outcome, builder.getInt32(VERNON_CPU_RANGE_COMPLETE)),
+                             recordCompletion, rangeInvalid);
+        builder.SetInsertPoint(recordCompletion);
+        countCompletedLane(next);
+    };
+
+    builder.SetInsertPoint(rangeDispatch);
+    if (metadata.requiresPhases) {
+        // A coroutine keeps the arguments and builtins it started with, so after the first phase a lane only resumes.
+        llvm::BasicBlock *resumeLoop = llvm::BasicBlock::Create(context, "resume_loop", wrapper);
+        llvm::BasicBlock *resumeCall = llvm::BasicBlock::Create(context, "resume_call", wrapper);
+        llvm::BasicBlock *resumeReady = llvm::BasicBlock::Create(context, "resume_ready", wrapper);
+        llvm::BasicBlock *resumeCompleted = llvm::BasicBlock::Create(context, "resume_completed", wrapper);
+        llvm::BasicBlock *resumeNext = llvm::BasicBlock::Create(context, "resume_next", wrapper);
+        llvm::LoadInst *phase = builder.CreateLoad(i64, builder.CreateStructGEP(rangeType, rangePointer, 12), "phase");
+        phase->setAlignment(llvm::Align(1));
+        builder.CreateCondBr(builder.CreateICmpEQ(phase, builder.getInt64(0)), rangeLoop, resumeLoop);
+
+        builder.SetInsertPoint(resumeLoop);
+        llvm::PHINode *resumeLane = builder.CreatePHI(i64, 2, "resume_lane");
+        resumeLane->addIncoming(laneBegin, rangeDispatch);
+        builder.CreateCondBr(builder.CreateICmpULT(resumeLane, laneEnd), resumeCall, rangeDone);
+
+        builder.SetInsertPoint(resumeCall);
+        builder.CreateStore(builder.CreateZExtOrTrunc(resumeLane, sizeType),
+                            builder.CreateStructGEP(rangeType, rangePointer, 11));
+        llvm::Value *slot = builder.CreateGEP(pointerType, laneCoroutines, resumeLane);
+        llvm::LoadInst *handle = builder.CreateLoad(pointerType, slot, "coro.handle");
+        handle->setAlignment(module.getDataLayout().getPointerABIAlignment(0));
+        builder.CreateCondBr(builder.CreateIsNull(handle), rangeInvalid, resumeReady);
+
+        builder.SetInsertPoint(resumeReady);
+        builder.CreateCall(llvm::Intrinsic::getOrInsertDeclaration(&module, llvm::Intrinsic::coro_resume), {handle});
+        llvm::Function *coroDone = llvm::Intrinsic::getOrInsertDeclaration(&module, llvm::Intrinsic::coro_done);
+        builder.CreateCondBr(builder.CreateCall(coroDone, {handle}), resumeCompleted, resumeNext);
+
+        builder.SetInsertPoint(resumeCompleted);
+        builder.CreateCall(llvm::Intrinsic::getOrInsertDeclaration(&module, llvm::Intrinsic::coro_destroy), {handle});
+        builder.CreateStore(llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(pointerType)), slot)
+            ->setAlignment(module.getDataLayout().getPointerABIAlignment(0));
+        recordPhaseCompletion(resumeNext);
+
+        builder.SetInsertPoint(resumeNext);
+        resumeLane->addIncoming(builder.CreateAdd(resumeLane, builder.getInt64(1)), resumeNext);
+        builder.CreateBr(resumeLoop);
+    } else {
+        // Without barriers no lane observes the range's progress fields while the range runs, so the fast loop keeps
+        // them in registers and publishes them once on exit. The lane helpers read `active_lane` during the call, so
+        // kernels that use them still store it per lane. The inner loop runs along one workgroup row with a linear
+        // induction variable, which keeps it free of divisions and vectorizable.
+        //
+        // The loop runs in its own function whose buffer pointers are `noalias` parameters, written into the packed
+        // record before the loop so the kernel's pointers derive from them. Inlining the kernel declares its own
+        // `noalias` scopes inside the loop, which cover one iteration only; these cover the whole range, which the
+        // vectorizer needs.
+        const bool storesActiveLane = module.getFunction(VERNON_CPU_LANE_ADDRESS_SYMBOL) != nullptr ||
+                                      module.getFunction(VERNON_CPU_WORKGROUP_LANE_SYMBOL) != nullptr;
+        llvm::SmallVector<const CpuAbiArgumentPacking *> exclusiveBuffers;
+        for (const CpuAbiArgumentPacking &packing : metadata.sourceArguments)
+            if (packing.kind == CpuAbiArgumentKind::TensorView && packing.tensorLeafElementSizes.size() == 1)
+                exclusiveBuffers.push_back(&packing);
+        enum FastParameter : unsigned {
+            FastRange,
+            FastArguments,
+            FastArgumentsSize,
+            FastResults,
+            FastTextures,
+            FastLaneBegin,
+            FastLaneEnd,
+            FastWorkgroup,
+            FastGroup = FastWorkgroup + 3,
+            FastGridX = FastGroup + 3,
+            FastGridY,
+            FastGroupCount,
+            FastBuffers,
+        };
+        llvm::SmallVector<llvm::Type *> fastParameters{pointerType, pointerType, i64, pointerType, pointerType};
+        fastParameters.append(FastBuffers - FastLaneBegin, i64);
+        fastParameters.append(exclusiveBuffers.size(), pointerType);
+        llvm::Function *fast = llvm::Function::Create(llvm::FunctionType::get(i32, fastParameters, false),
+                                                      llvm::GlobalValue::InternalLinkage,
+                                                      metadata.exportedWrapperSymbol + ".range", module);
+        for (size_t index = 0; index < exclusiveBuffers.size(); ++index)
+            fast->addParamAttr(static_cast<unsigned>(FastBuffers + index), llvm::Attribute::NoAlias);
+
+        llvm::BasicBlock *fastCall = llvm::BasicBlock::Create(context, "fast_call", wrapper);
+        builder.CreateCondBr(hasLaneTables, rangeLoop, fastCall);
+        builder.SetInsertPoint(fastCall);
+        llvm::SmallVector<llvm::Value *> fastArguments{
+            rangePointer, rangeArguments, rangeArgumentsSize, rangeResults, rangeTextures, laneBegin, laneEnd};
+        fastArguments.append(validationWorkgroup.begin(), validationWorkgroup.end());
+        fastArguments.append(validationGroup.begin(), validationGroup.end());
+        fastArguments.append({validationGrid[0], validationGrid[1], builder.getInt64(1)});
+        auto appendExclusiveBuffers = [&](llvm::SmallVectorImpl<llvm::Value *> &target, llvm::Value *record) {
+            for (const CpuAbiArgumentPacking *packing : exclusiveBuffers) {
+                llvm::LoadInst *bits = builder.CreateLoad(
+                    sizeType, builder.CreateGEP(i8, record, builder.getInt64(packing->offset)), "exclusive_bits");
+                bits->setAlignment(llvm::Align(1));
+                target.push_back(builder.CreateIntToPtr(bits, pointerType, "exclusive_buffer"));
+            }
+        };
+        appendExclusiveBuffers(fastArguments, rangeArguments);
+        builder.CreateRet(builder.CreateCall(fast, fastArguments));
+
+        llvm::BasicBlock *fastSetup = llvm::BasicBlock::Create(context, "fast_setup", fast);
+        llvm::BasicBlock *fastRow = llvm::BasicBlock::Create(context, "fast_row", fast);
+        llvm::BasicBlock *fastLane = llvm::BasicBlock::Create(context, "fast_lane", fast);
+        llvm::BasicBlock *fastNext = llvm::BasicBlock::Create(context, "fast_next", fast);
+        llvm::BasicBlock *fastRowNext = llvm::BasicBlock::Create(context, "fast_row_next", fast);
+        llvm::BasicBlock *fastDone = llvm::BasicBlock::Create(context, "fast_done", fast);
+        llvm::BasicBlock *fastFailure = llvm::BasicBlock::Create(context, "fast_failure", fast);
+        builder.SetInsertPoint(fastSetup);
+        llvm::Value *fastRange = fast->getArg(FastRange);
+        llvm::Value *fastBegin = fast->getArg(FastLaneBegin);
+        llvm::Value *fastEnd = fast->getArg(FastLaneEnd);
+        llvm::Value *fastWorkgroup[] = {fast->getArg(FastWorkgroup), fast->getArg(FastWorkgroup + 1),
+                                        fast->getArg(FastWorkgroup + 2)};
+        llvm::Value *fastGroup[] = {fast->getArg(FastGroup), fast->getArg(FastGroup + 1), fast->getArg(FastGroup + 2)};
+        llvm::AllocaInst *fastPacked = builder.CreateAlloca(packedType, nullptr, "range_arguments");
+        fastPacked->setAlignment(llvm::Align(16));
+        llvm::AllocaInst *fastInvocation = builder.CreateAlloca(invocationType, nullptr, "lane_invocation");
+        fastInvocation->setAlignment(module.getDataLayout().getABITypeAlign(invocationType));
+        builder.CreateStore(fastPacked, builder.CreateStructGEP(invocationType, fastInvocation, 0));
+        builder.CreateStore(llvm::ConstantInt::get(sizeType, metadata.argumentsSize),
+                            builder.CreateStructGEP(invocationType, fastInvocation, 1));
+        builder.CreateStore(fast->getArg(FastResults), builder.CreateStructGEP(invocationType, fastInvocation, 2));
+        builder.CreateStore(llvm::ConstantInt::get(sizeType, metadata.resultsSize),
+                            builder.CreateStructGEP(invocationType, fastInvocation, 3));
+        builder.CreateStore(fast->getArg(FastTextures), builder.CreateStructGEP(invocationType, fastInvocation, 4));
+        copyArguments(fastPacked, fast->getArg(FastArguments), fast->getArg(FastArgumentsSize));
+        for (size_t index = 0; index < exclusiveBuffers.size(); ++index) {
+            llvm::StoreInst *store = builder.CreateStore(
+                builder.CreatePtrToInt(fast->getArg(static_cast<unsigned>(FastBuffers + index)), sizeType),
+                builder.CreateGEP(i8, fastPacked, builder.getInt64(exclusiveBuffers[index]->offset)));
+            store->setAlignment(llvm::Align(1));
+        }
+        llvm::Value *rowBeginX = builder.CreateURem(fastBegin, fastWorkgroup[0]);
+        llvm::Value *rowBeginY = builder.CreateURem(builder.CreateUDiv(fastBegin, fastWorkgroup[0]), fastWorkgroup[1]);
+        llvm::Value *rowBeginZ = builder.CreateUDiv(fastBegin, builder.CreateMul(fastWorkgroup[0], fastWorkgroup[1]));
+        llvm::BasicBlock *fastGroupHead = llvm::BasicBlock::Create(context, "fast_group", fast, fastRow);
+        llvm::BasicBlock *fastGroupNext = llvm::BasicBlock::Create(context, "fast_group_next", fast, fastDone);
+        builder.CreateBr(fastGroupHead);
+
+        // Groups advance in workgroup-linear order, x fastest, carrying into y and z.
+        builder.SetInsertPoint(fastGroupHead);
+        llvm::PHINode *groupIndex = builder.CreatePHI(i64, 2, "group_index");
+        llvm::PHINode *groupCoordinates[] = {builder.CreatePHI(i64, 2, "group_x"), builder.CreatePHI(i64, 2, "group_y"),
+                                             builder.CreatePHI(i64, 2, "group_z")};
+        groupIndex->addIncoming(builder.getInt64(0), fastSetup);
+        for (size_t dimension = 0; dimension < 3; ++dimension)
+            groupCoordinates[dimension]->addIncoming(fastGroup[dimension], fastSetup);
+        llvm::Value *currentGroup[] = {groupCoordinates[0], groupCoordinates[1], groupCoordinates[2]};
+        llvm::SmallVector<llvm::Value *, 3> groupBase;
+        for (size_t dimension = 0; dimension < 3; ++dimension)
+            groupBase.push_back(builder.CreateMul(currentGroup[dimension], fastWorkgroup[dimension]));
+        builder.CreateBr(fastRow);
+
+        builder.SetInsertPoint(fastRow);
+        llvm::PHINode *rowLane = builder.CreatePHI(i64, 2, "row_lane");
+        llvm::PHINode *rowX = builder.CreatePHI(i64, 2, "row_x");
+        llvm::PHINode *rowY = builder.CreatePHI(i64, 2, "row_y");
+        llvm::PHINode *rowZ = builder.CreatePHI(i64, 2, "row_z");
+        rowLane->addIncoming(fastBegin, fastGroupHead);
+        rowX->addIncoming(rowBeginX, fastGroupHead);
+        rowY->addIncoming(rowBeginY, fastGroupHead);
+        rowZ->addIncoming(rowBeginZ, fastGroupHead);
+        llvm::Value *rowLimit = builder.CreateAdd(rowLane, builder.CreateSub(fastWorkgroup[0], rowX));
+        llvm::Value *rowEnd = builder.CreateSelect(builder.CreateICmpULT(rowLimit, fastEnd), rowLimit, fastEnd);
+        llvm::Value *globalY = builder.CreateAdd(groupBase[1], rowY);
+        llvm::Value *globalZ = builder.CreateAdd(groupBase[2], rowZ);
+        llvm::Value *rowGlobalX = builder.CreateAdd(groupBase[0], rowX);
+        builder.CreateBr(fastLane);
+
+        builder.SetInsertPoint(fastLane);
+        llvm::PHINode *fastLaneIndex = builder.CreatePHI(i64, 2, "fast_lane_index");
+        fastLaneIndex->addIncoming(rowLane, fastRow);
+        if (storesActiveLane)
+            builder.CreateStore(builder.CreateZExtOrTrunc(fastLaneIndex, sizeType),
+                                builder.CreateStructGEP(rangeType, fastRange, 11));
+        llvm::Value *step = builder.CreateSub(fastLaneIndex, rowLane);
+        llvm::Value *fastLocal[] = {builder.CreateAdd(rowX, step), rowY, rowZ};
+        llvm::Value *fastGlobal[] = {builder.CreateAdd(rowGlobalX, step), globalY, globalZ};
+        storeBuiltins(fastPacked, fastGlobal, fastLocal, currentGroup);
+        llvm::CallInst *fastStatus = builder.CreateCall(laneWrapper, {fastInvocation});
+        builder.CreateCondBr(builder.CreateICmpEQ(fastStatus, builder.getInt32(0)), fastNext, fastFailure);
+
+        builder.SetInsertPoint(fastNext);
+        llvm::Value *fastNextLane = builder.CreateAdd(fastLaneIndex, builder.getInt64(1));
+        fastLaneIndex->addIncoming(fastNextLane, fastNext);
+        builder.CreateCondBr(builder.CreateICmpULT(fastNextLane, rowEnd), fastLane, fastRowNext);
+
+        builder.SetInsertPoint(fastRowNext);
+        llvm::Value *nextY = builder.CreateAdd(rowY, builder.getInt64(1));
+        llvm::Value *wrapsY = builder.CreateICmpEQ(nextY, fastWorkgroup[1]);
+        rowLane->addIncoming(rowEnd, fastRowNext);
+        rowX->addIncoming(builder.getInt64(0), fastRowNext);
+        rowY->addIncoming(builder.CreateSelect(wrapsY, builder.getInt64(0), nextY), fastRowNext);
+        rowZ->addIncoming(builder.CreateSelect(wrapsY, builder.CreateAdd(rowZ, builder.getInt64(1)), rowZ),
+                          fastRowNext);
+        builder.CreateCondBr(builder.CreateICmpULT(rowEnd, fastEnd), fastRow, fastGroupNext);
+
+        builder.SetInsertPoint(fastGroupNext);
+        llvm::Value *nextGroupIndex = builder.CreateAdd(groupIndex, builder.getInt64(1));
+        llvm::Value *nextGroupX = builder.CreateAdd(currentGroup[0], builder.getInt64(1));
+        llvm::Value *wrapsGroupX = builder.CreateICmpEQ(nextGroupX, fast->getArg(FastGridX));
+        llvm::Value *carriedGroupY =
+            builder.CreateSelect(wrapsGroupX, builder.CreateAdd(currentGroup[1], builder.getInt64(1)), currentGroup[1]);
+        llvm::Value *wrapsGroupY = builder.CreateICmpEQ(carriedGroupY, fast->getArg(FastGridY));
+        groupIndex->addIncoming(nextGroupIndex, fastGroupNext);
+        groupCoordinates[0]->addIncoming(builder.CreateSelect(wrapsGroupX, builder.getInt64(0), nextGroupX),
+                                         fastGroupNext);
+        groupCoordinates[1]->addIncoming(builder.CreateSelect(wrapsGroupY, builder.getInt64(0), carriedGroupY),
+                                         fastGroupNext);
+        groupCoordinates[2]->addIncoming(
+            builder.CreateSelect(wrapsGroupY, builder.CreateAdd(currentGroup[2], builder.getInt64(1)), currentGroup[2]),
+            fastGroupNext);
+        builder.CreateCondBr(builder.CreateICmpULT(nextGroupIndex, fast->getArg(FastGroupCount)), fastGroupHead,
+                             fastDone);
+
+        // A chunk has no range descriptor to publish to; a range runs one group.
+        auto publishProgress = [&](llvm::Value *lastLane, llvm::Value *finished) {
+            llvm::BasicBlock *publish = llvm::BasicBlock::Create(context, "publish", fast);
+            llvm::BasicBlock *published = llvm::BasicBlock::Create(context, "published", fast);
+            builder.CreateCondBr(builder.CreateIsNull(fastRange), published, publish);
+            builder.SetInsertPoint(publish);
+            builder.CreateStore(builder.CreateZExtOrTrunc(lastLane, sizeType),
+                                builder.CreateStructGEP(rangeType, fastRange, 11));
+            llvm::Value *completedAddress = builder.CreateStructGEP(rangeType, fastRange, 14);
+            llvm::Value *completed = builder.CreateLoad(sizeType, completedAddress);
+            builder.CreateStore(builder.CreateAdd(completed, builder.CreateZExtOrTrunc(finished, sizeType)),
+                                completedAddress);
+            builder.CreateBr(published);
+            builder.SetInsertPoint(published);
+        };
+        builder.SetInsertPoint(fastDone);
+        publishProgress(builder.CreateSub(fastEnd, builder.getInt64(1)), builder.CreateSub(fastEnd, fastBegin));
+        builder.CreateRet(builder.getInt32(0));
+
+        builder.SetInsertPoint(fastFailure);
+        publishProgress(fastLaneIndex, builder.CreateSub(fastLaneIndex, fastBegin));
+        builder.CreateRet(fastStatus);
+
+        // A view's stride is a runtime value, so the loop above addresses its elements with gathers and scatters.
+        // The copy below pins every innermost stride to 1 after the arguments are copied, which makes those
+        // accesses consecutive; both copies compute the same addresses whenever the copy runs.
+        llvm::SmallVector<CpuCallLanePacking> unitStrides;
+        const uint64_t hostSize = hostProvidedArgumentsSize(metadata);
+        for (const CpuCallLanePacking &stride : metadata.innermostStrides)
+            if (stride.offset + stride.size <= hostSize && (stride.size == 4 || stride.size == 8))
+                unitStrides.push_back(stride);
+        if (!unitStrides.empty()) {
+            llvm::ValueToValueMapTy cloned;
+            llvm::Function *unit = llvm::CloneFunction(fast, cloned);
+            unit->setName(metadata.exportedWrapperSymbol + ".range.unit");
+            builder.SetInsertPoint(llvm::cast<llvm::BasicBlock>(cloned[fastSetup])->getTerminator());
+            auto *unitPacked = llvm::cast<llvm::Value>(cloned[fastPacked]);
+            for (const CpuCallLanePacking &stride : unitStrides) {
+                llvm::StoreInst *store =
+                    builder.CreateStore(llvm::ConstantInt::get(builder.getIntNTy(8 * stride.size), 1),
+                                        builder.CreateGEP(i8, unitPacked, builder.getInt64(stride.offset)));
+                store->setAlignment(llvm::Align(1));
+            }
+
+            llvm::Function *select = llvm::Function::Create(fast->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                                            metadata.exportedWrapperSymbol + ".range.select", module);
+            fast->replaceAllUsesWith(select);
+            llvm::BasicBlock *selectEntry = llvm::BasicBlock::Create(context, "entry", select);
+            llvm::BasicBlock *selectUnit = llvm::BasicBlock::Create(context, "unit_strides", select);
+            llvm::BasicBlock *selectGeneral = llvm::BasicBlock::Create(context, "general_strides", select);
+            builder.SetInsertPoint(selectEntry);
+            llvm::Value *allUnit = builder.getTrue();
+            for (const CpuCallLanePacking &stride : unitStrides) {
+                llvm::Type *strideType = builder.getIntNTy(8 * stride.size);
+                llvm::LoadInst *value = builder.CreateLoad(
+                    strideType, builder.CreateGEP(i8, select->getArg(FastArguments), builder.getInt64(stride.offset)));
+                value->setAlignment(llvm::Align(1));
+                allUnit =
+                    builder.CreateAnd(allUnit, builder.CreateICmpEQ(value, llvm::ConstantInt::get(strideType, 1)));
+            }
+            builder.CreateCondBr(allUnit, selectUnit, selectGeneral);
+            llvm::SmallVector<llvm::Value *> forwarded;
+            for (llvm::Argument &argument : select->args())
+                forwarded.push_back(&argument);
+            builder.SetInsertPoint(selectUnit);
+            builder.CreateRet(builder.CreateCall(unit, forwarded));
+            builder.SetInsertPoint(selectGeneral);
+            builder.CreateRet(builder.CreateCall(fast, forwarded));
+            // Inlined into the selector, the loops lose the `noalias` parameters that let them vectorize.
+            fast->addFnAttr(llvm::Attribute::NoInline);
+            unit->addFnAttr(llvm::Attribute::NoInline);
+            fast = select;
+        }
+
+        bool usesWorkgroupHelpers = false;
+        for (const char *helper : {VERNON_CPU_WORKGROUP_ADDRESS_SYMBOL, VERNON_CPU_LANE_ADDRESS_SYMBOL,
+                                   VERNON_CPU_WORKGROUP_BARRIER_SYMBOL, VERNON_CPU_WORKGROUP_LANE_SYMBOL})
+            if (const llvm::Function *declared = module.getFunction(helper))
+                usesWorkgroupHelpers |= !declared->use_empty();
+        if (!usesWorkgroupHelpers && !metadata.resultsSize && !metadata.requiresTextureCallbacks) {
+            auto *chunkType =
+                llvm::StructType::get(context, {sizeType, pointerType, sizeType, llvm::ArrayType::get(i32, 3),
+                                                llvm::ArrayType::get(i32, 3), i64, i64});
+            const llvm::StructLayout *chunkLayout = module.getDataLayout().getStructLayout(chunkType);
+            if (pointerBits == sizeof(void *) * 8 &&
+                (chunkLayout->getSizeInBytes() != sizeof(VernonCpuChunk) ||
+                 chunkLayout->getElementOffset(3) != offsetof(VernonCpuChunk, grid) ||
+                 chunkLayout->getElementOffset(5) != offsetof(VernonCpuChunk, group_begin)))
+                return invalidAbi("CPU chunk descriptor layout does not match the host ABI");
+            llvm::Function *chunkEntry = llvm::Function::Create(wrapperType, llvm::GlobalValue::ExternalLinkage,
+                                                                cpuChunkEntrySymbol(metadata), module);
+            if (llvm::Triple(module.getTargetTriple()).isOSWindows())
+                chunkEntry->setDLLStorageClass(llvm::GlobalValue::DLLExportStorageClass);
+            else
+                chunkEntry->setVisibility(llvm::GlobalValue::DefaultVisibility);
+            llvm::BasicBlock *chunkBegin = llvm::BasicBlock::Create(context, "entry", chunkEntry);
+            llvm::BasicBlock *chunkSized = llvm::BasicBlock::Create(context, "chunk_sized", chunkEntry);
+            llvm::BasicBlock *chunkFields = llvm::BasicBlock::Create(context, "chunk_fields", chunkEntry);
+            llvm::BasicBlock *chunkRun = llvm::BasicBlock::Create(context, "chunk_run", chunkEntry);
+            llvm::BasicBlock *chunkInvalid = llvm::BasicBlock::Create(context, "chunk_invalid", chunkEntry);
+            llvm::Value *chunk = chunkEntry->getArg(0);
+            builder.SetInsertPoint(chunkBegin);
+            builder.CreateCondBr(builder.CreateIsNull(chunk), chunkInvalid, chunkSized);
+            builder.SetInsertPoint(chunkSized);
+            llvm::LoadInst *chunkSize = builder.CreateLoad(sizeType, builder.CreateStructGEP(chunkType, chunk, 0));
+            chunkSize->setAlignment(llvm::Align(1));
+            builder.CreateCondBr(
+                builder.CreateICmpEQ(chunkSize, llvm::ConstantInt::get(sizeType, chunkLayout->getSizeInBytes())),
+                chunkFields, chunkInvalid);
+
+            builder.SetInsertPoint(chunkFields);
+            llvm::LoadInst *chunkArguments =
+                builder.CreateLoad(pointerType, builder.CreateStructGEP(chunkType, chunk, 1));
+            chunkArguments->setAlignment(llvm::Align(1));
+            llvm::LoadInst *chunkArgumentsSizeValue =
+                builder.CreateLoad(sizeType, builder.CreateStructGEP(chunkType, chunk, 2));
+            chunkArgumentsSizeValue->setAlignment(llvm::Align(1));
+            llvm::Value *chunkArgumentsSize = builder.CreateZExtOrTrunc(chunkArgumentsSizeValue, i64);
+            llvm::SmallVector<llvm::Value *, 3> chunkGrid;
+            llvm::SmallVector<llvm::Value *, 3> chunkWorkgroup;
+            llvm::Value *chunkValid = llvm::ConstantInt::getTrue(context);
+            for (uint64_t dimension = 0; dimension < 3; ++dimension) {
+                llvm::Value *index[] = {builder.getInt64(0), builder.getInt64(dimension)};
+                llvm::LoadInst *grid =
+                    builder.CreateLoad(i32, builder.CreateGEP(llvm::ArrayType::get(i32, 3),
+                                                              builder.CreateStructGEP(chunkType, chunk, 3), index));
+                grid->setAlignment(llvm::Align(1));
+                llvm::LoadInst *workgroup =
+                    builder.CreateLoad(i32, builder.CreateGEP(llvm::ArrayType::get(i32, 3),
+                                                              builder.CreateStructGEP(chunkType, chunk, 4), index));
+                workgroup->setAlignment(llvm::Align(1));
+                chunkGrid.push_back(builder.CreateZExt(grid, i64));
+                chunkWorkgroup.push_back(builder.CreateZExt(workgroup, i64));
+                chunkValid = builder.CreateAnd(chunkValid, builder.CreateICmpNE(grid, builder.getInt32(0)));
+                chunkValid = builder.CreateAnd(chunkValid, builder.CreateICmpNE(workgroup, builder.getInt32(0)));
+            }
+            llvm::LoadInst *groupBegin = builder.CreateLoad(i64, builder.CreateStructGEP(chunkType, chunk, 5));
+            groupBegin->setAlignment(llvm::Align(1));
+            llvm::LoadInst *groupEnd = builder.CreateLoad(i64, builder.CreateStructGEP(chunkType, chunk, 6));
+            groupEnd->setAlignment(llvm::Align(1));
+            auto [chunkWorkgroupXY, chunkWorkgroupXYOverflow] = checkedMultiply(chunkWorkgroup[0], chunkWorkgroup[1]);
+            auto [chunkWorkgroupVolume, chunkWorkgroupVolumeOverflow] =
+                checkedMultiply(chunkWorkgroupXY, chunkWorkgroup[2]);
+            auto [chunkGlobalXY, chunkGlobalXYOverflow] = checkedMultiply(
+                builder.CreateMul(chunkGrid[0], chunkWorkgroup[0]), builder.CreateMul(chunkGrid[1], chunkWorkgroup[1]));
+            auto [chunkGlobalVolume, chunkGlobalVolumeOverflow] =
+                checkedMultiply(chunkGlobalXY, builder.CreateMul(chunkGrid[2], chunkWorkgroup[2]));
+            llvm::Value *gridXY = builder.CreateMul(chunkGrid[0], chunkGrid[1]);
+            auto [gridVolume, gridVolumeOverflow] = checkedMultiply(gridXY, chunkGrid[2]);
+            for (llvm::Value *overflow : {chunkWorkgroupXYOverflow, chunkWorkgroupVolumeOverflow, chunkGlobalXYOverflow,
+                                          chunkGlobalVolumeOverflow, gridVolumeOverflow})
+                chunkValid = builder.CreateAnd(chunkValid, builder.CreateNot(overflow));
+            chunkValid = builder.CreateAnd(chunkValid, builder.CreateICmpULT(groupBegin, groupEnd));
+            chunkValid = builder.CreateAnd(chunkValid, builder.CreateICmpULE(groupEnd, gridVolume));
+            if (const uint64_t hostSize = hostProvidedArgumentsSize(metadata); hostSize)
+                chunkValid = builder.CreateAnd(
+                    chunkValid,
+                    builder.CreateAnd(builder.CreateIsNotNull(chunkArguments),
+                                      builder.CreateICmpUGE(chunkArgumentsSize, builder.getInt64(hostSize))));
+            builder.CreateCondBr(chunkValid, chunkRun, chunkInvalid);
+
+            builder.SetInsertPoint(chunkRun);
+            llvm::Value *nullPointer = llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(pointerType));
+            llvm::SmallVector<llvm::Value *> chunkCall{nullPointer,         chunkArguments, chunkArgumentsSize,
+                                                       nullPointer,         nullPointer,    builder.getInt64(0),
+                                                       chunkWorkgroupVolume};
+            chunkCall.append(chunkWorkgroup.begin(), chunkWorkgroup.end());
+            chunkCall.push_back(builder.CreateURem(groupBegin, chunkGrid[0]));
+            chunkCall.push_back(builder.CreateURem(builder.CreateUDiv(groupBegin, chunkGrid[0]), chunkGrid[1]));
+            chunkCall.push_back(builder.CreateUDiv(groupBegin, gridXY));
+            chunkCall.append({chunkGrid[0], chunkGrid[1], builder.CreateSub(groupEnd, groupBegin)});
+            appendExclusiveBuffers(chunkCall, chunkArguments);
+            builder.CreateRet(builder.CreateCall(fast, chunkCall));
+
+            builder.SetInsertPoint(chunkInvalid);
+            builder.CreateRet(builder.getInt32(1));
+        }
+    }
 
     builder.SetInsertPoint(rangeLoop);
     llvm::PHINode *lane = builder.CreatePHI(i64, 2, "lane");
-    lane->addIncoming(laneBegin, rangeFields);
+    lane->addIncoming(laneBegin, rangeDispatch);
     builder.CreateCondBr(builder.CreateICmpULT(lane, laneEnd), rangeCall, rangeDone);
 
     builder.SetInsertPoint(rangeCall);
@@ -699,39 +1146,13 @@ llvm::Error emitCpuAbiWrapper(llvm::Module &module, const CpuAbiWrapperMetadata 
     llvm::BasicBlock *laneReady = llvm::BasicBlock::Create(context, "lane_ready", wrapper);
     builder.CreateCondBr(validLanePointers, laneReady, rangeInvalid);
     builder.SetInsertPoint(laneReady);
-    if (metadata.argumentsSize) {
-        builder.CreateMemSet(packed, builder.getInt8(0), metadata.argumentsSize, llvm::MaybeAlign(16));
-        if (hostProvidedArgumentsSize(metadata)) {
-            llvm::Value *copySize = builder.CreateSelect(
-                builder.CreateICmpULT(rangeArgumentsSize, builder.getInt64(metadata.argumentsSize)), rangeArgumentsSize,
-                builder.getInt64(metadata.argumentsSize));
-            builder.CreateMemCpy(packed, llvm::Align(16), selectedArguments, llvm::Align(1), copySize);
-        }
-    }
+    copyArguments(packed, selectedArguments, rangeArgumentsSize);
     builder.CreateStore(selectedResults, builder.CreateStructGEP(invocationType, laneInvocation, 2));
-
-    for (const CpuAbiArgumentPacking &packing : metadata.sourceArguments) {
-        llvm::ArrayRef<llvm::Value *> coordinates =
-            packing.builtin == "global_invocation_id"  ? llvm::ArrayRef<llvm::Value *>(global)
-            : packing.builtin == "local_invocation_id" ? llvm::ArrayRef<llvm::Value *>(local)
-            : packing.builtin == "workgroup_id"        ? llvm::ArrayRef<llvm::Value *>(group)
-                                                       : llvm::ArrayRef<llvm::Value *>();
-        if (coordinates.empty())
-            continue;
-        llvm::Value *target = builder.CreateGEP(i8, packed, builder.getInt64(packing.offset));
-        if (packing.size == sizeof(uint64_t)) {
-            llvm::StoreInst *store = builder.CreateStore(coordinates.front(), target);
-            store->setAlignment(llvm::Align(1));
-            continue;
-        }
-        for (size_t dimension = 0; dimension < 3 && (dimension + 1) * sizeof(uint32_t) <= packing.size; ++dimension) {
-            llvm::Value *component = builder.CreateTrunc(coordinates[dimension], i32);
-            llvm::StoreInst *store =
-                builder.CreateStore(component, builder.CreateGEP(i8, target, builder.getInt64(dimension * 4)));
-            store->setAlignment(llvm::Align(1));
-        }
-    }
-    llvm::CallInst *laneStatus = builder.CreateCall(laneWrapper, {laneInvocation});
+    storeBuiltins(packed, global, local, group);
+    llvm::CallInst *laneStatus =
+        metadata.requiresPhases
+            ? builder.CreateCall(laneWrapper, {laneInvocation, builder.CreateGEP(pointerType, laneCoroutines, lane)})
+            : builder.CreateCall(laneWrapper, {laneInvocation});
     if (metadata.requiresPhases) {
         llvm::BasicBlock *phaseStatus = llvm::BasicBlock::Create(context, "phase_status", wrapper);
         llvm::BasicBlock *phaseCompleted = llvm::BasicBlock::Create(context, "phase_completed", wrapper);
@@ -743,16 +1164,7 @@ llvm::Error emitCpuAbiWrapper(llvm::Module &module, const CpuAbiWrapperMetadata 
                              phaseFailure);
 
         builder.SetInsertPoint(phaseCompleted);
-        llvm::LoadInst *phaseOutcome = builder.CreateLoad(i32, builder.CreateStructGEP(rangeType, rangePointer, 15));
-        llvm::BasicBlock *recordCompletion = llvm::BasicBlock::Create(context, "record_completion", wrapper);
-        builder.CreateCondBr(builder.CreateICmpEQ(phaseOutcome, builder.getInt32(VERNON_CPU_RANGE_COMPLETE)),
-                             recordCompletion, rangeInvalid);
-
-        builder.SetInsertPoint(recordCompletion);
-        llvm::Value *completedAddress = builder.CreateStructGEP(rangeType, rangePointer, 14);
-        llvm::Value *completed = builder.CreateLoad(sizeType, completedAddress);
-        builder.CreateStore(builder.CreateAdd(completed, llvm::ConstantInt::get(sizeType, 1)), completedAddress);
-        builder.CreateBr(rangeNext);
+        recordPhaseCompletion(rangeNext);
 
         builder.SetInsertPoint(phaseFailure);
         builder.CreateRet(laneStatus);
@@ -761,10 +1173,7 @@ llvm::Error emitCpuAbiWrapper(llvm::Module &module, const CpuAbiWrapperMetadata 
         llvm::BasicBlock *laneFailure = llvm::BasicBlock::Create(context, "lane_failure", wrapper);
         builder.CreateCondBr(builder.CreateICmpEQ(laneStatus, builder.getInt32(0)), laneCompleted, laneFailure);
         builder.SetInsertPoint(laneCompleted);
-        llvm::Value *completedAddress = builder.CreateStructGEP(rangeType, rangePointer, 14);
-        llvm::Value *completed = builder.CreateLoad(sizeType, completedAddress);
-        builder.CreateStore(builder.CreateAdd(completed, llvm::ConstantInt::get(sizeType, 1)), completedAddress);
-        builder.CreateBr(rangeNext);
+        countCompletedLane(rangeNext);
         builder.SetInsertPoint(laneFailure);
         builder.CreateRet(laneStatus);
     }
@@ -779,6 +1188,71 @@ llvm::Error emitCpuAbiWrapper(llvm::Module &module, const CpuAbiWrapperMetadata 
 
     builder.SetInsertPoint(rangeInvalid);
     builder.CreateRet(builder.getInt32(1));
+    return llvm::Error::success();
+}
+
+llvm::Error emitCpuStaticRegistration(llvm::Module &module, const std::vector<CpuAbiWrapperMetadata> &entries) {
+    if (entries.empty())
+        return llvm::Error::success();
+    llvm::LLVMContext &context = module.getContext();
+    const llvm::DataLayout &layout = module.getDataLayout();
+    auto *pointerType = llvm::PointerType::getUnqual(context);
+    llvm::IntegerType *sizeType = layout.getIntPtrType(context);
+    auto *entryType = llvm::StructType::get(context, {pointerType, sizeType, pointerType});
+    const llvm::StructLayout *entryLayout = layout.getStructLayout(entryType);
+    if (sizeType->getBitWidth() == sizeof(void *) * 8 &&
+        (entryLayout->getSizeInBytes() != sizeof(VernonStaticCpuEntry) ||
+         entryLayout->getElementOffset(1) != offsetof(VernonStaticCpuEntry, symbol.size) ||
+         entryLayout->getElementOffset(2) != offsetof(VernonStaticCpuEntry, entry_point)))
+        return invalidAbi("CPU static entry layout does not match the host ABI");
+
+    const bool supportsComdat = llvm::Triple(module.getTargetTriple()).supportsCOMDAT();
+    std::vector<llvm::Constant *> rows;
+    rows.reserve(entries.size());
+    for (const CpuAbiWrapperMetadata &entry : entries) {
+        llvm::Function *wrapper = module.getFunction(entry.exportedWrapperSymbol);
+        if (!wrapper || wrapper->isDeclaration())
+            return invalidAbi("CPU static registration names missing wrapper '" + entry.exportedWrapperSymbol + "'");
+        // Wrapper names hash the module content, and Programs embed identical
+        // helper modules, so one application may link several copies of an
+        // object. The copies must fold instead of colliding; each copy's
+        // constructor then registers the surviving definition.
+        for (llvm::Function *folded : {wrapper, module.getFunction(cpuChunkEntrySymbol(entry))}) {
+            if (!folded || folded->isDeclaration())
+                continue;
+            folded->setLinkage(llvm::GlobalValue::WeakODRLinkage);
+            if (supportsComdat)
+                folded->setComdat(module.getOrInsertComdat(folded->getName()));
+        }
+        llvm::Constant *name = llvm::ConstantDataArray::getString(context, entry.exportedWrapperSymbol, false);
+        auto *nameGlobal = new llvm::GlobalVariable(module, name->getType(), true, llvm::GlobalValue::PrivateLinkage,
+                                                    name, "vernon.cpu.entry_name");
+        nameGlobal->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+        rows.push_back(llvm::ConstantStruct::get(
+            entryType, {nameGlobal, llvm::ConstantInt::get(sizeType, entry.exportedWrapperSymbol.size()), wrapper}));
+    }
+    auto *tableType = llvm::ArrayType::get(entryType, rows.size());
+    auto *table = new llvm::GlobalVariable(module, tableType, true, llvm::GlobalValue::PrivateLinkage,
+                                           llvm::ConstantArray::get(tableType, rows), "vernon.cpu.entries");
+
+    // VernonStatus is a C enum, which every supported target lowers to i32.
+    auto *registryType = llvm::FunctionType::get(llvm::Type::getInt32Ty(context), {pointerType, sizeType}, false);
+    // A failure can only mean malformed arguments or allocation failure; a
+    // missing entry is then reported when the Program loads.
+    const auto emitRegistryCall = [&](const char *callee, const char *name) {
+        llvm::Function *function =
+            llvm::Function::Create(llvm::FunctionType::get(llvm::Type::getVoidTy(context), false),
+                                   llvm::GlobalValue::InternalLinkage, name, module);
+        llvm::IRBuilder<> builder(llvm::BasicBlock::Create(context, "entry", function));
+        builder.CreateCall(module.getOrInsertFunction(callee, registryType),
+                           {table, llvm::ConstantInt::get(sizeType, rows.size())});
+        builder.CreateRetVoid();
+        return function;
+    };
+    llvm::appendToGlobalCtors(module, emitRegistryCall(cpuStaticRegistrationSymbol, "vernon.cpu.register_entries"),
+                              65535);
+    llvm::appendToGlobalDtors(module, emitRegistryCall(cpuStaticUnregistrationSymbol, "vernon.cpu.unregister_entries"),
+                              65535);
     return llvm::Error::success();
 }
 

@@ -4,6 +4,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlow.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Func/Transforms/FuncConversions.h"
 #include "mlir/Dialect/Index/IR/IndexDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/Math/IR/Math.h"
@@ -142,6 +143,7 @@ struct VernonLowerCPUResourcesPass final : PassWrapper<VernonLowerCPUResourcesPa
         RewritePatternSet patterns(context);
         patterns.add<BufferLoadPattern, BufferStorePattern, AtomicPattern, TextureSamplePattern>(converter, context);
         populateFunctionOpInterfaceTypeConversionPattern(func::FuncOp::getOperationName(), patterns, converter);
+        populateCallOpTypeConversionPattern(patterns, converter);
 
         ConversionTarget target(*context);
         target.addLegalOp<ModuleOp>();

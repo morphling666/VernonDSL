@@ -27,17 +27,22 @@ def _verify_runtime_source_contents(source: Path) -> None:
         "cmake/EmbedBinary.cmake",
         "cmake/IncludeNlohmannJson.cmake",
         "cmake/IncludeVulkanHeaders.cmake",
+        "cmake/VernonArchiveCpuProgram.cmake",
+        "cmake/VernonProgramAsset.cmake",
         "cmake/VernonRuntimeTarget.cmake",
         "cmake/VernonVersions.cmake",
         "include/VernonRuntime.h",
         "include/VernonGpuAutodiffAbi.h",
-        "lib/rhi/cuda_backend.cpp",
-        "lib/rhi/directx12_backend.cpp",
-        "lib/rhi/directx12_mipmap.hlsl",
-        "lib/rhi/metal_backend.mm",
-        "lib/rhi/rhi_metal.mm",
-        "lib/rhi/vulkan_backend.cpp",
-        "lib/runtime/rhi_adapter/adapter_metal.mm",
+        "lib/hal/capi.cpp",
+        "lib/hal/cpu/cpu_device.cpp",
+        "lib/hal/cuda/cuda_device.cpp",
+        "lib/hal/d3d12/d3d12_device.cpp",
+        "lib/hal/d3d12/d3d12_draw_stream.hlsl",
+        "lib/hal/d3d12/d3d12_mipmap.hlsl",
+        "lib/hal/metal/metal_device.mm",
+        "lib/hal/opengl/opengl_device.cpp",
+        "lib/hal/vulkan/vulkan_device.cpp",
+        "lib/platform/platform_library.cpp",
     )
     missing = [relative for relative in required if not (source / relative).is_file()]
     if missing:
@@ -58,10 +63,9 @@ def _verify_runtime_source_build(source: Path, root: Path) -> None:
         "-DBUILD_TESTING=OFF",
         "-DVERNON_RUNTIME_PROFILE=desktop",
         "-DVERNON_RUNTIME_LIBRARY_TYPE=STATIC",
-        "-DVERNON_ENABLE_CUDA_RUNTIME=OFF",
-        f"-DVERNON_ENABLE_VULKAN_RUNTIME={'ON' if system == 'Linux' else 'OFF'}",
-        f"-DVERNON_ENABLE_DIRECTX12_RUNTIME={'ON' if system == 'Windows' else 'OFF'}",
-        f"-DVERNON_ENABLE_METAL_RUNTIME={'ON' if system == 'Darwin' else 'OFF'}",
+        "-DVERNON_RUNTIME_BACKENDS=SELECTED",
+        "-DVERNON_COMPUTE_BACKEND=NONE",
+        "-DVERNON_GRAPHICS_BACKEND=" + {"Linux": "VULKAN", "Windows": "DIRECTX12", "Darwin": "METAL"}[system],
     ]
     packaged_dxc = source.parent / ("dxc.exe" if system == "Windows" else "dxc")
     if packaged_dxc.is_file():
@@ -129,6 +133,11 @@ def main() -> int:
         action="store_true",
         help="skip bundled-runtime checks when exercising the script from a source checkout",
     )
+    parser.add_argument(
+        "--skip-runtime-build",
+        action="store_true",
+        help="check the bundled Runtime source layout but do not build it, for hosts without a C++ toolchain",
+    )
     arguments = parser.parse_args()
     if not arguments.skip_package_layout:
         runtime_source = cmake_source_dir()
@@ -186,11 +195,11 @@ def main() -> int:
             check=True,
         )
         assert (cooked / "cooked.program.json").stat().st_size > 0
-        if runtime_source is not None:
+        if runtime_source is not None and not arguments.skip_runtime_build:
             _verify_runtime_source_build(runtime_source, root)
     print(
         f"Installed VernonDSL {RELEASE_VERSION} CPU dispatch, frontend, cooker, "
-        "and standalone Runtime source checks passed."
+        f"and standalone Runtime source {'layout' if arguments.skip_runtime_build else 'build'} checks passed."
     )
     return 0
 

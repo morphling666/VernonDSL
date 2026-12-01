@@ -5,7 +5,7 @@ from pathlib import Path
 
 from ..ad import ProgramTransformSpec
 from ..diagnostics import CompileError, SourceLocation
-from ..language.ast_utils import dotted_name
+from ..language.ast_utils import clone_tree, detach_shared_nodes, dotted_name, is_shared_function, strip_docstrings
 from ..language.stage_registry import ENTRY_DECORATORS, GRAPHICS_STAGES, STAGE_BY_DECORATOR
 from ..module_graph import clear_project_cache, load_project
 from ..struct_methods import normalize_struct_methods
@@ -17,8 +17,11 @@ from .lowering import _FunctionEmitter
 from .lowering_types import DslType, FunctionSignature, ModuleContext
 from .model import AccessMode, ConcreteType, StorageEffect, StorageOwnerKind, StorageRegionKind, is_abi_stable_value
 from .monomorphize import infer_and_monomorphize_helpers
-from .request import FrontendCompileRequest, FrontendCompileResult
-from .specialization import specialize_frontend_source
+from .parameter_paths import split_parameter_path
+from .params import flatten_params
+from .request import FrontendAnalysis, FrontendCompileRequest, FrontendCompileResult, FrontendEntry
+from .scatter import rewrite_scatters
+from .specialization import specialize_frontend_module
 from .type_parser import AnnotatedType, TypeParser
 
 
@@ -45,8 +48,39 @@ class Compiler:
                 error.msg,
                 SourceLocation(filename, error.lineno or 1, error.offset or 1),
             ) from None
+        return self.compile_module(
+            module,
+            filename,
+            dependencies,
+            declared_features,
+            enabled_features,
+            runtime_entry,
+            runtime_workgroup_size,
+            program_transform,
+            autodiff_planning_policy,
+        )
+
+    def compile_module(
+        self,
+        module: ast.Module,
+        filename: str,
+        dependencies: tuple[tuple[str, str], ...] = (),
+        declared_features: tuple[str, ...] = (),
+        enabled_features: tuple[str, ...] = (),
+        runtime_entry: str | None = None,
+        runtime_workgroup_size: tuple[int, int, int] | None = None,
+        program_transform: ProgramTransformSpec | None = None,
+        autodiff_planning_policy: str | None = None,
+        textures_read_elsewhere: tuple[str, ...] = (),
+    ) -> str:
+        """Compile a parsed module, which the compile rewrites. Diagnostics name a node's recorded source file, and
+        `filename` for nodes without one."""
+        detach_shared_nodes(module)
+        strip_docstrings(module)
         module = normalize_struct_methods(module, filename)
         context = ModuleContext(filename, runtime_entry=runtime_entry)
+        module = rewrite_scatters(module, context.error)
+        module = flatten_params(module, context.error)
         self._collect_struct_names(module, context)
         type_parser = TypeParser(context)
         self._collect_structs(module, context, type_parser)
@@ -57,6 +91,10 @@ class Compiler:
             )
             for name, fields in sorted(context.structs.items())
         )
+        # Inference reads each function's kind from its single decorator.
+        for node in module.body:
+            if isinstance(node, ast.FunctionDef):
+                self._decorator(node, context)
         self._validate_entry_annotations(module, context)
         module = infer_and_monomorphize_helpers(
             module,
@@ -105,6 +143,7 @@ class Compiler:
                     if node.name == runtime_entry
                     else None
                 ),
+                frozenset(textures_read_elsewhere) if node.name == runtime_entry else frozenset(),
             ).emit()
 
         return emit_mlir_module(
@@ -115,6 +154,7 @@ class Compiler:
             structs=context.structs,
             emit_function=emit_function,
             error=context.error,
+            locations=context.locations,
             program_transform=program_transform,
             autodiff_profiles=self._autodiff_profiles,
         )
@@ -124,7 +164,6 @@ class Compiler:
         input_path: str | Path,
         *,
         specializations: tuple[SpecializationAssignment, ...] = (),
-        specialization_bindings: tuple[tuple[str, str], ...] = (),
         entry: str | None = None,
         program_transform: ProgramTransformSpec | None = None,
     ) -> str:
@@ -137,36 +176,32 @@ class Compiler:
         if entry is None:
             if program_transform is not None:
                 raise ValueError("program transforms require one specialized entry")
-            if any(assignment.type != "bool" for assignment in canonical):
-                raise ValueError("non-Boolean specializations require an entry")
-            if specialization_bindings:
-                raise ValueError("specialization bindings require one specialized entry")
-            project = load_project(path, selected_features, entry)
-            return self.compile(project.source, str(path), project.dependencies, project.features, selected_features)
-        return self.compile_request(
-            FrontendCompileRequest(
-                path,
-                entry,
-                canonical,
-                specialization_bindings=specialization_bindings,
-                program_transform=program_transform,
+            project = load_project(path, canonical, entry)
+            return self.compile_module(
+                project.module, str(path), project.dependencies, project.features, selected_features
             )
+        return self.compile_request(
+            FrontendCompileRequest(path, entry, canonical, program_transform=program_transform)
         ).mlir
 
     def compile_request(self, request: FrontendCompileRequest) -> FrontendCompileResult:
         cached = frontend_cache.get(request)
         if cached is not None:
-            self._helper_specializations = cached.helper_specializations
-            self._typed_functions = cached.typed_functions
-            self._autodiff_profiles = cached.autodiff_profiles
-            self._entry_workgroup_size = cached.entry_workgroup_size
             return cached
+        analysis, dependency_files = self._analyze(request)
+        frontend_cache.put(request, analysis.result, dependency_files)
+        return analysis.result
 
+    def analyze_request(self, request: FrontendCompileRequest) -> FrontendAnalysis:
+        """Compile `request` without the cache, keeping the typed model a cached result drops."""
+        return self._analyze(request)[0]
+
+    def _analyze(self, request: FrontendCompileRequest) -> tuple[FrontendAnalysis, tuple[tuple[Path, str], ...]]:
         selected_features = enabled_features(request.specializations)
-        project = load_project(request.source_path, selected_features, request.entry)
-        specialized_source = specialize_frontend_source(project.source, request)
-        mlir = self.compile(
-            specialized_source,
+        project = load_project(request.source_path, request.specializations, request.entry)
+        specialized_module = specialize_frontend_module(project.module, request)
+        mlir = self.compile_module(
+            clone_tree(specialized_module),
             filename=str(request.source_path),
             dependencies=project.dependencies,
             declared_features=project.features,
@@ -175,21 +210,36 @@ class Compiler:
             runtime_workgroup_size=request.workgroup_size,
             program_transform=request.program_transform,
             autodiff_planning_policy=request.autodiff_planning_policy,
+            textures_read_elsewhere=request.textures_read_elsewhere,
         )
+        typed_entry = next(
+            (function for function in self._typed_functions if function.symbol == request.entry),
+            None,
+        )
+        definition = next(
+            (
+                node
+                for node in specialized_module.body
+                if isinstance(node, ast.FunctionDef) and node.name == request.entry
+            ),
+            None,
+        )
+        if typed_entry is None or definition is None:
+            raise CompileError(
+                f"entry '{request.entry}' has no typed definition", SourceLocation(str(request.source_path), 1, 1)
+            )
         result = FrontendCompileResult(
             mlir,
-            specialized_source,
+            FrontendEntry.of(typed_entry, definition, request),
             project.dependencies,
             project.features,
             request,
             self._helper_specializations,
-            self._typed_functions,
             self._autodiff_profiles,
             self._entry_workgroup_size,
             self._structs,
         )
-        frontend_cache.put(request, result, project.dependency_files)
-        return result
+        return FrontendAnalysis(result, specialized_module, self._typed_functions), project.dependency_files
 
     @staticmethod
     def clear_cache() -> None:
@@ -239,14 +289,14 @@ class Compiler:
         typed_parameters = {parameter.name: parameter for parameter in function.parameters}
 
         def resolve_path(path: str, *, role: str) -> ConcreteType:
-            components = path.split(".")
-            parameter = typed_parameters.get(components[0])
+            root, projection = split_parameter_path(path, typed_parameters)
+            parameter = typed_parameters.get(root)
             if parameter is None:
                 raise context.error(function.source, f"VJP {role} path '{path}' names no entry parameter")
             if parameter.builtin is not None:
                 raise context.error(function.source, f"VJP {role} path '{path}' names a builtin parameter")
             value_type = parameter.type
-            for component in components[1:]:
+            for component in projection:
                 if value_type.kind == "struct":
                     fields = dict(context.structs[value_type.name])
                     field = fields.get(component)
@@ -276,7 +326,7 @@ class Compiler:
             raise context.error(function.source, "compute VJP requires non-empty writable Storage outputs")
         for path in transform.output_cotangents:
             value_type = resolve_path(path, role="output")
-            parameter = typed_parameters[path.split(".", 1)[0]]
+            parameter = typed_parameters[split_parameter_path(path, typed_parameters)[0]]
             if value_type.kind != "tensor_view":
                 raise context.error(function.source, f"VJP output path '{path}' must resolve to TensorView Storage")
             if parameter.access is AccessMode.READ:
@@ -312,9 +362,7 @@ class Compiler:
         for node in module.body:
             if isinstance(node, ast.ClassDef):
                 decorators = {
-                    (
-                        dotted_name(decorator.func) if isinstance(decorator, ast.Call) else dotted_name(decorator) or ""
-                    ).split(".")[-1]
+                    (dotted_name(decorator.func if isinstance(decorator, ast.Call) else decorator) or "").split(".")[-1]
                     for decorator in node.decorator_list
                 }
                 if "struct" not in decorators:
@@ -365,7 +413,7 @@ class Compiler:
         for node in module.body:
             if not isinstance(node, ast.FunctionDef):
                 continue
-            shared = Compiler._is_shared_function(node)
+            shared = is_shared_function(node)
             if shared:
                 context.shared_functions.add(node.name)
             if (
@@ -403,18 +451,6 @@ class Compiler:
                     raise context.error(node.returns, f"shared function '{node.name}' uses a device-only result")
             context.signatures[node.name] = FunctionSignature(tuple(arguments), result)
             context.result_annotations[node.name] = result_annotation
-
-    @staticmethod
-    def _is_shared_function(node: ast.FunctionDef) -> bool:
-        if len(node.decorator_list) != 1:
-            return False
-        decorator = node.decorator_list[0]
-        if not isinstance(decorator, ast.Call) or (dotted_name(decorator.func) or "").split(".")[-1] != "func":
-            return False
-        return any(
-            keyword.arg == "shared" and isinstance(keyword.value, ast.Constant) and keyword.value.value is True
-            for keyword in decorator.keywords
-        )
 
     @staticmethod
     def _decorator(node: ast.FunctionDef, context: ModuleContext) -> tuple[str | None, tuple[int, int, int] | None]:
@@ -486,14 +522,12 @@ def compile_file(
     input_path: str | Path,
     *,
     specializations: tuple[SpecializationAssignment, ...] = (),
-    specialization_bindings: tuple[tuple[str, str], ...] = (),
     entry: str | None = None,
     program_transform: ProgramTransformSpec | None = None,
 ) -> str:
     return Compiler().compile_file(
         input_path,
         specializations=specializations,
-        specialization_bindings=specialization_bindings,
         entry=entry,
         program_transform=program_transform,
     )

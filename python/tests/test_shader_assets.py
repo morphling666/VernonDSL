@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import base64
 import copy
 import gc
@@ -22,11 +23,13 @@ from backend_test_matrix import (
     probe_compiler,
     require_available,
 )
+from native_support import native_available
 from vernon_dsl._program_assets.artifact_io import artifact_extension
 from vernon_dsl._program_assets.capture import CapturedProgram, capture_program
 from vernon_dsl._versions import COMPILER_CONTRACT_VERSION, PROGRAM_VERSION
 from vernon_dsl.bundle import (
     CompiledArtifact,
+    CompiledProgramVariant,
     CompiledStage,
     build_program_manifest,
     build_program_plan,
@@ -74,16 +77,6 @@ def _fake_native(compile_program_result: object) -> Any:
             return getattr(native, name)
 
     return Native()
-
-
-def _native_available() -> bool:
-    try:
-        from vernon_dsl._program_assets.compile_orchestration import _native_module
-
-        _native_module()
-        return True
-    except ProgramCompileError:
-        return False
 
 
 def _deployed_modules(document: Any) -> list[dict[str, Any]]:
@@ -156,6 +149,11 @@ def _assert_exact_boundary_slot(
             expected["access"] = "read_write" if reads and writes else "write" if writes else "read"
     if not input_direction:
         expected["publication"] = "commit_after_success"
+    elif expected["access"] != "read" and not any(
+        other["direction"] == "output" and other["alias_owner"] == expected["alias_owner"]
+        for other in program["abi"]["boundary_slots"]
+    ):
+        expected["publication"] = "in_place"
     test.assertEqual(slot, expected)
 
 
@@ -216,7 +214,7 @@ class ShaderAssetManifestTests(unittest.TestCase):
             "modules/square",
             target,
             (
-                (
+                CompiledProgramVariant(
                     (),
                     {"Module.square": stage},
                     {
@@ -244,6 +242,7 @@ class ShaderAssetManifestTests(unittest.TestCase):
                         ],
                         "abi": {},
                     },
+                    {"Module.square": {"operation": "compute"}},
                 ),
             ),
         )
@@ -296,9 +295,54 @@ asset = vd.program_asset(
             self.assertEqual(resolution.name, "fullscreen_vertex")
             self.assertEqual(resolution.source_path, (package / "fullscreen.py").resolve())
             promoted = load_project(source, entry="fullscreen_vertex")
-            self.assertIn("@vd.vertex", promoted.source)
-            self.assertIn("def fullscreen_vertex(", promoted.source)
+            promoted_source = ast.unparse(promoted.module)
+            self.assertIn("@vd.vertex", promoted_source)
+            self.assertIn("def fullscreen_vertex(", promoted_source)
             self.assertIn("fullscreen.py", dict(promoted.dependencies))
+
+    def test_discovery_follows_files_created_where_a_lookup_missed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "pyproject.toml").write_text("[project]\nname = 'shadowing'\n", encoding="utf-8")
+            game = root / "game"
+            game.mkdir()
+            helper = """
+import vernon_dsl as vd
+
+@vd.func
+def tint() -> vd.f32:
+    return {value}
+"""
+            (root / "helpers.py").write_text(helper.format(value="0.25"), encoding="utf-8")
+            source = game / "main.py"
+            source.write_text(
+                """
+import vernon_dsl as vd
+from helpers import tint
+
+@vd.fragment
+def fragment_main() -> vd.Vector[vd.f32, 4]:
+    return vd.Vector([tint(), 0.0, 0.0, 1.0])
+""",
+                encoding="utf-8",
+            )
+
+            first = load_project(source, entry="fragment_main")
+            self.assertIn("helpers.py", dict(first.dependencies))
+            self.assertIn("0.25", ast.unparse(first.module))
+
+            # The importer's own directory is searched before the project root, so this file now wins.
+            (game / "helpers.py").write_text(helper.format(value="0.75"), encoding="utf-8")
+            shadowed = load_project(source, entry="fragment_main")
+            self.assertIn("game/helpers.py", dict(shadowed.dependencies))
+            shadowed_source = ast.unparse(shadowed.module)
+            self.assertIn("0.75", shadowed_source)
+            self.assertNotIn("0.25", shadowed_source)
+
+            # A nearer pyproject.toml makes game/ the project root, so the module paths are relative to it.
+            (game / "pyproject.toml").write_text("[project]\nname = 'game'\n", encoding="utf-8")
+            rerooted = load_project(source, entry="fragment_main")
+            self.assertEqual(set(dict(rerooted.dependencies)), {"main.py", "helpers.py"})
 
     def test_program_asset_rejects_unsupported_import_entry_forms(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -354,8 +398,8 @@ asset = vd.program_asset(
 """,
                 encoding="utf-8",
             )
-            with self.assertRaisesRegex(ProgramCompileError, "has no symbol 'fullscreen_vertex'"):
-                lint_python_program_asset(reexported, "asset")
+            lint = lint_python_program_asset(reexported, "asset")
+            self.assertIn("fullscreen_vertex", lint.entries)
 
     def test_the_lint_reads_a_declaration_without_executing_it(self) -> None:
         """Cooking evaluates the source; the lint is the part that still promises not to."""
@@ -576,7 +620,7 @@ class Square(vd.Module):
         self,
         source: vd.TensorView[vd.f32, (1,), vd.read],
     ) -> vd.TensorStorage:
-        output = vd.empty_like(source)
+        output = vd.storage.empty_like(source)
         square(source, output)
         return output
 
@@ -603,7 +647,7 @@ module_vjp_asset = vd.program_asset(
     def test_all_five_authored_forms_produce_only_captured_program(self) -> None:
         from vernon_dsl._program_assets.source import load_program_asset_declaration
 
-        if not _native_available():
+        if not native_available():
             self.skipTest("native Vernon extension is not built")
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "capture_forms.py"
@@ -728,7 +772,7 @@ class GraphicsTargetFormatTests(unittest.TestCase):
         self.assertEqual(vd.program_asset(id="compute", program=compute).id, "compute")
 
     def test_bare_kernel_cooks_symbolic_dispatch_controls(self) -> None:
-        if not _native_available():
+        if not native_available():
             self.skipTest("native Vernon extension is not built")
         source = Path(__file__).with_name("program_asset_fixture.py")
         with tempfile.TemporaryDirectory() as directory:
@@ -760,6 +804,28 @@ class GraphicsTargetFormatTests(unittest.TestCase):
                 {"control": {"value": values["input.__grid_z"]["id"]}},
             ],
         )
+
+    def test_module_without_outputs_publishes_its_input_writes_in_place(self) -> None:
+        if not native_available():
+            self.skipTest("native Vernon extension is not built")
+        source = Path(__file__).with_name("program_asset_fixture.py")
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = cook_program_asset(
+                program_asset=f"{source}:in_place_scale_asset",
+                output=directory,
+                target="cpu",
+            )
+            document = json.loads(manifest.read_text(encoding="utf-8"))
+
+        program = document["variants"][0]["program"]
+        slots = program["abi"]["boundary_slots"]
+        for index, slot in enumerate(slots):
+            self.assertEqual(slot["id"], index)
+            _assert_exact_boundary_slot(self, program, slot)
+        self.assertFalse([slot for slot in slots if slot["direction"] == "output"])
+        values = next(slot for slot in slots if slot["path"] == "values")
+        self.assertEqual((values["access"], values["publication"]), ("read_write", "in_place"))
+        self.assertEqual(values["outer_shape"], [-1])
 
 
 _BARE_PIPELINE_ASSET = """
@@ -806,7 +872,7 @@ class BarePipelineAssetCookTests(unittest.TestCase):
         format: str = "rgba16_float",
         extra: str = "",
     ) -> dict[str, Any]:
-        if not _native_available():
+        if not native_available():
             self.skipTest("native Vernon extension is not built")
         source = Path(directory) / f"{name}.py"
         source.write_text(_BARE_PIPELINE_ASSET.format(format=format, extra=extra), encoding="utf-8")
@@ -873,7 +939,7 @@ class BarePipelineAssetCookTests(unittest.TestCase):
     def test_every_variant_of_a_canonical_asset_is_deployed(self) -> None:
         """Canonical deployment used to refuse more than one variant, and its caller split the plan to get around it."""
 
-        if not _native_available():
+        if not native_available():
             self.skipTest("native Vernon extension is not built")
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "multi.py"
@@ -923,8 +989,87 @@ asset = vd.program_asset(
                 [[], [{"name": "TINTED", "value": {"tag": "bool", "value": True}}]],
             )
 
+    def test_a_specialization_only_one_stage_module_declares_selects_that_stage(self) -> None:
+        """Each stage compiled the whole key against its own module graph, so a vertex stage imported from a module
+        without the fragment's specialization rejected it as undeclared."""
+
+        if not native_available():
+            self.skipTest("native Vernon extension is not built")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "screen.py").write_text(
+                """
+from typing import Annotated
+
+import vernon_dsl as vd
+
+
+@vd.vertex
+def fullscreen_vertex(
+    vertex_index: Annotated[vd.u32, vd.builtin("vertex_index")],
+) -> Annotated[vd.Vector[vd.f32, 4], vd.builtin("position")]:
+    x = 3.0 if vertex_index == 1 else -1.0
+    y = 3.0 if vertex_index == 2 else -1.0
+    return vd.Vector([x, y, 0.0, 1.0])
+""",
+                encoding="utf-8",
+            )
+            source = root / "tinted.py"
+            asset = """
+import vernon_dsl as vd
+from screen import fullscreen_vertex
+
+TINTED = vd.specialization("tinted", vd.bool)
+
+
+@vd.fragment
+def fragment_main() -> vd.Vector[vd.f32, 4]:
+    if TINTED:
+        return vd.Vector([1.0, 0.0, 0.0, 1.0])
+    return vd.Vector([1.0, 1.0, 1.0, 1.0])
+
+
+asset = vd.program_asset(
+    id="shaders/tinted",
+    program=vd.pipeline(
+        fullscreen_vertex,
+        fragment_main,
+        targets=vd.target_formats(colors={{0: vd.rgba8_unorm}}),
+    ),
+    variants={variants},
+)
+"""
+            source.write_text(asset.format(variants="({TINTED: True}, {TINTED: False})"), encoding="utf-8")
+            manifest = cook_program_asset(program_asset=f"{source}:asset", output=root / "out", target="vulkan")
+            document = json.loads(manifest.read_text(encoding="utf-8"))
+            self.assertEqual(
+                [variant["key"] for variant in document["variants"]],
+                [
+                    [{"name": "tinted", "value": {"tag": "bool", "value": False}}],
+                    [{"name": "tinted", "value": {"tag": "bool", "value": True}}],
+                ],
+            )
+            deployed = {
+                canonical_json(
+                    [
+                        module["blob"]
+                        for artifact in variant["artifact_system"]["artifacts"].values()
+                        for module in artifact["modules"]
+                    ]
+                )
+                for variant in document["variants"]
+            }
+            self.assertEqual(len(deployed), 2)
+
+            source.write_text(
+                asset.format(variants='({TINTED: True, vd.specialization("absent", vd.bool): True},)'),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(vd.CompileError, "requested undeclared specialization"):
+                cook_program_asset(program_asset=f"{source}:asset", output=root / "rejected", target="vulkan")
+
     def test_typed_specialization_cooks_distinct_program_variants(self) -> None:
-        if not _native_available():
+        if not native_available():
             self.skipTest("native Vernon extension is not built")
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "typed_variant.py"
@@ -979,7 +1124,7 @@ asset = vd.program_asset(
     def test_a_graphics_vjp_asset_is_refused_as_an_unsupported_capability(self) -> None:
         """One diagnostic, not the contradictory demand for a rule set that no graphics VJP could ever use."""
 
-        if not _native_available():
+        if not native_available():
             self.skipTest("native Vernon extension is not built")
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "graphics_vjp.py"
@@ -1099,7 +1244,7 @@ class ShaderAssetCookTests(unittest.TestCase):
         self.assertEqual(encoded["reflection"], reflection)
 
     def test_module_single_compute_cooks_canonical_program(self) -> None:
-        if not _native_available():
+        if not native_available():
             self.skipTest("native Vernon extension is not built")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1120,7 +1265,7 @@ class Square(vd.Module):
         self,
         source: vd.TensorView[vd.f32, (1,), vd.read],
     ) -> vd.TensorStorage:
-        output = vd.empty_like(source)
+        output = vd.storage.empty_like(source)
         square(source, output)
         return output
 
@@ -1204,9 +1349,24 @@ asset = vd.program_asset(id="module/square", program=Square())
                     }
                     deployed = build_program_manifest(plan, descriptors)
                     artifact_system = deployed["variants"][0]["artifact_system"]
-                    host = None
-                    if backend_row.rhi_backend is None:
-                        runtime = native.Runtime(native.RuntimeBackend.CPU)
+                    backend = getattr(native.RuntimeBackend, backend_row.runtime_backend)
+                    owned_context = target_name in {"opengl", "opengles"}
+                    if lifecycle_hooks:
+                        gc.collect()
+                        native._reset_lifecycle_test_counts()
+                    if owned_context:
+                        version = (4, 3) if target_name == "opengl" else (3, 1)
+                        try:
+                            host = native.HalDevice.create_owned_opengl(backend, *version)
+                        except RuntimeError as error:
+                            self.skipTest(str(error))
+                    else:
+                        host = native.HalDevice(backend)
+                    host_refcount = sys.getrefcount(host)
+                    runtime = host.create_runtime()
+                    self.assertEqual(sys.getrefcount(host), host_refcount)
+                    compiled_stages = []
+                    if target_name == "cpu":
                         compiled_stages = [
                             (stage.metadata["symbol"], stage.entry, result) for stage, result in retained
                         ]
@@ -1215,24 +1375,6 @@ asset = vd.program_asset(id="module/square", program=Square())
                         # runtime must not read the original object files.
                         for descriptor in descriptors.values():
                             (runtime_root / descriptor["path"]).unlink()
-                    else:
-                        backend = getattr(native.RhiBackend, backend_row.rhi_backend)
-                        owned_context = target_name in {"opengl", "opengles"}
-                        if lifecycle_hooks:
-                            gc.collect()
-                            native._reset_lifecycle_test_counts()
-                        if owned_context:
-                            version = (4, 3) if target_name == "opengl" else (3, 1)
-                            try:
-                                host = native.RhiHost.create_owned_opengl(backend, *version)
-                            except RuntimeError as error:
-                                self.skipTest(str(error))
-                        else:
-                            host = native.RhiHost(backend)
-                        host_refcount = sys.getrefcount(host)
-                        runtime = host.create_runtime()
-                        self.assertEqual(sys.getrefcount(host), host_refcount)
-                        compiled_stages = []
                     runtime_refcount = sys.getrefcount(runtime)
                     loaded = runtime.load_in_memory_program(
                         canonical_json(deployed).encode(),
@@ -1246,7 +1388,6 @@ asset = vd.program_asset(id="module/square", program=Square())
                     output_buffer = None
 
                     if target_name != "cpu":
-                        assert host is not None
                         source_buffer = host.create_buffer(source_array.nbytes)
                         output_buffer = host.create_buffer(output_array.nbytes)
                         source_buffer.upload(source_array.tobytes())
@@ -1260,39 +1401,21 @@ asset = vd.program_asset(id="module/square", program=Square())
                         source_buffer: object | None = source_buffer,
                         output_buffer: object | None = output_buffer,
                     ) -> np.ndarray:
-                        invocation = loaded.program_instance().begin_invocation()
-                        builder = invocation.builder
+                        schedule = native._ProgramSchedule(loaded)
+                        builder = schedule.builder()
                         if target_name == "cpu":
                             for parameter, array in zip(loaded.parameters, (source_array, output_array), strict=True):
-                                prepared = builder.prepare_host_tensor(parameter.slot, array)
-                                invocation.bind(
-                                    parameter.slot,
-                                    ("test", parameter.slot),
-                                    lambda prepared=prepared: prepared,
-                                )
+                                builder.argument(builder.prepare_host_tensor(parameter.slot, array))
                         else:
                             assert source_buffer is not None
                             assert output_buffer is not None
                             for parameter, buffer in zip(
-                                loaded.parameters,
-                                (source_buffer, output_buffer),
-                                strict=True,
+                                loaded.parameters, (source_buffer, output_buffer), strict=True
                             ):
-                                prepared = builder.prepare_rhi_tensor(
-                                    parameter.slot,
-                                    buffer,
-                                    parameter.access,
-                                    [1],
-                                    [4],
+                                builder.argument(
+                                    builder.prepare_device_tensor(parameter.slot, buffer, parameter.access, [1], [4])
                                 )
-                                invocation.bind(
-                                    parameter.slot,
-                                    ("test", parameter.slot),
-                                    lambda prepared=prepared: prepared,
-                                )
-                        outcome = invocation.execute()
-                        self.assertTrue(outcome.ok, outcome.error)
-                        invocation.commit()
+                        schedule.timeline.wait(schedule.call(builder, []))
                         if output_buffer is not None:
                             return np.frombuffer(output_buffer.download(), dtype=np.float32)
                         return output_array
@@ -1347,15 +1470,15 @@ asset = vd.program_asset(id="module/square", program=Square())
                     del runtime
                     host = None
                     gc.collect()
-                    if backend_row.rhi_backend is not None and lifecycle_hooks:
+                    if lifecycle_hooks:
                         self.assertEqual(
                             native._lifecycle_test_counts(),
                             {
                                 "runtimes": 0,
-                                "rhi_devices": 0,
+                                "devices": 0,
                                 "owned_contexts": 0,
                                 "runtime_order": 0,
-                                "rhi_device_order": 0,
+                                "device_order": 0,
                                 "owned_context_order": 0,
                             },
                         )
@@ -1366,18 +1489,69 @@ asset = vd.program_asset(id="module/square", program=Square())
                     np.testing.assert_array_equal(execute_loaded(), np.array([9.0], dtype=np.float32))
                     del execute_loaded, loaded, source_buffer, output_buffer
                     gc.collect()
-                    if backend_row.rhi_backend is not None and lifecycle_hooks:
+                    if lifecycle_hooks:
                         self.assertEqual(
                             native._lifecycle_test_counts(),
                             {
                                 "runtimes": 1,
-                                "rhi_devices": 1,
+                                "devices": 1,
                                 "owned_contexts": int(owned_context),
                                 "runtime_order": 1,
-                                "rhi_device_order": 2,
+                                "device_order": 2,
                                 "owned_context_order": 3 if owned_context else 0,
                             },
                         )
+
+    def test_recooking_prunes_outputs_of_the_previous_cook(self) -> None:
+        if not native_available():
+            self.skipTest("native Vernon extension is not built")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "module_compute.py"
+            source.write_text(
+                """
+import vernon_dsl as vd
+
+@vd.kernel(workgroup_size=(1, 1, 1))
+def square(
+    source: vd.TensorView[vd.f32, (1,), vd.read],
+    output: vd.TensorView[vd.f32, (1,), vd.write],
+) -> None:
+    output[0] = source[0] * source[0]
+
+class Square(vd.Module):
+    def forward(
+        self,
+        source: vd.TensorView[vd.f32, (1,), vd.read],
+    ) -> vd.TensorStorage:
+        output = vd.storage.empty_like(source)
+        square(source, output)
+        return output
+
+asset = vd.program_asset(id="module/square", program=Square())
+""",
+                encoding="utf-8",
+            )
+            cooked = root / "cooked"
+            (cooked / "artifacts").mkdir(parents=True)
+            stale = cooked / "artifacts" / f"{'0' * 64}.obj"
+            stale.write_bytes(b"stale")
+            unrelated = cooked / "README.md"
+            unrelated.write_text("kept", encoding="utf-8")
+
+            manifest = cook_program_asset(program_asset=f"{source}:asset", output=cooked, target="cpu")
+
+            self.assertFalse(stale.exists())
+            self.assertTrue(unrelated.exists())
+            text = manifest.read_text(encoding="utf-8")
+            artifacts = sorted(path.name for path in (cooked / "artifacts").iterdir())
+            self.assertTrue(artifacts)
+            for artifact in artifacts:
+                self.assertIn(artifact, text)
+            self.assertEqual(
+                sorted(path.name for path in cooked.iterdir()),
+                sorted(["README.md", "artifacts", manifest.name]),
+            )
 
     def test_cpu_graphics_pipeline_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -1415,7 +1589,7 @@ asset = vd.program_asset(
                 )
 
     def test_gpu_no_tape_vjp_cooks_canonical_program(self) -> None:
-        if not _native_available():
+        if not native_available():
             self.skipTest("native Vernon extension is not built")
         source = Path(__file__).parents[2] / "source" / "tests" / "fixtures" / "autodiff_gpu_no_tape_asset.py"
         with tempfile.TemporaryDirectory() as directory:
@@ -1438,7 +1612,7 @@ asset = vd.program_asset(
             self.assertEqual(set(program["stages"]), set(variant["artifact_system"]["artifacts"]))
 
     def test_gpu_captured_tape_vjp_cooks_canonical_programs(self) -> None:
-        if not _native_available():
+        if not native_available():
             self.skipTest("native Vernon extension is not built")
 
         source = Path(__file__).parents[2] / "source" / "tests" / "fixtures" / "autodiff_gpu_tape_asset.py"
@@ -1479,7 +1653,7 @@ asset = vd.program_asset(
 
     def test_four_graphics_variants_deploy_canonical_programs(self) -> None:
         root = Path(__file__).parents[2]
-        if not _native_available():
+        if not native_available():
             self.skipTest("native Vernon extension is not built")
         with tempfile.TemporaryDirectory() as directory:
             manifest = cook_program_asset(
@@ -1519,7 +1693,7 @@ asset = vd.program_asset(
 
     def test_python_descriptors_cook_all_runtime_backends(self) -> None:
         root = Path(__file__).parents[2]
-        if not _native_available():
+        if not native_available():
             self.skipTest("native Vernon extension is not built")
         from vernon_dsl._program_assets.compile_orchestration import _native_module
 
@@ -1534,7 +1708,7 @@ asset = vd.program_asset(
                         require_available(probe)
                     continue
                 capabilities = native.target_capabilities(getattr(native.Target, backend.compiler_target))
-                if backend.rhi_backend is not None and capabilities["graphics"]:
+                if backend.architecture != vd.cpu and capabilities["graphics"]:
                     name, asset_id, stages = "triangle_asset", "pipelines/triangle", {"vertex", "fragment"}
                 else:
                     name, asset_id, stages = "scale_asset", "pipelines/scale", {"compute"}
@@ -1550,7 +1724,7 @@ asset = vd.program_asset(
                 reflected_options = document["target"]["options"]
                 self.assertEqual(dict(make_target_options(target, reflected_options).options), reflected_options)
                 self.assertEqual({module["role"] for module in _deployed_modules(document)}, stages)
-                if backend.rhi_backend is None or not capabilities["graphics"]:
+                if backend.architecture == vd.cpu or not capabilities["graphics"]:
                     self.assertEqual(document["type"], "program")
                     program = document["variants"][0]["program"]
                     for index, slot in enumerate(program["abi"]["boundary_slots"]):
@@ -1562,7 +1736,7 @@ asset = vd.program_asset(
                         if boundary["role"] == "input"
                     }
                     self.assertEqual(boundaries["values"]["outer_shape"], [-1])
-                if backend.rhi_backend is not None and capabilities["graphics"]:
+                if backend.architecture != vd.cpu and capabilities["graphics"]:
                     self.assertEqual(document["type"], "program")
                     self.assertNotIn("stage_artifacts", document)
                     self.assertEqual(len(document["variants"]), 2)
@@ -1581,7 +1755,7 @@ asset = vd.program_asset(
 
     def test_cook_only_source_targets_support_graphics_and_compute(self) -> None:
         root = Path(__file__).parents[2]
-        if not _native_available():
+        if not native_available():
             self.skipTest("native Vernon extension is not built")
 
         assets = (
@@ -1589,6 +1763,16 @@ asset = vd.program_asset(
                 root / "python" / "tests" / "cube_map_shader.py",
                 "cube_map_asset",
                 {"vertex", "fragment"},
+            ),
+            (
+                root / "python" / "tests" / "loop_struct_shader.py",
+                "layered_asset",
+                {"vertex", "fragment"},
+            ),
+            (
+                root / "python" / "tests" / "loop_struct_shader.py",
+                "branch_matrix_asset",
+                {"compute"},
             ),
             (
                 root / "python" / "tests" / "program_asset_fixture.py",
@@ -1652,7 +1836,7 @@ asset = vd.program_asset(
 
     def test_vulkan_program_bundle_embeds_verified_spirv(self) -> None:
         root = Path(__file__).parents[2]
-        if not _native_available():
+        if not native_available():
             self.skipTest("native Vernon extension is not built")
         with tempfile.TemporaryDirectory() as directory:
             manifest = cook_program_asset(

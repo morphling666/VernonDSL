@@ -21,6 +21,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/ErrorHandling.h"
 
 #include <limits>
@@ -117,8 +118,8 @@ LogicalResult SwizzleOp::verify() {
 LogicalResult IntrinsicOp::verify() {
     if (getNameAttr().getValue().empty())
         return emitOpError("requires a non-empty intrinsic name");
-    if (getName() != "texture_sample" && getName() != "texture_size" && getName() != "texture_load" &&
-        getName() != "texture_store")
+    if (getName() != "texture_sample" && getName() != "texture_sample_bias" && getName() != "texture_size" &&
+        getName() != "texture_load" && getName() != "texture_store")
         return success();
 
     if (getNumOperands() == 0)
@@ -139,15 +140,19 @@ LogicalResult IntrinsicOp::verify() {
     };
 
     if (getName() == "texture_load" || getName() == "texture_store") {
-        auto texture = dyn_cast<TextureType>(getOperand(0).getType());
-        if (!texture || texture.getAccess() == "sampled")
-            return emitOpError() << getName() << " operand #0 must be a Vernon storage Texture";
         const bool load = getName() == "texture_load";
+        auto texture = dyn_cast<TextureType>(getOperand(0).getType());
+        if (!texture)
+            return emitOpError() << getName() << " operand #0 must be a Vernon Texture";
+        if (!load && texture.getAccess() == "sampled")
+            return emitOpError("texture_store operand #0 must be a Vernon storage Texture");
+        if (texture.isCube())
+            return emitOpError() << getName() << " cannot address texels of a " << texture.getDimension() << " texture";
         if ((load && texture.getAccess() == "write") || (!load && texture.getAccess() == "read"))
             return emitOpError() << getName() << " is incompatible with " << texture.getAccess() << " access";
         if (getNumOperands() != (load ? 2u : 3u) || getNumResults() != (load ? 1u : 0u))
             return emitOpError() << getName() << " has an invalid operand or result count";
-        const int64_t rank = texture.getDimension() == "3d" ? 3 : 2;
+        const int64_t rank = texture.texelCoordinateWidth();
         auto coordinates = shapedWidthAndElement(getOperand(1).getType());
         if (!coordinates || coordinates->first != rank || !coordinates->second.isSignlessInteger(32))
             return emitOpError() << getName() << " coordinates must be a " << rank << "-component i32 vector";
@@ -172,7 +177,7 @@ LogicalResult IntrinsicOp::verify() {
             return emitOpError("texture_size requires a texture and an optional integer lod");
         if (getNumOperands() == 2 && !getOperand(1).getType().isSignlessInteger(32))
             return emitOpError("texture_size lod must be a 32-bit integer scalar");
-        const int64_t expectedResultWidth = texture.getDimension() == "3d" ? 3 : 2;
+        const int64_t expectedResultWidth = texture.sizeWidth();
         auto result = shapedWidthAndElement(getResult().getType());
         if (!result || result->first != expectedResultWidth || !result->second.isSignlessInteger(32))
             return emitOpError() << "texture_size result must be a statically sized rank-one " << expectedResultWidth
@@ -180,14 +185,20 @@ LogicalResult IntrinsicOp::verify() {
         return success();
     }
 
-    if (getNumOperands() < 3 || getNumOperands() > 4)
+    if (getName() == "texture_sample_bias") {
+        if (getNumOperands() != 4)
+            return emitOpError("texture_sample_bias requires texture, sampler, coordinates, and bias");
+        if (!isa<FloatType>(getOperand(3).getType()))
+            return emitOpError("texture_sample_bias operand #3 bias must be a floating-point scalar");
+    } else if (getNumOperands() < 3 || getNumOperands() > 4) {
         return emitOpError("texture_sample requires texture, sampler, coordinates, and optional "
                            "lod");
+    }
     if (!isa<SamplerType>(getOperand(1).getType()))
         return emitOpError("texture_sample operand #1 must be a Vernon sampler");
 
     std::optional<std::pair<int64_t, Type>> coordinates = shapedWidthAndElement(getOperand(2).getType());
-    const int64_t expectedCoordinateWidth = texture.getDimension() == "2d" ? 2 : 3;
+    const int64_t expectedCoordinateWidth = texture.sampleCoordinateWidth();
     if (!coordinates || coordinates->first != expectedCoordinateWidth ||
         coordinates->second != texture.getElementType() || !isa<FloatType>(coordinates->second))
         return emitOpError() << "texture_sample operand #2 must be a statically sized rank-one "
@@ -240,8 +251,9 @@ LogicalResult WorkgroupAllocOp::verify() {
     FailureOr<WorkgroupPhysicalStoragePlan> plan = getWorkgroupPhysicalStoragePlan(type, module);
     if (failed(plan))
         return emitOpError("cannot derive a finite canonical physical storage plan");
-    if (plan->totalPhysicalBytes > kPortableWorkgroupStorageLimit)
-        return emitOpError("exceeds the portable 16 KiB workgroup storage limit");
+    if (plan->totalPhysicalBytes > kMaxWorkgroupStorageLimit)
+        return emitOpError() << "exceeds " << kMaxWorkgroupStorageLimit / 1024
+                             << " KiB, the most workgroup storage any target allows";
     return success();
 }
 
@@ -265,6 +277,8 @@ LogicalResult StoreOp::verify() {
         return emitOpError("cannot store through a read-only TensorView");
     if (getIndices().size() != type.getShape().size())
         return emitOpError("requires one index per TensorView dimension");
+    if (getDistinct() && type.getAddressSpace() != "device")
+        return emitOpError("distinct requires a device TensorView");
     return getValue().getType() == type.getElementType() ? success()
                                                          : emitOpError("value type must match the element type");
 }
@@ -272,6 +286,8 @@ LogicalResult StoreOp::verify() {
 static bool isFloatingAtomicAddPayload(Type type) {
     if (type.isF16() || type.isF32() || type.isF64())
         return true;
+    if (auto tuple = dyn_cast<TupleType>(type))
+        return tuple.size() && llvm::all_of(tuple.getTypes(), isFloatingAtomicAddPayload);
     auto shaped = dyn_cast<ShapedType>(type);
     return shaped && shaped.hasStaticShape() && isFloatingAtomicAddPayload(shaped.getElementType());
 }
@@ -286,7 +302,7 @@ static LogicalResult verifyAtomicPayload(Operation *operation, TensorViewType vi
     if (kind != "add" && elementType.isSignlessInteger(32))
         return success();
     return operation->emitOpError(
-        "requires matching i32 types, or f16/f32/f64 scalar or statically shaped tensor types for atomic add");
+        "requires matching i32 types, or f16/f32/f64 scalar, statically shaped tensor or tuple types for atomic add");
 }
 
 LogicalResult AtomicOp::verify() {
@@ -319,14 +335,8 @@ static LogicalResult verifyAccumulationContribution(Operation *operation, Value 
     if (indices.size() != view.getShape().size())
         return operation->emitOpError("requires one index per TensorView dimension");
     Type elementType = view.getElementType();
-    Type scalarType = elementType;
-    if (auto shaped = dyn_cast<ShapedType>(elementType)) {
-        if (!shaped.hasStaticShape())
-            return operation->emitOpError("requires statically shaped gradient elements");
-        scalarType = shaped.getElementType();
-    }
-    if (!scalarType.isF16() && !scalarType.isF32() && !scalarType.isF64())
-        return operation->emitOpError("requires floating scalar or tensor gradient storage");
+    if (!isFloatingAtomicAddPayload(elementType))
+        return operation->emitOpError("requires floating scalar, statically shaped tensor or tuple gradient storage");
     if (value.getType() != elementType)
         return operation->emitOpError("contribution type must match the storage element type");
     return success();
@@ -382,6 +392,38 @@ LogicalResult BarrierOp::verify() {
         return emitOpError("barrier ordering must be acquire, release, acquire_release, or sequential");
     if (getScope() != "workgroup" && getScope() != "device")
         return emitOpError("barrier scope must be workgroup or device");
+    return success();
+}
+
+std::optional<SubgroupReduction> mlir::vernon::parseSubgroupReduction(StringRef kind) {
+    return llvm::StringSwitch<std::optional<SubgroupReduction>>(kind)
+        .Case("add", SubgroupReduction::Add)
+        .Case("min", SubgroupReduction::Min)
+        .Case("max", SubgroupReduction::Max)
+        .Case("umin", SubgroupReduction::UMin)
+        .Case("umax", SubgroupReduction::UMax)
+        .Default(std::nullopt);
+}
+
+LogicalResult SubgroupReduceOp::verify() {
+    const std::optional<SubgroupReduction> reduction = parseSubgroupReduction(getKind());
+    if (!reduction)
+        return emitOpError("subgroup reduction kind must be add, min, max, umin, or umax");
+    if ((*reduction == SubgroupReduction::UMin || *reduction == SubgroupReduction::UMax) &&
+        !getValue().getType().isInteger())
+        return emitOpError("unsigned subgroup reductions take integers");
+    return success();
+}
+
+LogicalResult DiscardFragmentOp::verify() {
+    for (Operation *parent = (*this)->getParentOp(); parent; parent = parent->getParentOp()) {
+        auto stage = parent->getAttrOfType<StringAttr>("vernon.stage");
+        if (!stage)
+            continue;
+        if (stage.getValue() != "fragment")
+            return emitOpError("is valid only in fragment entries");
+        return success();
+    }
     return success();
 }
 

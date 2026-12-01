@@ -1,4 +1,4 @@
 [vernon]
-release = "0.1.2"
+release = "0.1.3"
 compiler_contract = 1
-program = 1
+program = 2

@@ -11,11 +11,9 @@ std::vector<std::string> derivativeGroupLeaves(const nb::handle &group) {
 
 } // namespace
 
-nb::dict PythonPullback::applyGroupedWithOptions(const nb::object &cotangent, const nb::object &gradientGroups,
-                                                 const nb::object &cotangentGroups, const nb::object &carrierShape,
-                                                 const nb::object &context, const nb::callable &admit,
-                                                 const VernonPullbackApplyOptions *options) {
-    (void)carrierShape;
+nb::dict PythonPullback::applyGrouped(const nb::object &cotangent, const nb::object &gradientGroups,
+                                      const nb::object &cotangentGroups, const nb::object &context,
+                                      const nb::callable &admit) {
     const size_t cotangentGroupCount = nb::len(cotangentGroups);
     nb::object nativeCotangent = nb::none();
     if (!cotangent.is_none()) {
@@ -40,7 +38,7 @@ nb::dict PythonPullback::applyGroupedWithOptions(const nb::object &cotangent, co
         nativeCotangent = std::move(supplied);
     }
 
-    nb::dict leafResults = applyImpl(nativeCotangent, context, admit, options);
+    nb::dict leafResults = applyImpl(nativeCotangent, context, admit);
     nb::dict grouped;
     for (nb::handle group : nb::iter(gradientGroups)) {
         const std::vector<std::string> paths = derivativeGroupLeaves(group);
@@ -93,7 +91,7 @@ PythonAdMetadata adInputLeafMetadata(VernonProgramExecutable *executable, const 
     return result;
 }
 
-nb::object resolveProgramInputLeaf(const nb::dict &inputs, const std::string &leafPath) {
+std::string programInputName(const nb::dict &inputs, const std::string &leafPath) {
     std::string root;
     nb::list keys(inputs.attr("keys")());
     for (size_t index = 0; index < keys.size(); ++index) {
@@ -105,6 +103,11 @@ nb::object resolveProgramInputLeaf(const nb::dict &inputs, const std::string &le
                 root = key;
         }
     }
+    return root;
+}
+
+nb::object resolveProgramInputLeaf(const nb::dict &inputs, const std::string &leafPath) {
+    const std::string root = programInputName(inputs, leafPath);
     if (root.empty())
         throw std::invalid_argument("missing Program autodiff input '" + leafPath + "'");
     nb::object value = nb::borrow<nb::object>(inputs[nb::str(root.c_str())]);
@@ -136,6 +139,8 @@ nb::object resolveProgramInputLeaf(const nb::dict &inputs, const std::string &le
             nb::str key(component.c_str());
             if (!fields.is_none() && nb::cast<bool>(fields.attr("__contains__")(key)))
                 value = value.attr("__getitem__")(key);
+            else if (nb::isinstance<nb::tuple>(value))
+                value = value.attr("__getitem__")(std::stoul(component));
             else
                 value = nb::module_::import_("numpy").attr("take")(value, std::stoul(component),
                                                                    nb::arg("axis") = tensorRank);

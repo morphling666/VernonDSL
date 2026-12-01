@@ -31,7 +31,7 @@ void collectLikeCaptures(const llvm::json::Array &values, int64_t start, const s
     int64_t current = start;
     while (seen.insert(current).second) {
         considerCapture(current, available, forwardValues, captures);
-        const llvm::json::Object *value = findJsonObjectByIntegerId(values, current);
+        const llvm::json::Object *value = programValueById(values, current);
         if (!value)
             return;
         if (const std::optional<int64_t> like = value->getInteger("like"))
@@ -118,8 +118,7 @@ void collectProgramBackwardCaptures(const llvm::json::Object &execution, std::se
                     for (const llvm::json::Value &operand : *operands)
                         if (std::optional<int64_t> value = operand.getAsInteger()) {
                             considerCapture(*value, available, forwardValues, captures);
-                            const llvm::json::Object *row =
-                                values ? findJsonObjectByIntegerId(*values, *value) : nullptr;
+                            const llvm::json::Object *row = values ? programValueById(*values, *value) : nullptr;
                             if (row && valueHasDynamicExtents(*row))
                                 collectLikeCaptures(*values, *value, available, forwardValues, captures);
                         }

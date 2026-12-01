@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from functools import lru_cache
+from importlib import import_module
 from types import MappingProxyType
 from typing import Any
 
@@ -14,14 +16,15 @@ from .autodiff_profiles import (
     build_structured_profile_plan,
     structured_profile_symbols,
 )
-from .model import AccessMode, ConcreteType, TypedFunctionInstance
-from .request import FrontendCompileResult
+from .model import AccessMode, ConcreteType
+from .parameter_paths import split_parameter_path
+from .request import FrontendCompileResult, FrontendEntry
 
 
 @dataclass(frozen=True)
 class StructuredVjpBuild:
     transform: ProgramTransformSpec
-    entry: TypedFunctionInstance
+    entry: FrontendEntry
     plan: AutodiffProfilePlan
     profiles: Mapping[str, str]
     uses_dynamic_tape: bool
@@ -32,6 +35,13 @@ class StructuredVjpBuild:
     cost_components: Mapping[str, int]
     selected_policy: str
     whole_dispatch_retention_permitted: bool
+
+
+@lru_cache(maxsize=256)
+def overwritten_storage_arguments(mlir: str, entry: str) -> frozenset[str]:
+    """The entry's TensorView arguments of which one invocation may store an element over an earlier write of its
+    own; a VJP consumes their output cotangents, on a copy."""
+    return frozenset(import_module("vernon_dsl._native")._overwritten_storage_arguments(mlir, entry))
 
 
 def _validate_nonoverlapping_paths(paths: tuple[str, ...], role: str) -> None:
@@ -51,7 +61,7 @@ def resolve_vjp_transform(
 
 
 def _validate_selected_outputs(
-    entry: TypedFunctionInstance,
+    entry: FrontendEntry,
     transform: ProgramTransformSpec,
     structs: dict[str, tuple[tuple[str, ConcreteType], ...]],
 ) -> tuple[tuple[str, ConcreteType], ...]:
@@ -62,7 +72,7 @@ def _validate_selected_outputs(
     parameters = {parameter.name: parameter for parameter in entry.parameters}
     selected: list[tuple[str, ConcreteType]] = []
     for path in transform.output_cotangents:
-        root = path.split(".", 1)[0]
+        root = split_parameter_path(path, parameters)[0]
         parameter = parameters.get(root)
         if parameter is None:
             raise ValueError(f"VJP output path {path!r} names no entry parameter")
@@ -90,12 +100,7 @@ def is_structured_vjp_abi_eligible(
     frontend: FrontendCompileResult,
     transform: ProgramTransformSpec,
 ) -> bool:
-    entry = next(
-        (function for function in frontend.typed_functions if function.symbol == frontend.request.entry),
-        None,
-    )
-    if entry is None:
-        return False
+    entry = frontend.entry
     structs = dict(frontend.structs)
     try:
         _validate_selected_outputs(entry, transform, structs)
@@ -106,7 +111,7 @@ def is_structured_vjp_abi_eligible(
         _validate_nonoverlapping_paths(transform.wrt, "wrt")
         _validate_nonoverlapping_paths(transform.output_cotangents, "output")
         for path in transform.wrt:
-            root = path.split(".", 1)[0]
+            root = split_parameter_path(path, parameters)[0]
             if root not in parameters or parameters[root].builtin is not None:
                 return False
             value_type = _resolve_path(path, {name: value.type for name, value in parameters.items()}, structs)
@@ -140,12 +145,7 @@ def build_structured_vjp(
         frontend = Compiler().compile_request(
             replace(frontend.request, autodiff_planning_policy=transform.planning_policy)
         )
-    entry = next(
-        (function for function in frontend.typed_functions if function.symbol == frontend.request.entry),
-        None,
-    )
-    if entry is None:
-        raise ValueError("structured VJP frontend produced no typed entry")
+    entry = frontend.entry
     _validate_nonoverlapping_paths(transform.wrt, "wrt")
     _validate_nonoverlapping_paths(transform.output_cotangents, "output")
     if not is_structured_vjp_abi_eligible(frontend, transform):
@@ -180,6 +180,7 @@ def build_structured_vjp(
         str(transformed.selected_policy),
         bool(transformed.whole_dispatch_retention_permitted),
         frontend.entry_workgroup_size or (1, 1, 1),
+        overwritten_storage_arguments(frontend.mlir, entry.symbol),
     )
     profiles = MappingProxyType(dict(transformed.profiles(plan.identity)))
     storage_kinds = {

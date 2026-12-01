@@ -96,7 +96,7 @@ def _native_value_abi_nodes(
         for size, alignment, offsets, element_stride in native._plan_value_abi(module, logical_dtypes)
     )
     if not nodes:
-        raise ValueError(f"{value_type.mlir} has no finite canonical Value ABI")
+        raise ValueError(f"{value_type.spelling} has no finite canonical Value ABI")
     return nodes
 
 
@@ -107,6 +107,11 @@ def value_abi_extent(
     nodes = _native_value_abi_nodes(value_type, struct_fields)
     size, alignment, _, _ = nodes[0]
     return size, alignment
+
+
+# The most workgroup storage any target gives a kernel, the CPU's (kMaxWorkgroupStorageLimit); each target's compile
+# checks its own limit.
+MAX_WORKGROUP_STORAGE = 64 * 1024
 
 
 def workgroup_physical_bytes(

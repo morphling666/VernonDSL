@@ -1,12 +1,9 @@
 from __future__ import annotations
 
 import dataclasses
-import math
 import weakref
 from dataclasses import dataclass, field
 from typing import Any
-
-import numpy as np
 
 from ..ad import ProgramExpression
 from ..bundle import make_target_options
@@ -43,7 +40,6 @@ class _CompiledKernelVjp:
     invocation: Any
     parameter_names: tuple[str, ...]
     output_recipe: Any
-    workgroup_size: tuple[int, int, int]
     dependency_hashes: tuple[tuple[Any, str], ...]
 
 
@@ -86,13 +82,14 @@ def _compile_kernel_vjp(expression: ProgramExpression) -> _CompiledKernelVjp:
             kernel,
             transform=expression.transform,
         )
+        # Capability validation must precede the output recipe: forward-only Texture outputs have no recipe.
+        compiled = compile_program_autodiff(parsed, template)
         _, output_recipe = _capture_recipes(capture, invocation.outputs)
         return _CompiledKernelVjp(
-            compile_program_autodiff(parsed, template),
+            compiled,
             invocation,
             parameter_names,
             output_recipe,
-            kernel._workgroup_size,
             kernel._dependency_hashes(frontend),
         )
 
@@ -114,9 +111,10 @@ def execute_direct_vjp(
             raise TypeError("grid is required for single-entry structured VJP execution")
         _validate_grid(grid)
         specialization = _compile_kernel_vjp(expression)
-        if len(arguments) != len(specialization.parameter_names):
-            raise TypeError(f"single-entry VJP expects {len(specialization.parameter_names)} launch arguments")
-        inputs = dict(zip(specialization.parameter_names, arguments, strict=True))
+        kernel = expression.program
+        inputs = dict(kernel._launch_leaves(kernel._lower(), arguments))
+        if tuple(inputs) != specialization.parameter_names:
+            raise TypeError(f"single-entry VJP expects launch parameters {specialization.parameter_names}")
         inputs.update(dict(zip(("__grid_x", "__grid_y", "__grid_z"), grid, strict=True)))
         invocation = dataclasses.replace(
             specialization.invocation,
@@ -124,34 +122,17 @@ def execute_direct_vjp(
             outputs=specialization.output_recipe.resolve(inputs, ()),
         )
         _, pullback = specialization.compiled.invoke(invocation)
-        extent = tuple(count * size for count, size in zip(grid, specialization.workgroup_size, strict=True))
-        carrier_shape = () if extent == (1, 1, 1) else tuple(reversed(extent))
-        return None, _KernelPullback(pullback, carrier_shape, context)
+        return None, _KernelPullback(pullback, context)
 
 
 @dataclass
 class _KernelPullback:
     pullback: Any
-    carrier_shape: tuple[int, ...]
     context: _InvocationContext
 
     def __call__(self, cotangent: Any = None) -> dict[str, Any]:
         with _use_invocation_context(self.context):
-            return self.pullback.apply_with_carrier(self._canonical_cotangent(cotangent), ())
-
-    def _canonical_cotangent(self, cotangent: Any) -> Any:
-        if cotangent is None or not self.carrier_shape:
-            return cotangent
-        if isinstance(cotangent, dict):
-            return {path: self._canonical_cotangent(value) for path, value in cotangent.items()}
-        source = cotangent.to_numpy() if hasattr(cotangent, "to_numpy") else cotangent
-        array = np.asarray(source)
-        rank = len(self.carrier_shape)
-        if tuple(array.shape[:rank]) == self.carrier_shape:
-            if math.prod(array.shape[rank:]) == math.prod(self.carrier_shape):
-                return array.sum(axis=tuple(range(rank)))
-            return array[(0,) * rank]
-        return cotangent
+            return self.pullback(cotangent)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.pullback, name)

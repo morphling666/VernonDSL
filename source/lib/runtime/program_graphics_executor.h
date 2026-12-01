@@ -2,21 +2,24 @@
 #define VERNON_RUNTIME_PROGRAM_GRAPHICS_EXECUTOR_H
 
 #include "graphics_invocation_planner.h"
-#include "program_execution/program_invocation_state.h"
 #include "program_execution_manifest.h"
-#include "resolved_execution_plan.h"
 
-#include <functional>
 #include <string>
+#include <vector>
 
 namespace vernon::runtime {
 
-using ResolveProgramRenderPass = std::function<const VernonRenderPass *(uint32_t control)>;
+// A graphics Node's compiled pipeline state as drawn; `state` points into `colorBlends`, so it never moves.
+struct ProgramGraphicsState {
+    ProgramGraphicsState() = default;
+    ProgramGraphicsState(const ProgramGraphicsState &) = delete;
+    ProgramGraphicsState &operator=(const ProgramGraphicsState &) = delete;
 
-bool bindProgramGraphicsControlResources(VernonRuntimeContext &context, const program::Program &program,
-                                         const program::Graph &graph, const program::ResolvedExecutionPlan &resolved,
-                                         program_execution::ProgramInvocationState &invocation,
-                                         const ResolveProgramRenderPass &resolveRenderPass, std::string &error);
+    void describe(const program::GraphicsOperation &operation);
+
+    VernonGraphicsState state{};
+    std::vector<VernonColorBlendState> colorBlends;
+};
 
 /// Check the bound render target against the attachment signature the Program was compiled for.
 ///
@@ -24,7 +27,7 @@ bool bindProgramGraphicsControlResources(VernonRuntimeContext &context, const pr
 /// one signature cannot draw into a target with another. The manifest records the compatible formats per attachment;
 /// this rejects a target outside that set instead of leaving the mismatch to the backend.
 bool checkProgramGraphicsAttachmentSignature(const program::GraphicsOperation &graphics,
-                                             const PlannedGraphicsInvocation &plan, std::string &error);
+                                             const PlannedRenderTargets &plan, std::string &error);
 
 } // namespace vernon::runtime
 

@@ -37,6 +37,19 @@ program::ProgramVjpOptions programVjpOptions(std::initializer_list<unsigned> wrt
     return options;
 }
 
+KernelHostConstantLeaf integerLeaf(int64_t value) {
+    KernelHostConstantLeaf leaf;
+    leaf.integer = value;
+    return leaf;
+}
+
+KernelHostConstantLeaf floatLeaf(double value) {
+    KernelHostConstantLeaf leaf;
+    leaf.kind = KernelHostConstantLeaf::Kind::Float;
+    leaf.floating = value;
+    return leaf;
+}
+
 class VernonStructuredVjpTest : public testing::Test {
 protected:
     VernonStructuredVjpTest() {
@@ -102,7 +115,15 @@ module {
         EXPECT_EQ(capture.getInt(), index);
     }
     EXPECT_FALSE(backward.getArgAttrOfType<IntegerAttr>(2, program::kCaptureForwardValueAttr));
-    EXPECT_EQ(backward.getBody().front().getOperations().size(), 3u);
+    // Each adjoint scales the cotangent by a retained operand; neither recomputes the product.
+    SmallVector<arith::MulFOp> products;
+    backward.walk([&](arith::MulFOp operation) { products.push_back(operation); });
+    ASSERT_EQ(products.size(), 2u);
+    for (arith::MulFOp product : products) {
+        const llvm::SmallDenseSet<Value> operands = {product.getLhs(), product.getRhs()};
+        EXPECT_TRUE(operands.contains(backward.getArgument(2)));
+        EXPECT_TRUE(operands.contains(backward.getArgument(0)) || operands.contains(backward.getArgument(1)));
+    }
 }
 
 TEST_F(VernonStructuredVjpTest, ProgramVjpStopsAtStorageAllocIntrinsics) {
@@ -418,6 +439,15 @@ module {
     ASSERT_EQ(backward.getNumArguments(), 1u);
     EXPECT_EQ(accumulations.front().getLhs(), backward.getArgument(0));
     EXPECT_EQ(accumulations.front().getRhs(), backward.getArgument(0));
+    // The summed Value adjoint moves into the gradient, a Storage of one element, by the Storage copy.
+    auto gradient = dyn_cast<TensorViewType>(backward.getResultTypes().front());
+    ASSERT_TRUE(gradient);
+    EXPECT_TRUE(gradient.getShape().empty());
+    EXPECT_EQ(gradient.getElementType(), accumulations.front().getType());
+    auto copy = backward.getBody().front().getTerminator()->getOperand(0).getDefiningOp<program::ComputeOp>();
+    ASSERT_TRUE(copy);
+    EXPECT_EQ(copy.getCallee(), "vernon.builtin.copy");
+    EXPECT_EQ(copy->getOperand(0), accumulations.front().getResult());
 }
 
 TEST_F(VernonStructuredVjpTest, ProgramVjpScalarizesCanonicalAggregateDerivativeLeaves) {
@@ -460,9 +490,12 @@ module {
     ASSERT_TRUE(succeeded(program::buildProgramVjp(primal, programVjpOptions({0}))));
     auto backward = module->lookupSymbol<func::FuncOp>("backward");
     ASSERT_TRUE(backward);
-    // Shaped Values keep the tensor constructor; the struct payload maps to ABI
-    // leaves. Do not flatten the [2] tensor of Pair into four scalar results.
-    auto derivative = dyn_cast<TensorType>(backward.getResultTypes().front());
+    // The gradient is a Storage of one element of the derivative type. Shaped Values keep the tensor constructor and
+    // the struct payload maps to ABI leaves, so the [2] tensor of Pair does not flatten into four scalar results.
+    auto storage = dyn_cast<TensorViewType>(backward.getResultTypes().front());
+    ASSERT_TRUE(storage);
+    EXPECT_TRUE(storage.getShape().empty());
+    auto derivative = dyn_cast<TensorType>(storage.getElementType());
     ASSERT_TRUE(derivative);
     EXPECT_EQ(llvm::ArrayRef<int64_t>(derivative.getShape()), llvm::ArrayRef<int64_t>({2}));
     auto payload = dyn_cast<TupleType>(derivative.getElementType());
@@ -471,7 +504,7 @@ module {
     for (Type leaf : payload.getTypes())
         EXPECT_EQ(leaf, Float32Type::get(&context));
     unsigned adds = 0;
-    backward.walk([&](IntrinsicOp operation) { adds += operation.getName() == "add"; });
+    backward.walk([&](program::ComputeOp operation) { adds += operation.getCallee() == "vernon.builtin.add"; });
     EXPECT_EQ(adds, 1u);
     EXPECT_TRUE(succeeded(verify(*module)));
     PassManager executable(&context);
@@ -503,10 +536,12 @@ module {
 
 TEST_F(VernonStructuredVjpTest, GeneratesStorageObjectiveProfilesForScalarRules) {
     const std::pair<StringRef, StringRef> cases[] = {
-        {"arith.addf", "%x, %y"}, {"arith.subf", "%x, %y"}, {"arith.mulf", "%x, %y"}, {"arith.divf", "%x, %y"},
-        {"arith.negf", "%x"},     {"math.sin", "%x"},       {"math.cos", "%x"},       {"math.exp", "%x"},
-        {"math.log", "%x"},       {"math.sqrt", "%x"},      {"math.acos", "%x"},      {"math.atan2", "%x, %y"},
-        {"math.absf", "%x"},
+        {"arith.addf", "%x, %y"}, {"arith.subf", "%x, %y"},   {"arith.mulf", "%x, %y"}, {"arith.divf", "%x, %y"},
+        {"arith.negf", "%x"},     {"math.sin", "%x"},         {"math.cos", "%x"},       {"math.exp", "%x"},
+        {"math.log", "%x"},       {"math.sqrt", "%x"},        {"math.acos", "%x"},      {"math.atan2", "%x, %y"},
+        {"math.absf", "%x"},      {"math.asin", "%x"},        {"math.atan", "%x"},      {"math.tan", "%x"},
+        {"math.tanh", "%x"},      {"math.rsqrt", "%x"},       {"math.ceil", "%x"},      {"math.roundeven", "%x"},
+        {"math.trunc", "%x"},     {"math.fma", "%x, %y, %x"},
     };
     for (auto [index, testCase] : llvm::enumerate(cases)) {
         OwningOpRef<ModuleOp> module = parseStorageObjective(testCase.first, testCase.second);
@@ -574,23 +609,11 @@ TEST_F(VernonStructuredVjpTest, NoTapeProfileUsesExplicitPrimalArguments) {
     manager.addPass(createVernonLowerGPUAutodiffPass());
     ASSERT_TRUE(succeeded(manager.run(*module)));
     EXPECT_EQ(result->forward.getNumArguments(), forwardArguments);
-    EXPECT_EQ(result->backward.getNumArguments(), backwardArguments + 4);
+    // Only the two gradient resources: a no-Tape backward reads its cotangent as the output it is shaped like.
+    EXPECT_EQ(result->backward.getNumArguments(), backwardArguments + 2);
     EXPECT_EQ(result->backward.getNumResults(), 0u);
     EXPECT_EQ(
         std::distance(result->backward.getOps<ReduceSumOp>().begin(), result->backward.getOps<ReduceSumOp>().end()), 2);
-    unsigned launchMetadata = 0;
-    unsigned physicalGlobalIds = 0;
-    for (unsigned index = backwardArguments + 2; index < result->backward.getNumArguments(); ++index) {
-        if (auto role = result->backward.getArgAttrOfType<StringAttr>(index, "vernon.autodiff_role");
-            role && role.getValue() == "launch_metadata")
-            ++launchMetadata;
-        if (auto builtin = result->backward.getArgAttrOfType<StringAttr>(index, "vernon.builtin");
-            builtin && builtin.getValue() == "global_invocation_id" &&
-            isa<RankedTensorType>(result->backward.getArgument(index).getType()))
-            ++physicalGlobalIds;
-    }
-    EXPECT_EQ(launchMetadata, 1u);
-    EXPECT_EQ(physicalGlobalIds, 1u);
     EXPECT_TRUE(llvm::none_of(result->forward.getArguments(), [&](BlockArgument argument) {
         auto source = result->forward.getArgAttrOfType<StringAttr>(argument.getArgNumber(), "vernon.source_name");
         return source && source.getValue().starts_with("__vernon_ad_");
@@ -691,7 +714,7 @@ module {
     ASSERT_TRUE(succeeded(verify(*module)));
     EXPECT_EQ(result->backward.getNumResults(), 0u);
     unsigned gradientResources = 0;
-    unsigned carriedCotangents = 0;
+    unsigned cotangents = 0;
     for (unsigned index = 0; index < result->backward.getNumArguments(); ++index) {
         auto role = result->backward.getArgAttrOfType<StringAttr>(index, "vernon.autodiff_role");
         auto view = dyn_cast<TensorViewType>(result->backward.getArgument(index).getType());
@@ -700,17 +723,14 @@ module {
         if (role.getValue() == "gradient") {
             ++gradientResources;
             EXPECT_TRUE(view.getShape().empty());
-            EXPECT_FALSE(result->backward.getArgAttr(index, "vernon.autodiff_carrier"));
             EXPECT_EQ(result->backward.getArgAttrOfType<StringAttr>(index, "vernon.autodiff_source").getValue(), "x");
         } else if (role.getValue() == "cotangent") {
-            ++carriedCotangents;
-            EXPECT_EQ(view.getShape(), (ArrayRef<int64_t>{-1, 1}));
-            EXPECT_EQ(result->backward.getArgAttrOfType<StringAttr>(index, "vernon.autodiff_carrier").getValue(),
-                      "invocation_linear");
+            ++cotangents;
+            EXPECT_EQ(view.getShape(), (ArrayRef<int64_t>{1}));
         }
     }
     EXPECT_EQ(gradientResources, 1u);
-    EXPECT_EQ(carriedCotangents, 1u);
+    EXPECT_EQ(cotangents, 1u);
     EXPECT_EQ(
         std::distance(result->backward.getOps<ReduceSumOp>().begin(), result->backward.getOps<ReduceSumOp>().end()), 1);
     for (LoadOp load : result->backward.getOps<LoadOp>())
@@ -719,7 +739,7 @@ module {
                                   cast<BlockArgument>(load.getStorage()).getArgNumber(), "vernon.autodiff_role")
                             : StringAttr{};
             role && role.getValue() == "cotangent")
-            EXPECT_EQ(load.getIndices().size(), 2u);
+            EXPECT_EQ(load.getIndices().size(), 1u);
     for (func::FuncOp function : {result->forward, result->backward}) {
         EXPECT_TRUE(llvm::none_of(function.getArgumentTypes(), containsLogicalAutodiffHandle));
         bool hasLogicalTape = false;
@@ -1780,8 +1800,8 @@ module {
     ASSERT_TRUE(module);
     auto kernel = module->lookupSymbol<func::FuncOp>("kernel");
     ASSERT_TRUE(kernel);
-    KernelHostConstant width{"width", KernelHostConstant::Kind::Integer, 4};
-    KernelHostConstant height{"height", KernelHostConstant::Kind::Integer, 3};
+    KernelHostConstant width{"width", {integerLeaf(4)}};
+    KernelHostConstant height{"height", {integerLeaf(3)}};
     ASSERT_TRUE(succeeded(specializeKernelHostConstants(kernel, {width, height})));
     ASSERT_EQ(kernel.getNumArguments(), 1u);
     EXPECT_EQ(kernel.getArgAttrOfType<StringAttr>(0, "vernon.source_name").getValue(), "x");
@@ -1812,8 +1832,123 @@ module {
     ASSERT_TRUE(module);
     auto kernel = module->lookupSymbol<func::FuncOp>("kernel");
     ASSERT_TRUE(kernel);
-    KernelHostConstant field{"field", KernelHostConstant::Kind::Integer, 1};
+    KernelHostConstant field{"field", {integerLeaf(1)}};
     EXPECT_TRUE(failed(specializeKernelHostConstants(kernel, ArrayRef<KernelHostConstant>(field))));
+}
+
+TEST_F(VernonStructuredVjpTest, SpecializeKernelHostConstantsAssemblesAggregatesFromLeaves) {
+    OwningOpRef<ModuleOp> module = parseSourceString<ModuleOp>(
+        R"mlir(
+module {
+  "vernon.struct"() {fields = ["low:i32", "extents:tensor<3xi32>"], sym_name = "Bounds"} : () -> ()
+  func.func @kernel(
+      %bounds: !vernon.struct<"Bounds"> {vernon.source_name = "bounds"},
+      %table: tensor<2xf32> {vernon.source_name = "table"}) -> i32 {
+    %low = "vernon.struct_get"(%bounds) {field = "low", index = 0 : i64} : (!vernon.struct<"Bounds">) -> i32
+    func.return %low : i32
+  }
+}
+)mlir",
+        ParserConfig(&context));
+    ASSERT_TRUE(module);
+    auto kernel = module->lookupSymbol<func::FuncOp>("kernel");
+    ASSERT_TRUE(kernel);
+    KernelHostConstant bounds{"bounds", {integerLeaf(7), integerLeaf(1), integerLeaf(2), integerLeaf(3)}};
+    KernelHostConstant table{"table", {floatLeaf(0.5), floatLeaf(1.5)}};
+    ASSERT_TRUE(succeeded(specializeKernelHostConstants(kernel, {bounds, table})));
+    EXPECT_EQ(kernel.getNumArguments(), 0u);
+    unsigned created = 0;
+    kernel.walk([&](StructCreateOp op) {
+        ++created;
+        ASSERT_EQ(op.getFields().size(), 2u);
+        auto extents = op.getFields()[1].getDefiningOp<arith::ConstantOp>();
+        ASSERT_TRUE(extents);
+        auto values = cast<DenseElementsAttr>(extents.getValue());
+        EXPECT_EQ(llvm::to_vector(values.getValues<int32_t>()), (SmallVector<int32_t>{1, 2, 3}));
+    });
+    EXPECT_EQ(created, 1u);
+    EXPECT_TRUE(succeeded(verify(*module)));
+}
+
+TEST_F(VernonStructuredVjpTest, SpecializeKernelHostConstantsRejectsLeafCountMismatch) {
+    OwningOpRef<ModuleOp> module = parseSourceString<ModuleOp>(
+        R"mlir(
+module {
+  func.func @kernel(%table: tensor<3xi32> {vernon.source_name = "table"}) {
+    func.return
+  }
+}
+)mlir",
+        ParserConfig(&context));
+    ASSERT_TRUE(module);
+    auto kernel = module->lookupSymbol<func::FuncOp>("kernel");
+    ASSERT_TRUE(kernel);
+    KernelHostConstant table{"table", {integerLeaf(1), integerLeaf(2)}};
+    EXPECT_TRUE(failed(specializeKernelHostConstants(kernel, ArrayRef<KernelHostConstant>(table))));
+}
+
+TEST_F(VernonStructuredVjpTest, SpecializeKernelHostConstantsTakesSignlessIntegerBitsOnly) {
+    OwningOpRef<ModuleOp> module = parseSourceString<ModuleOp>(
+        R"mlir(
+module {
+  func.func @kernel(%mask: i32 {vernon.source_name = "mask"}) -> i32 {
+    func.return %mask : i32
+  }
+  func.func @narrow(%mask: i8 {vernon.source_name = "mask"}) -> i8 {
+    func.return %mask : i8
+  }
+}
+)mlir",
+        ParserConfig(&context));
+    ASSERT_TRUE(module);
+    auto kernel = module->lookupSymbol<func::FuncOp>("kernel");
+    ASSERT_TRUE(kernel);
+    KernelHostConstant mask{"mask", {integerLeaf(0xFFFFFFFF)}};
+    ASSERT_TRUE(succeeded(specializeKernelHostConstants(kernel, ArrayRef<KernelHostConstant>(mask))));
+    unsigned constants = 0;
+    kernel.walk([&](arith::ConstantOp op) {
+        ++constants;
+        EXPECT_EQ(cast<IntegerAttr>(op.getValue()).getInt(), -1);
+    });
+    EXPECT_EQ(constants, 1u);
+    EXPECT_TRUE(succeeded(verify(*module)));
+
+    auto narrow = module->lookupSymbol<func::FuncOp>("narrow");
+    ASSERT_TRUE(narrow);
+    KernelHostConstant wide{"mask", {integerLeaf(0x100)}};
+    EXPECT_TRUE(failed(specializeKernelHostConstants(narrow, ArrayRef<KernelHostConstant>(wide))));
+}
+
+TEST_F(VernonStructuredVjpTest, SpecializeKernelHostConstantsAssemblesTuplesInElementOrder) {
+    OwningOpRef<ModuleOp> module = parseSourceString<ModuleOp>(
+        R"mlir(
+module {
+  func.func @kernel(%pair: tuple<f32, tensor<2xi32>> {vernon.source_name = "pair"}) -> f32 {
+    %scale = "vernon.tuple_get"(%pair) {index = 0 : i64} : (tuple<f32, tensor<2xi32>>) -> f32
+    func.return %scale : f32
+  }
+}
+)mlir",
+        ParserConfig(&context));
+    ASSERT_TRUE(module);
+    auto kernel = module->lookupSymbol<func::FuncOp>("kernel");
+    ASSERT_TRUE(kernel);
+    KernelHostConstant pair{"pair", {floatLeaf(0.5), integerLeaf(3), integerLeaf(4)}};
+    ASSERT_TRUE(succeeded(specializeKernelHostConstants(kernel, ArrayRef<KernelHostConstant>(pair))));
+    EXPECT_EQ(kernel.getNumArguments(), 0u);
+    unsigned created = 0;
+    kernel.walk([&](TupleCreateOp op) {
+        ++created;
+        ASSERT_EQ(op->getNumOperands(), 2u);
+        auto scale = op->getOperand(0).getDefiningOp<arith::ConstantOp>();
+        auto extents = op->getOperand(1).getDefiningOp<arith::ConstantOp>();
+        ASSERT_TRUE(scale && extents);
+        EXPECT_EQ(cast<FloatAttr>(scale.getValue()).getValueAsDouble(), 0.5);
+        EXPECT_EQ(llvm::to_vector(cast<DenseElementsAttr>(extents.getValue()).getValues<int32_t>()),
+                  (SmallVector<int32_t>{3, 4}));
+    });
+    EXPECT_EQ(created, 1u);
+    EXPECT_TRUE(succeeded(verify(*module)));
 }
 
 } // namespace

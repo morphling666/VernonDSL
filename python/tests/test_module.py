@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 import importlib
+import tempfile
 import unittest
 from dataclasses import dataclass
+from pathlib import Path
 from unittest import mock
 
 import numpy as np
 import vernon_dsl as vd
 from backend_test_matrix import BackendRequirements, BackendRow, backend_matrix_test, expand_backend_matrix_tests
+from language_contract_cases import case_by_id
+from language_contract_runner import assert_verified_ir
+from language_contract_traceability import covers_case
 from vernon_dsl.program_frontend import BuiltinDslProvider
 
 
@@ -20,10 +25,12 @@ def module_square(
 
 
 @vd.kernel(workgroup_size=(1, 1, 1))
-def module_cube(
-    source: vd.TensorView[vd.f32, (1,), vd.read],
-    output: vd.TensorView[vd.f32, (1,), vd.write],
-) -> None:
+def module_square_in_place(values: vd.TensorView[vd.f32, (1,), vd.read_write]) -> None:
+    values[0] = values[0] * values[0]
+
+
+@vd.kernel(workgroup_size=(1, 1, 1))
+def module_cube(source: vd.TensorView[vd.f32, (1,), vd.read], output: vd.TensorView[vd.f32, (1,), vd.write]) -> None:
     output[0] = source[0] * source[0] * source[0]
 
 
@@ -33,12 +40,51 @@ class ModulePair:
     right: vd.f32
 
 
+@vd.struct(shared=True)
+class ModuleBounds:
+    low: vd.i32
+    extents: vd.Tensor[vd.i32, (3,)]
+
+
+@vd.kernel(workgroup_size=(1, 1, 1))
+def module_fold_tables(
+    output: vd.TensorView[vd.f32, (3,), vd.write],
+    table: vd.Tensor[vd.i32, (3,)],
+    bounds: ModuleBounds,
+    weights: vd.Tensor[vd.f32, (3,)],
+) -> None:
+    for i in vd.static(range(3)):
+        output[i] = vd.f32(table[i] + bounds.low * bounds.extents[i]) * weights[i]
+
+
 @vd.kernel(workgroup_size=(1, 1, 1))
 def module_copy_pair(
     source: vd.TensorView[ModulePair, (1,), vd.read],
     output: vd.TensorView[ModulePair, (1,), vd.write],
 ) -> None:
     output[0] = source[0]
+
+
+MODULE_WIDTH = vd.specialization("MODULE_WIDTH", vd.i32)
+MODULE_OFFSET = vd.specialization("MODULE_OFFSET", vd.i32)
+
+
+@vd.kernel(workgroup_size=(1, 1, 1))
+def module_add_offset(values: vd.TensorView[vd.f32, (MODULE_WIDTH,), vd.read_write]) -> None:
+    for i in vd.static(range(MODULE_WIDTH)):
+        values[i] = values[i] + vd.f32(MODULE_OFFSET)
+
+
+class OffsetLaunches(vd.Module):
+    """A launch per offset, its specializations known only per element of `launches`."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.launches = tuple((offset, {MODULE_WIDTH: 4, MODULE_OFFSET: offset}) for offset in (1, 2))
+
+    def forward(self, values) -> None:
+        for _offset, cooked in self.launches:
+            module_add_offset(values, grid=(1, 1, 1), specializations=cooked)
 
 
 @vd.kernel(workgroup_size=(1, 1, 1))
@@ -67,7 +113,7 @@ class PowerBranch(vd.Module):
         self.grid = grid
 
     def forward(self, source: vd.TensorStorage) -> vd.TensorStorage:
-        output = vd.empty_like(source)
+        output = vd.storage.empty_like(source)
         if self.power == 2:
             module_square(source, output, grid=self.grid)
         else:
@@ -92,6 +138,17 @@ class FanIn(vd.Module):
         return FanInOutput(self.square(source), self.cube(source))
 
 
+class KernelAndChildRead(vd.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.square = PowerBranch(power=2, grid=(1, 1, 1))
+
+    def forward(self, source: vd.TensorStorage[vd.f32, (1,), vd.read]) -> FanInOutput:
+        cube = vd.storage.empty_like(source)
+        module_cube(source, cube)
+        return FanInOutput(self.square(source), cube)
+
+
 class AnnotatedSquare(vd.Module):
     def __init__(self) -> None:
         super().__init__()
@@ -100,14 +157,14 @@ class AnnotatedSquare(vd.Module):
         self,
         source: vd.TensorView[vd.f32, (1,), vd.read],
     ) -> vd.TensorStorage:
-        output = vd.empty_like(source)
+        output = vd.storage.empty_like(source)
         module_square(source, output)
         return output
 
 
 class ElementTypedStorage(vd.Module):
     def forward(self, source: vd.TensorStorage[vd.f32]) -> vd.TensorStorage:
-        output = vd.empty_like(source)
+        output = vd.storage.empty_like(source)
         module_square(source, output)
         return output
 
@@ -117,7 +174,7 @@ class FullyTypedStorage(vd.Module):
         self,
         source: vd.TensorStorage[vd.f32, (1,), vd.read],
     ) -> vd.TensorStorage:
-        output = vd.empty_like(source)
+        output = vd.storage.empty_like(source)
         module_copy_dynamic(source, output)
         return output
 
@@ -133,7 +190,7 @@ class AggregateCopy(vd.Module):
         self,
         source: vd.TensorView[ModulePair, (1,), vd.read],
     ) -> vd.TensorStorage:
-        output = vd.empty_like(source)
+        output = vd.storage.empty_like(source)
         module_copy_pair(source, output)
         return output
 
@@ -144,14 +201,32 @@ class ScaleByHostConstant(vd.Module):
         self.factor = np.int32(3)
 
     def forward(self, source: vd.TensorStorage) -> vd.TensorStorage:
-        output = vd.empty_like(source)
+        output = vd.storage.empty_like(source)
         module_scale(source, output, self.factor, grid=(1, 1, 1))
+        return output
+
+
+def _read_only(values: np.ndarray) -> np.ndarray:
+    values.flags.writeable = False
+    return values
+
+
+class FoldCapturedTables(vd.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.table = (1, 2, 3)
+        self.bounds = ModuleBounds(low=2, extents=(1, 2, 3))
+        self.weights = _read_only(np.array([0.5, 1.0, 2.0], dtype=np.float32))
+
+    def forward(self) -> vd.TensorStorage:
+        output = vd.storage.zeros(dtype=vd.f32, shape=(3,))
+        module_fold_tables(output, self.table, self.bounds, self.weights, grid=(1, 1, 1))
         return output
 
 
 class MixedGrid(vd.Module):
     def forward(self, source: vd.TensorStorage, groups_x: vd.u32) -> vd.TensorStorage:
-        output = vd.empty_like(source)
+        output = vd.storage.empty_like(source)
         module_square(source, output, grid=(groups_x, 2, 1))
         return output
 
@@ -491,6 +566,18 @@ class ModuleTests(unittest.TestCase):
             ),
         )
 
+    def test_kernel_and_child_module_reads_merge_to_read(self) -> None:
+        from vernon_dsl.program import _module_parameter_types
+
+        source = _module_parameter_types(KernelAndChildRead())["source"].storage_metadata
+        self.assertEqual(source.access, "read")
+
+    def test_calls_in_a_loop_over_a_module_attribute_reflect_each_element(self) -> None:
+        from vernon_dsl.program import _module_parameter_types
+
+        values = _module_parameter_types(OffsetLaunches())["values"].storage_metadata
+        self.assertEqual((values.dtype, values.shape, values.access), (vd.f32, (4,), "read_write"))
+
     def test_typed_storage_constraints_are_completed_and_validated(self) -> None:
         from vernon_dsl.program import _module_parameter_types, _parse_module_program
 
@@ -518,7 +605,7 @@ class ModuleTests(unittest.TestCase):
                 self,
                 source: vd.TensorStorage[vd.f32, (2,), vd.read],
             ) -> vd.TensorStorage:
-                output = vd.empty_like(source)
+                output = vd.storage.empty_like(source)
                 module_square(source, output)
                 return output
 
@@ -544,11 +631,66 @@ class ModuleTests(unittest.TestCase):
         from vernon_dsl.program import _parse_module_program
 
         parsed = _parse_module_program(ScaleByHostConstant())
+        self.assertEqual(parsed.implementations[0].host_constants, (("factor", (3,)),))
+        self.assertIn('constant_names = ["factor"]', parsed.mlir)
+
+    def test_captured_kernel_values_are_packed_as_value_inputs_are(self) -> None:
+        from vernon_dsl.program import _parse_module_program
+
+        parsed = _parse_module_program(FoldCapturedTables())
         self.assertEqual(
             parsed.implementations[0].host_constants,
-            (("factor", 3),),
+            (("table", (1, 2, 3)), ("bounds", (2, 1, 2, 3)), ("weights", (0.5, 1.0, 2.0))),
         )
-        self.assertIn('constant_names = ["factor"]', parsed.mlir)
+
+    @covers_case("LANG-PROGRAM-002/captured-table", layers="FI")
+    def test_a_captured_table_folds_into_verified_kernel_ir(self) -> None:
+        from vernon_dsl._program_assets.capture import capture_program
+        from vernon_dsl._program_assets.compile_orchestration import _native_module, _specialize_program_implementations
+        from vernon_dsl._program_assets.source import load_program_asset_declaration
+
+        case = case_by_id("LANG-PROGRAM-002/captured-table")
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "asset.py"
+            source.write_text(case.source, encoding="utf-8")
+            captured = capture_program(load_program_asset_declaration(source, "asset"))
+        program = captured.variants[0].ir
+        assert_verified_ir(self, program.mlir, case)
+        (implementation,) = program.implementations
+        self.assertEqual(implementation.host_constants, (("table", (1.0, 2.0, 3.0)),))
+        (specialized,) = _specialize_program_implementations(program.implementations, _native_module())
+        assert_verified_ir(self, specialized.mlir)
+        self.assertIn("dense<[1.000000e+00, 2.000000e+00, 3.000000e+00]> : tensor<3xf32>", specialized.mlir)
+
+    @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
+    def test_captured_tensors_and_structs_fold_and_rekey_by_value(self, backend: BackendRow) -> None:
+        module = FoldCapturedTables()
+        np.testing.assert_array_equal(module().to_numpy(), np.array([1.5, 6.0, 18.0], dtype=np.float32))
+        module.table = (4, 5, 6)
+        module.bounds = ModuleBounds(low=1, extents=(0, 0, 1))
+        module.weights = _read_only(np.array([1.0, 1.0, 1.0], dtype=np.float32))
+        np.testing.assert_array_equal(module().to_numpy(), np.array([4.0, 5.0, 7.0], dtype=np.float32))
+
+        scaled = ScaleByHostConstant()
+        source = vd.storage.from_numpy(np.array([2.0], dtype=np.float32))
+        np.testing.assert_array_equal(scaled(source).to_numpy(), np.array([6.0], dtype=np.float32))
+        scaled.factor = np.int32(5)
+        np.testing.assert_array_equal(scaled(source).to_numpy(), np.array([10.0], dtype=np.float32))
+
+    def test_a_captured_value_keyed_by_type_is_refused(self) -> None:
+        from vernon_dsl.program import _parse_module_program
+
+        for name, value, kind in (
+            ("weights", np.array([0.5, 1.0, 2.0], dtype=np.float32), "ndarray"),
+            ("table", [1, 2, 3], "list"),
+            ("bounds", {"low": 2, "extents": (1, 2, 3)}, "dict"),
+            ("table", (1, np.array([2]), 3), "tuple"),
+        ):
+            with self.subTest(kind=kind):
+                module = FoldCapturedTables()
+                setattr(module, name, value)
+                with self.assertRaisesRegex(TypeError, f"'{name}' is a {kind} a cached Program would not see change"):
+                    _parse_module_program(module)
 
     def test_grid_axes_mix_static_and_program_value_controls(self) -> None:
         from vernon_dsl.program import _parse_module_program
@@ -574,7 +716,7 @@ class ModuleTests(unittest.TestCase):
 
         class Ambiguous(vd.Module):
             def forward(self, source: vd.TensorStorage) -> vd.TensorStorage:
-                return vd.zeros(dtype=vd.f32, shape=(1,))
+                return vd.storage.zeros(dtype=vd.f32, shape=(1,))
 
         with self.assertRaisesRegex(TypeError, "cannot infer Module parameter 'source'"):
             _parse_module_program(Ambiguous())
@@ -593,11 +735,30 @@ class ModuleTests(unittest.TestCase):
                 {"source": RuntimeParameterDescriptor.storage(vd.f32, (1,))},
             )
 
+    def test_forward_values_reach_kernels_only_through_a_returned_storage(self) -> None:
+        vd.init(arch=vd.cpu)
+
+        class ReturnedTable(vd.Module):
+            def forward(self, output: vd.TensorView[vd.f32, (1,), vd.write]) -> vd.TensorStorage:
+                table = vd.storage.from_values((3.0,), dtype=vd.f32)
+                module_square_in_place(table, grid=(1, 1, 1))
+                module_square(table, output, grid=(1, 1, 1))
+                return table
+
+        class TransientTable(vd.Module):
+            def forward(self, output: vd.TensorView[vd.f32, (1,), vd.write]) -> None:
+                table = vd.storage.from_values((3.0,), dtype=vd.f32)
+                module_square(table, output, grid=(1, 1, 1))
+
+        output = vd.storage.zeros(dtype=vd.f32, shape=(1,))
+        table = ReturnedTable()(output)
+        np.testing.assert_array_equal(table.to_numpy(), np.array((9.0,), dtype=np.float32))
+        np.testing.assert_array_equal(output.to_numpy(), np.array((81.0,), dtype=np.float32))
+        with self.assertRaisesRegex(TypeError, r"a kernel updates it and forward\(\) returns it"):
+            TransientTable()(vd.storage.zeros(dtype=vd.f32, shape=(1,)))
+
     def test_typed_storage_activity_drives_program_dependencies(self) -> None:
-        lowered = module_square._lower()
-        entry = next(
-            function for function in lowered.frontend.typed_functions if function.source.name == module_square._entry
-        )
+        entry = module_square._lower().frontend.entry
         assert entry.storage_activity is not None
         self.assertEqual(entry.storage_activity.readable_roots, frozenset({"source"}))
         self.assertEqual(entry.storage_activity.writable_roots, frozenset({"output"}))

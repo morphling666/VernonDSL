@@ -42,6 +42,7 @@ struct TargetProfile {
 VernonTargetCapabilities targetCapabilities(VernonTarget target);
 
 VernonStatus parseCompileOptions(const VernonCompileOptions &source, CompileOptions &options, std::string &diagnostics);
+VernonStringView graphicsBindingLayout(const VernonCompileOptions &source);
 CompileOptions defaultCompileOptions(VernonTarget target);
 VernonTarget compileTargetKind(const CompileOptions &options);
 TargetProfile resolveTargetProfile(const CompileOptions &options);
@@ -50,6 +51,12 @@ VernonStatus compileTarget(PreparedModule &module, const CompileOptions &options
                            std::string &reflection, std::string &diagnostics,
                            const VernonCpuRuntimeHelpers *cpuRuntimeHelpers, CpuExecutionStatePtr &cpuExecution);
 
+// What compileTarget gave `artifacts` and `reflection`, which it compiled for `target` before.
+VernonStatus loadCompiledTarget(VernonTarget target, const std::vector<Artifact> &artifacts,
+                                const std::string &reflection, std::string &diagnostics,
+                                const VernonCpuRuntimeHelpers *cpuRuntimeHelpers, CpuExecutionStatePtr &cpuExecution);
+
 VernonCpuEntryPoint findCompiledCpuEntry(const CpuExecutionState *execution, std::string_view entry);
+VernonCpuChunkEntryPoint findCompiledCpuChunkEntry(const CpuExecutionState *execution, std::string_view entry);
 
 } // namespace vernon::compiler

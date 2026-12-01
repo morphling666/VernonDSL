@@ -1,4 +1,5 @@
 #include "stage_binding_plan.h"
+#include "VernonFormats.hpp"
 #include "content_hash.h"
 #include "pipeline_metadata.h"
 
@@ -20,25 +21,18 @@ std::optional<VernonTextureDimension> artifactTextureDimension(const std::string
         return VERNON_TEXTURE_3D;
     if (dimension == "cube")
         return VERNON_TEXTURE_CUBE;
+    if (dimension == "2d_array")
+        return VERNON_TEXTURE_2D_ARRAY;
+    if (dimension == "cube_array")
+        return VERNON_TEXTURE_CUBE_ARRAY;
     return std::nullopt;
 }
 
-std::optional<VernonTextureFormat> artifactTextureFormat(const std::string &format) {
-    if (format == "r8_unorm")
-        return VERNON_TEXTURE_R8_UNORM;
-    if (format == "r16_float")
-        return VERNON_TEXTURE_R16_FLOAT;
-    if (format == "r32_float")
-        return VERNON_TEXTURE_R32_FLOAT;
-    if (format == "rg8_unorm")
-        return VERNON_TEXTURE_RG8_UNORM;
-    if (format == "rgba8_unorm")
-        return VERNON_TEXTURE_RGBA8_UNORM;
-    if (format == "rgba16_float")
-        return VERNON_TEXTURE_RGBA16_FLOAT;
-    if (format == "rgba32_float")
-        return VERNON_TEXTURE_RGBA32_FLOAT;
-    return std::nullopt;
+std::optional<VernonTextureFormat> artifactStorageFormat(const std::string &format) {
+    const vernon::formats::Format *entry = vernon::formats::find(std::string_view(format));
+    if (!entry || !entry->allows(VERNON_HAL_FORMAT_STORAGE))
+        return std::nullopt;
+    return entry->texture;
 }
 
 namespace {
@@ -365,6 +359,13 @@ bool isScalarLayout(const ValueLayout &layout, const char *dtype) {
 
 } // namespace
 
+bool hostProjected(const Parameter &parameter) {
+    return std::any_of(parameter.uses.begin(), parameter.uses.end(), [](const ParameterUse &use) {
+        return use.interfaceKind == "uniform" || use.interfaceKind == "value" || use.interfaceKind == "result" ||
+               (use.interfacePlan && use.interfacePlan->kind == InterfacePlanKind::NativeUniform);
+    });
+}
+
 void rebuildValueLayoutPathViews(ValueLayout &layout) {
     for (ValueLeaf &leaf : layout.leaves) {
         leaf.abiPath.clear();
@@ -404,7 +405,7 @@ bool parseArtifactInterfacePlan(const nlohmann::json &value, InterfacePlan &plan
 
 bool validateStageBindingPlan(const StageBindingPlan &plan, std::string &error) {
     const auto validTextureDimension = [](const std::string &dimension) {
-        return dimension == "2d" || dimension == "3d" || dimension == "cube";
+        return artifactTextureDimension(dimension).has_value();
     };
     if (!std::is_sorted(plan.parameters.begin(), plan.parameters.end(),
                         [](const Parameter &left, const Parameter &right) { return left.slot < right.slot; }) ||
@@ -496,22 +497,25 @@ bool validateStageBindingPlan(const StageBindingPlan &plan, std::string &error) 
                 return false;
             }
             if (descriptorRequired && parameter.kind != "sampler") {
-                BindingKey key{use.stage, use.descriptorSet, use.binding};
-                const auto [found, inserted] = descriptorOwners.emplace(key, std::pair{parameter.name, parameter.kind});
-                if (!inserted && found->second.first != parameter.name) {
-                    error = "Stage descriptor " + use.stage + " set " + std::to_string(use.descriptorSet) +
-                            " binding " + std::to_string(use.binding) + " is assigned to both '" + found->second.first +
-                            "' and '" + parameter.name + "'";
-                    return false;
+                std::vector<uint32_t> bindings{use.binding};
+                for (const ReflectedStorageLeaf &leaf : use.storageLeaves)
+                    if (leaf.binding != use.binding)
+                        bindings.push_back(leaf.binding);
+                for (uint32_t binding : bindings) {
+                    BindingKey key{use.stage, use.descriptorSet, binding};
+                    const auto [found, inserted] =
+                        descriptorOwners.emplace(key, std::pair{parameter.name, parameter.kind});
+                    if (!inserted && found->second.first != parameter.name) {
+                        error = "Stage descriptor " + use.stage + " set " + std::to_string(use.descriptorSet) +
+                                " binding " + std::to_string(binding) + " is assigned to both '" + found->second.first +
+                                "' and '" + parameter.name + "'";
+                        return false;
+                    }
+                    if (parameter.kind == "image")
+                        imageBindings.insert(std::move(key));
                 }
-                if (parameter.kind == "image")
-                    imageBindings.insert(std::move(key));
             }
             if (parameter.kind == "sampler") {
-                if (use.sampledImageBindings.empty()) {
-                    error = "sampler parameter has no paired sampled image binding";
-                    return false;
-                }
                 for (const SampledImageBinding &binding : use.sampledImageBindings)
                     samplerBindings.emplace_back(use.stage, binding.descriptorSet, binding.binding);
             } else if (!use.sampledImageBindings.empty()) {
@@ -532,8 +536,7 @@ bool validateStageBindingPlan(const StageBindingPlan &plan, std::string &error) 
             error = "sampler references an unknown sampled image binding";
             return false;
         }
-    if (plan.metadataCarrier) {
-        const MetadataCarrier &carrier = *plan.metadataCarrier;
+    const auto validCarrierLayout = [&](const MetadataCarrier &carrier) {
         if (carrier.fields.empty() || carrier.fields.size() != carrier.members.size() || !carrier.size ||
             !carrier.alignment || (carrier.alignment & (carrier.alignment - 1)) || carrier.size % carrier.alignment ||
             !carrier.interfacePlan.root || carrier.interfacePlan.root->kind != TransportNodeKind::Product ||
@@ -551,11 +554,33 @@ bool validateStageBindingPlan(const StageBindingPlan &plan, std::string &error) 
                 return false;
             }
         }
+        return true;
+    };
+    for (const auto &[stage, carrier] : plan.metadataCarriers) {
+        if (!plan.artifactKeys.count(stage)) {
+            error = "Stage metadata carrier names an unknown module";
+            return false;
+        }
+        if (!validCarrierLayout(carrier))
+            return false;
+        for (const MetadataFieldIdentity &field : carrier.fields) {
+            const bool tensorUse =
+                std::any_of(plan.parameters.begin(), plan.parameters.end(), [&](const Parameter &parameter) {
+                    return parameter.kind == "tensor" &&
+                           std::any_of(parameter.uses.begin(), parameter.uses.end(), [&](const ParameterUse &use) {
+                               return use.stage == stage && use.index == field.argument;
+                           });
+                });
+            if (!tensorUse) {
+                error = "Stage metadata field does not name a Tensor use of its module";
+                return false;
+            }
+        }
         if (carrier.profile == "portable_shader_metadata_i32") {
-            BindingKey key{"compute", carrier.descriptorSet, carrier.binding};
             if (carrier.carrier != "constant_region" || carrier.representation != "i32" ||
                 carrier.descriptorSet == UINT32_MAX || carrier.binding == UINT32_MAX ||
-                carrier.parameterOrdinal != UINT32_MAX || descriptorOwners.count(key)) {
+                carrier.parameterOrdinal != UINT32_MAX ||
+                descriptorOwners.count({stage, carrier.descriptorSet, carrier.binding})) {
                 error = "Stage shader metadata carrier has an invalid or colliding native binding";
                 return false;
             }
@@ -587,6 +612,11 @@ bool validateStageBindingPlan(const StageBindingPlan &plan, std::string &error) 
         return false;
     }
     return true;
+}
+
+const MetadataCarrier *stageMetadataCarrier(const StageBindingPlan &plan, const std::string &module) {
+    const auto found = plan.metadataCarriers.find(module);
+    return found == plan.metadataCarriers.end() ? nullptr : &found->second;
 }
 
 bool runtimeVersionAtLeast(RuntimeVersion actual, RuntimeVersion required) {

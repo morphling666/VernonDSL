@@ -53,7 +53,11 @@ class RuntimeOracleKind(Enum):
     FLOAT_BUFFER = "float_buffer"
     SAMPLED_PIXEL = "sampled_pixel"
     SPECIALIZATION_PIXELS = "specialization_pixels"
+    TYPE_SPECIALIZATION_PIXELS = "type_specialization_pixels"
+    FORMAT_SPECIALIZATION_PIXELS = "format_specialization_pixels"
     STORAGE_TEXEL = "storage_texel"
+    COMPUTE_SAMPLED_TEXELS = "compute_sampled_texels"
+    TEXEL_FETCH = "texel_fetch"
     STRUCTURED_VIEW = "structured_view"
     SYNCHRONIZATION = "synchronization"
     MODULE_VJP = "module_vjp"
@@ -68,6 +72,7 @@ class RuntimeOracleKind(Enum):
     GRAPHICS_TRIANGLE = "graphics_triangle"
     MIXED_COMPUTE_GRAPHICS = "mixed_compute_graphics"
     SIGNED_STRIDE_VJP = "signed_stride_vjp"
+    FRAGMENT_DISCARD = "fragment_discard"
 
 
 class AcceptanceSuite(Enum):
@@ -80,10 +85,32 @@ class AcceptanceSuite(Enum):
 
 @dataclass(frozen=True)
 class RuntimeOracle:
+    """`parameter` names the Program parameter the oracle binds: the buffer it reads back for buffer oracles, and
+    the Texture whose texels it uploads for TEXEL_FETCH.
+    For SPECIALIZATION_PIXELS, `specialization` names a u32 specialization and `expected` holds one
+    (value, red channel) pair per cooked variant; the runtime resolves and renders each variant.
+    For TYPE_SPECIALIZATION_PIXELS, `specialization` names a type specialization, `variant_values` holds
+    the type identity of each cooked variant, and `expected` holds the matching red channels.
+    For FORMAT_SPECIALIZATION_PIXELS, `specialization` names a format specialization, `variant_values` holds the
+    color target format of each cooked variant, which the runtime renders into, and `expected` holds the matching
+    red channels."""
+
     kind: RuntimeOracleKind
     expected: tuple[int | float, ...]
     parameter: str = "output"
     grid: tuple[int, int, int] = (1, 1, 1)
+    specialization: str = ""
+    variant_values: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.kind in {
+            RuntimeOracleKind.TYPE_SPECIALIZATION_PIXELS,
+            RuntimeOracleKind.FORMAT_SPECIALIZATION_PIXELS,
+        }:
+            if not self.variant_values or len(self.variant_values) != len(self.expected):
+                raise ValueError(f"{self.kind.value} oracle needs one expected red channel per variant value")
+        elif self.variant_values:
+            raise ValueError(f"{self.kind.value} oracle does not take variant values")
 
 
 @dataclass(frozen=True)
@@ -328,6 +355,12 @@ TYPE_PARSER_INVALID_CASES: Final = (
     _invalid_type("LANG-RESOURCE-002", "texture-arity", "Texture[f32]", "Texture requires"),
     _invalid_type(
         "LANG-RESOURCE-002",
+        "non-storage-format",
+        'Texture["2d", rgba8_srgb, write]',
+        "unsupported storage texture format",
+    ),
+    _invalid_type(
+        "LANG-RESOURCE-002",
         "unsupported-dimension",
         'Texture["1d", f32]',
         "texture dimension",
@@ -376,13 +409,26 @@ METADATA_VALID_CASES: Final = tuple(
             'Annotated[f32, builtin("position")]',
             ("builtin", ("position",)),
         ),
-        ("inferred-uniform", "Annotated[f32, uniform()]", ("uniform", ())),
+        ("inferred-uniform", "Annotated[f32, uniform()]", ("uniform", (-1, -1))),
+        ("set-only-resource", "Annotated[Sampler, resource(set=1)]", ("resource", (1, -1))),
+        ("binding-only-uniform", "Annotated[f32, uniform(binding=2)]", ("uniform", (-1, 2))),
         (
             "bound-uniform",
             "Annotated[f32, uniform(set=1, binding=2)]",
             ("uniform", (1, 2)),
         ),
         ("varying", "Annotated[f32, varying()]", ("varying", ())),
+        (
+            "linear-varying",
+            "Annotated[f32, varying(Interpolation.LINEAR)]",
+            ("varying", ("noperspective",)),
+        ),
+        (
+            "flat-varying-keyword",
+            "Annotated[f32, vd.varying(interpolation=vd.Interpolation.FLAT)]",
+            ("varying", ("flat",)),
+        ),
+        ("default-varying-none", "Annotated[f32, varying(None)]", ("varying", ())),
         (
             "bound-resource",
             "Annotated[f32, resource(set=1, binding=2)]",
@@ -406,7 +452,14 @@ METADATA_INVALID_CASES: Final = tuple(
             "Annotated[f32, instance(location=0)]",
             "unknown annotation metadata",
         ),
-        ("varying-arity", "Annotated[f32, varying(1)]", "wrong number"),
+        (
+            "varying-arity",
+            "Annotated[f32, varying(Interpolation.FLAT, Interpolation.FLAT)]",
+            "wrong number",
+        ),
+        ("varying-literal-interpolation", "Annotated[f32, varying(1)]", "vd.Interpolation"),
+        ("varying-unknown-interpolation", "Annotated[f32, varying(Interpolation.CENTROID)]", "vd.Interpolation"),
+        ("varying-sampling", "Annotated[f32, varying(sampling=1)]", "accepts only interpolation"),
         (
             "negative-divisor",
             "Annotated[f32, attribute(divisor=-1)]",
@@ -417,7 +470,7 @@ METADATA_INVALID_CASES: Final = tuple(
             "Annotated[f32, resource(**opts)]",
             r"\*\*kwargs",
         ),
-        ("partial-resource-binding", "Annotated[f32, resource(set=1)]", "wrong number"),
+        ("string-set", "Annotated[f32, uniform(set='a')]", "set and binding must be non-negative"),
         (
             "builtin-keyword",
             "Annotated[f32, builtin(value=0)]",
@@ -506,7 +559,7 @@ def main(gid: Annotated[u32, builtin("global_invocation_id")]) -> None:
         frozenset({"compute"}),
         frozenset({"vertex", "fragment", "func"}),
         frozenset({"compute"}),
-        "requires type tensor<3xi32>",
+        r"requires type Tensor\[u32, \(3,\)\], but argument 'gid' has type u32",
     ),
     LanguageContractCase(
         "LANG-BUILTIN-POSITION",
@@ -521,7 +574,7 @@ def main() -> Vector[f32, 3]:
         frozenset({"vertex"}),
         frozenset({"compute", "fragment", "func"}),
         frozenset({"graphics"}),
-        "builtin 'position' requires type tensor<4xf32>",
+        r"builtin 'position' requires type Tensor\[f32, \(4,\)\], but result has type Tensor\[f32, \(3,\)\]",
     ),
 )
 
@@ -567,6 +620,33 @@ def bad(image: Texture["cube", rgba32_float, write]) -> None:
         capabilities=frozenset({"compute", "storage_texture"}),
     ),
     _invalid_source(
+        "LANG-RESOURCE-002",
+        "cube-array-storage",
+        'Texture["cube_array", rgba32_float, write]',
+        """
+from vernon_dsl import *
+@kernel
+def bad(image: Texture["cube_array", rgba32_float, write]) -> None:
+    pass
+""",
+        "storage Texture dimension",
+        capabilities=frozenset({"compute", "storage_texture"}),
+    ),
+    _invalid_source(
+        "LANG-TEXTURE-SAMPLE-EXPLICIT",
+        "cube-array-coordinate-rank",
+        "texture_sample cube_array coordinates",
+        """
+from vernon_dsl import *
+@fragment
+def sample(image: Texture["cube_array", f32], sampler: Sampler,
+           direction: Vector[f32, 3]) -> Vector[f32, 4]:
+    return texture_sample(image, sampler, direction)
+""",
+        "4-component",
+        capabilities=frozenset({"graphics", "texture_sampler"}),
+    ),
+    _invalid_source(
         "LANG-TEXTURE-SAMPLE-IMPLICIT",
         "vertex-without-lod",
         "texture_sample(texture, coordinates)",
@@ -590,6 +670,49 @@ from vernon_dsl import *
 @fragment
 def main(image: Texture["2d", f32], uv: Vector[f32, 2]) -> Vector[f32, 4]:
     return texture_sample(image, uv, 1)
+""",
+        "floating-point scalar",
+        capabilities=frozenset({"graphics", "texture_sampler"}),
+    ),
+    _invalid_source(
+        "LANG-TEXTURE-SAMPLE-BIAS",
+        "vertex",
+        "texture_sample_bias(texture, sampler, coordinates, bias)",
+        """
+from vernon_dsl import *
+@vertex
+def main(image: Texture["2d", f32], sampler: Sampler,
+         uv: Vector[f32, 2]) -> Vector[f32, 4]:
+    return texture_sample_bias(image, sampler, uv, -0.5)
+""",
+        "supported only in fragment shaders",
+        valid_regions=frozenset({"fragment"}),
+        invalid_regions=frozenset({"compute", "vertex", "func"}),
+        capabilities=frozenset({"graphics", "texture_sampler"}),
+    ),
+    _invalid_source(
+        "LANG-TEXTURE-SAMPLE-BIAS",
+        "implicit-sampler",
+        "texture_sample_bias(texture, coordinates, bias)",
+        """
+from vernon_dsl import *
+@fragment
+def main(image: Texture["2d", f32], uv: Vector[f32, 2]) -> Vector[f32, 4]:
+    return texture_sample_bias(image, uv, -0.5)
+""",
+        "requires a sampled texture, sampler, coordinates, and bias",
+        capabilities=frozenset({"graphics", "texture_sampler"}),
+    ),
+    _invalid_source(
+        "LANG-TEXTURE-SAMPLE-BIAS",
+        "integer-bias",
+        "texture_sample_bias(texture, sampler, coordinates, integer_bias)",
+        """
+from vernon_dsl import *
+@fragment
+def main(image: Texture["2d", f32], sampler: Sampler,
+         uv: Vector[f32, 2]) -> Vector[f32, 4]:
+    return texture_sample_bias(image, sampler, uv, 1)
 """,
         "floating-point scalar",
         capabilities=frozenset({"graphics", "texture_sampler"}),
@@ -642,6 +765,108 @@ def main(
         "both implicit and explicit sampler forms",
         capabilities=frozenset({"graphics", "texture_sampler"}),
     ),
+    _invalid_source(
+        "LANG-TEXTURE-SAMPLE-EXPLICIT",
+        "mixed-sampler-mode-through-helper",
+        "explicit texture_sample in a helper mixed with implicit sampling in the entry",
+        """
+from vernon_dsl import *
+@func
+def filtered(image: Texture["2d", f32], sampler: Sampler, uv: Vector[f32, 2]) -> Vector[f32, 4]:
+    return texture_sample(image, sampler, uv)
+@fragment
+def main(
+    image: Annotated[Texture["2d", f32], resource(set=0, binding=0)],
+    sampler: Annotated[Sampler, resource(set=0, binding=1)],
+    uv: Vector[f32, 2],
+) -> Vector[f32, 4]:
+    implicit_value = texture_sample(image, uv)
+    return implicit_value + filtered(image, sampler, uv)
+""",
+        "texture parameter 'image' cannot be sampled through both implicit and explicit sampler forms",
+        capabilities=frozenset({"graphics", "texture_sampler"}),
+    ),
+    _invalid_source(
+        "LANG-TEXTURE-FETCH",
+        "cube-fetch",
+        "texture_load(cube_texture, coordinates)",
+        """
+from vernon_dsl import *
+@fragment
+def main(image: Texture["cube", f32], texel: Vector[i32, 3]) -> Vector[f32, 4]:
+    return texture_load(image, texel)
+""",
+        "texture_load cannot address texels of a cube texture",
+        capabilities=frozenset({"graphics", "texture_sampler"}),
+    ),
+    _invalid_source(
+        "LANG-TEXTURE-FETCH",
+        "floating-coordinates",
+        "texture_load(texture, floating_coordinates)",
+        """
+from vernon_dsl import *
+@fragment
+def main(image: Texture["2d", u32], uv: Vector[f32, 2]) -> u32:
+    return texture_load(image, uv)[0]
+""",
+        "coordinates for a 2d texture must be a 2-component integer vector",
+        capabilities=frozenset({"graphics", "texture_sampler"}),
+    ),
+    _invalid_source(
+        "LANG-TEXTURE-FETCH",
+        "compute-fetch",
+        "texture_load(sampled_texture, coordinates) in compute",
+        """
+from vernon_dsl import *
+@kernel(workgroup_size=(1, 1, 1))
+def main(image: Texture["2d", u32], output: TensorView[u32, (1,), write]) -> None:
+    output[0] = texture_load(image, Vector([0, 0]))[0]
+""",
+        "texture_load from a sampled texture is supported only in graphics stages",
+        valid_regions=frozenset({"vertex", "fragment"}),
+        invalid_regions=frozenset({"compute"}),
+        capabilities=frozenset({"compute", "texture_sampler"}),
+    ),
+    _invalid_source(
+        "LANG-TEXTURE-FETCH",
+        "integer-sample",
+        "texture_sample(integer_texture, coordinates)",
+        """
+from vernon_dsl import *
+@fragment
+def main(image: Texture["2d", u32], uv: Vector[f32, 2]) -> Vector[u32, 4]:
+    return texture_sample(image, uv)
+""",
+        "integer textures are read with texture_load, not texture_sample",
+        capabilities=frozenset({"graphics", "texture_sampler"}),
+    ),
+    _invalid_source(
+        "LANG-TEXTURE-STORAGE",
+        "sampled-store",
+        "texture_store(sampled_texture, coordinates, value)",
+        """
+from vernon_dsl import *
+@fragment
+def main(image: Texture["2d", f32], texel: Vector[i32, 2]) -> Vector[f32, 4]:
+    texture_store(image, texel, Vector([1.0, 1.0, 1.0, 1.0]))
+    return Vector([1.0, 1.0, 1.0, 1.0])
+""",
+        "texture_store requires a storage Texture",
+        capabilities=frozenset({"graphics", "texture_sampler"}),
+    ),
+    _invalid_source(
+        "LANG-INTERFACE-001",
+        "kernel-resource-binding",
+        "kernel Resource with resource(set, binding)",
+        """
+from vernon_dsl import *
+@kernel
+def main(image: Annotated[Texture["2d", rgba32_float, write], resource(set=1, binding=0)]) -> None:
+    texture_store(image, Vector([0, 0]), Vector([1.0, 1.0, 1.0, 1.0]))
+""",
+        "kernel parameters bind in argument order",
+        capabilities=frozenset({"compute", "storage_texture"}),
+    ),
 )
 
 TEXTURE_OPERATION_VALID_CASES: Final = tuple(
@@ -664,8 +889,41 @@ def sample(
         capabilities=frozenset({"graphics", "texture_sampler"}),
         expected=f'!vernon.texture<"{dimension}", f32, "unknown", "sampled">',
     )
-    for dimension, rank in (("2d", 2), ("3d", 3), ("cube", 3))
+    for dimension, rank in (("2d", 2), ("3d", 3), ("cube", 3), ("2d_array", 3), ("cube_array", 4))
 ) + (
+    _valid_source(
+        "LANG-TEXTURE-STORAGE",
+        "array-layer-store",
+        "texture_store(write_array_texture, coordinate_and_layer, value)",
+        """
+from vernon_dsl import *
+
+@kernel
+def store(
+    image: Texture["2d_array", rgba32_float, write],
+    coordinate: Vector[i32, 3],
+    value: Vector[f32, 4],
+) -> None:
+    texture_store(image, coordinate, value)
+""",
+        valid_regions=frozenset({"compute"}),
+        capabilities=frozenset({"compute", "storage_texture"}),
+        expected='!vernon.texture<"2d_array", f32, "rgba32_float", "write">',
+    ),
+    _valid_source(
+        "LANG-TEXTURE-SIZE",
+        "array-layer-count",
+        "texture_size(array_texture)",
+        """
+from vernon_dsl import *
+@fragment
+def main(layers: Texture["2d_array", f32], cubes: Texture["cube_array", f32]) -> Vector[u32, 3]:
+    return texture_size(layers) + texture_size(cubes, 1)
+""",
+        valid_regions=frozenset({"fragment"}),
+        capabilities=frozenset({"graphics", "texture_sampler"}),
+        expected="-> tensor<3xi32>",
+    ),
     _valid_source(
         "LANG-TEXTURE-STORAGE",
         "three-dimensional-store",
@@ -675,7 +933,7 @@ from vernon_dsl import *
 
 @kernel
 def store(
-    image: Annotated[Texture["3d", rgba32_float, write], resource(set=0, binding=0)],
+    image: Texture["3d", rgba32_float, write],
     coordinate: Vector[i32, 3],
     value: Vector[f32, 4],
 ) -> None:
@@ -684,6 +942,60 @@ def store(
         valid_regions=frozenset({"compute"}),
         capabilities=frozenset({"compute", "storage_texture"}),
         expected='!vernon.texture<"3d", f32, "rgba32_float", "write">',
+    ),
+    _valid_source(
+        "LANG-TEXTURE-STORAGE",
+        "integer-load-store",
+        "texture_store(r32_uint_texture, coordinate, texture_load(r32_uint_texture, coordinate) + 1)",
+        """
+from vernon_dsl import *
+
+@kernel
+def increment(
+    image: Texture["2d", r32_uint, read_write],
+    coordinate: Vector[i32, 2],
+) -> None:
+    value = texture_load(image, coordinate)
+    texture_store(image, coordinate, value + Vector([u32(1), u32(0), u32(0), u32(0)]))
+""",
+        valid_regions=frozenset({"compute"}),
+        capabilities=frozenset({"compute", "storage_texture"}),
+        expected='!vernon.texture<"2d", i32, "r32_uint", "read_write">',
+    ),
+    _valid_source(
+        "LANG-TEXTURE-FETCH",
+        "integer-fetch",
+        "texture_load(sampled_texture, coordinates)",
+        """
+from vernon_dsl import *
+
+@fragment
+def main(
+    identifiers: Annotated[Texture["2d", u32], resource(set=0, binding=0)],
+    layers: Annotated[Texture["2d_array", f32], resource(set=0, binding=1)],
+    pixel: Annotated[Vector[f32, 4], builtin("frag_coord")],
+) -> u32:
+    texel = Vector([i32(pixel.x), i32(pixel.y)])
+    shade = texture_load(layers, Vector([texel.x, texel.y, 1]))
+    return texture_load(identifiers, texel)[0] + u32(shade.x)
+""",
+        valid_regions=frozenset({"vertex", "fragment"}),
+        capabilities=frozenset({"graphics", "texture_sampler"}),
+        expected='(!vernon.texture<"2d", i32, "unknown", "sampled">, tensor<2xi32>) -> tensor<4xi32>',
+    ),
+    _valid_source(
+        "LANG-COLOR-TARGET",
+        "unsigned-output",
+        "fragment result of an unsigned integer target",
+        """
+from vernon_dsl import *
+@fragment
+def main(pixel: Annotated[Vector[f32, 4], builtin("frag_coord")]) -> u32:
+    return u32(pixel.x)
+""",
+        valid_regions=frozenset({"fragment"}),
+        capabilities=frozenset({"graphics"}),
+        expected='(i32 {vernon.interface = "output", vernon.location = 0 : i64, vernon.abi_leaf_dtypes = ["u32"]})',
     ),
     _valid_source(
         "LANG-TEXTURE-SAMPLE-EXPLICIT-LOD",
@@ -727,6 +1039,20 @@ def main(image: Texture["2d", f32], sampler: Sampler,
         valid_regions=frozenset({"fragment"}),
         capabilities=frozenset({"graphics", "texture_sampler"}),
     ),
+    _valid_source(
+        "LANG-TEXTURE-SAMPLE-BIAS",
+        "fragment",
+        "texture_sample_bias(texture, sampler, coordinates, bias)",
+        """
+from vernon_dsl import *
+@fragment
+def main(image: Texture["2d", f32], sampler: Sampler,
+         uv: Vector[f32, 2]) -> Vector[f32, 4]:
+    return texture_sample_bias(image, sampler, uv, -0.5)
+""",
+        valid_regions=frozenset({"fragment"}),
+        capabilities=frozenset({"graphics", "texture_sampler"}),
+    ),
 )
 
 ATOMIC_INVALID_CASES: Final = tuple(
@@ -765,7 +1091,7 @@ WORKGROUP_INVALID_CASES: Final = (
     _invalid_source(
         "LANG-WORKGROUP-001",
         "physical-limit",
-        "aggregate workgroup_storage over 16 KiB",
+        "aggregate workgroup_storage over 64 KiB",
         "from vernon_dsl import *\n"
         "@struct\n"
         "class Tiny:\n"
@@ -774,8 +1100,8 @@ WORKGROUP_INVALID_CASES: Final = (
         "    third: bool\n"
         "@kernel\n"
         "def main() -> None:\n"
-        "    values = workgroup_storage(Tiny, shape=(5458,))\n",
-        "portable 16 KiB workgroup storage limit",
+        "    values = workgroup_storage(Tiny, shape=(21846,))\n",
+        "64 KiB, the most workgroup storage any target allows",
         valid_regions=frozenset({"compute"}),
         invalid_regions=frozenset({"vertex", "fragment", "func"}),
         capabilities=frozenset({"compute", "workgroup_memory"}),
@@ -783,14 +1109,14 @@ WORKGROUP_INVALID_CASES: Final = (
     _invalid_source(
         "LANG-WORKGROUP-001",
         "combined-physical-limit",
-        "combined workgroup_storage over 16 KiB",
+        "combined workgroup_storage over 64 KiB",
         "from vernon_dsl import *\n"
         "@kernel\n"
         "def main(flag: bool) -> None:\n"
-        "    first = workgroup_storage(i32, shape=(2049,))\n"
+        "    first = workgroup_storage(i32, shape=(8193,))\n"
         "    if flag:\n"
-        "        second = workgroup_storage(i32, shape=(2049,))\n",
-        "portable 16 KiB workgroup storage limit",
+        "        second = workgroup_storage(i32, shape=(8193,))\n",
+        "64 KiB, the most workgroup storage any target allows",
         valid_regions=frozenset({"compute"}),
         invalid_regions=frozenset({"vertex", "fragment", "func"}),
         capabilities=frozenset({"compute", "workgroup_memory"}),
@@ -814,6 +1140,178 @@ WORKGROUP_INVALID_CASES: Final = (
         valid_regions=frozenset({"compute"}),
         invalid_regions=frozenset({"vertex", "fragment", "func"}),
         capabilities=frozenset({"compute", "workgroup_memory"}),
+    ),
+)
+
+FRAGMENT_DISCARD_VALID_CASES: Final = (
+    _valid_source(
+        "LANG-DISCARD-001",
+        "non-uniform-fragment",
+        "discard_fragment() in a fragment branch",
+        "from vernon_dsl import *\n"
+        "@fragment\n"
+        "def main(opacity: f32) -> Vector[f32, 4]:\n"
+        "    if opacity < 0.5:\n"
+        "        discard_fragment()\n"
+        "    return Vector([1.0, 0.0, 0.0, 1.0])\n",
+        valid_regions=frozenset({"fragment"}),
+        capabilities=frozenset({"graphics"}),
+        expected=MlirOracle(
+            required=("scf.if", 'vernon.stage = "fragment"'),
+            counts=(('"vernon.discard_fragment"', 1),),
+        ),
+    ),
+    _valid_source(
+        "LANG-DISCARD-001",
+        "return-or-discard",
+        "a branch that discards instead of returning",
+        "from vernon_dsl import *\n"
+        "@fragment\n"
+        "def main(opacity: f32) -> Vector[f32, 4]:\n"
+        "    if opacity < 0.5:\n"
+        "        discard_fragment()\n"
+        "    else:\n"
+        "        return Vector([1.0, 0.0, 0.0, 1.0])\n",
+        valid_regions=frozenset({"fragment"}),
+        capabilities=frozenset({"graphics"}),
+        expected=MlirOracle(required=("func.return",), counts=(('"vernon.discard_fragment"', 1),)),
+    ),
+    _valid_source(
+        "LANG-DISCARD-002",
+        "loop-and-helper",
+        "discard_fragment() in a loop body and in a helper",
+        "from vernon_dsl import *\n"
+        "@func\n"
+        "def drop(opacity: f32) -> None:\n"
+        "    if opacity < 0.25:\n"
+        "        discard_fragment()\n"
+        "@fragment\n"
+        "def main(opacity: f32) -> Vector[f32, 4]:\n"
+        "    for index in range(3):\n"
+        "        if opacity < f32(index) * 0.25:\n"
+        "            discard_fragment()\n"
+        "    drop(opacity)\n"
+        "    return Vector([1.0, 0.0, 0.0, 1.0])\n",
+        valid_regions=frozenset({"fragment", "func"}),
+        capabilities=frozenset({"graphics"}),
+        expected=MlirOracle(
+            required=("scf.for", "func.call @drop"),
+            counts=(('"vernon.discard_fragment"', 2),),
+        ),
+    ),
+    _valid_source(
+        "LANG-DISCARD-003",
+        "unreachable-statements",
+        "statements after discard_fragment() in the same block",
+        "from vernon_dsl import *\n"
+        "@fragment\n"
+        "def main(opacity: f32) -> Vector[f32, 4]:\n"
+        "    color = Vector([1.0, 0.0, 0.0, 1.0])\n"
+        "    if opacity < 0.5:\n"
+        "        discard_fragment()\n"
+        "        color = Vector([0.0, 0.0, 7.0, 1.0])\n"
+        "    return color\n",
+        valid_regions=frozenset({"fragment"}),
+        capabilities=frozenset({"graphics"}),
+        expected=MlirOracle(required=('"vernon.discard_fragment"',), forbidden=("7.0",)),
+    ),
+)
+
+FRAGMENT_DISCARD_INVALID_CASES: Final = (
+    _invalid_source(
+        "LANG-DISCARD-001",
+        "vertex-entry",
+        "discard_fragment() in a vertex entry",
+        "from vernon_dsl import *\n"
+        "@vertex\n"
+        "def main() -> Vector[f32, 4]:\n"
+        "    discard_fragment()\n"
+        "    return Vector([0.0, 0.0, 0.0, 1.0])\n",
+        r"discard_fragment\(\) is not available in this shader stage",
+        valid_regions=frozenset({"fragment"}),
+        invalid_regions=frozenset({"compute", "vertex", "func"}),
+        capabilities=frozenset({"graphics"}),
+    ),
+    _invalid_source(
+        "LANG-DISCARD-001",
+        "compute-entry",
+        "discard_fragment() in a compute entry",
+        "from vernon_dsl import *\n@kernel\ndef main() -> None:\n    discard_fragment()\n",
+        r"discard_fragment\(\) is not available in this shader stage",
+        valid_regions=frozenset({"fragment"}),
+        invalid_regions=frozenset({"compute", "vertex", "func"}),
+        capabilities=frozenset({"compute"}),
+    ),
+    _invalid_source(
+        "LANG-DISCARD-001",
+        "arguments",
+        "discard_fragment(value)",
+        "from vernon_dsl import *\n"
+        "@fragment\n"
+        "def main() -> Vector[f32, 4]:\n"
+        "    discard_fragment(1)\n"
+        "    return Vector([0.0, 0.0, 0.0, 1.0])\n",
+        "discard_fragment does not accept arguments",
+        valid_regions=frozenset({"fragment"}),
+        invalid_regions=frozenset({"compute", "vertex", "func"}),
+        capabilities=frozenset({"graphics"}),
+    ),
+    _invalid_source(
+        "LANG-DISCARD-001",
+        "value-use",
+        "value = discard_fragment()",
+        "from vernon_dsl import *\n"
+        "@fragment\n"
+        "def main() -> Vector[f32, 4]:\n"
+        "    value = discard_fragment()\n"
+        "    return Vector([0.0, 0.0, 0.0, 1.0])\n",
+        "void function call cannot be assigned",
+        valid_regions=frozenset({"fragment"}),
+        invalid_regions=frozenset({"compute", "vertex", "func"}),
+        capabilities=frozenset({"graphics"}),
+    ),
+    _invalid_source(
+        "LANG-DISCARD-001",
+        "shared-function",
+        "discard_fragment() in @func(shared=True)",
+        "from vernon_dsl import *\n@func(shared=True)\ndef drop() -> None:\n    discard_fragment()\n",
+        "shared function 'drop' uses device-only operation 'discard_fragment'",
+        valid_regions=frozenset({"fragment"}),
+        invalid_regions=frozenset({"host", "func"}),
+        capabilities=frozenset({"graphics"}),
+    ),
+    _invalid_source(
+        "LANG-DISCARD-002",
+        "helper-from-vertex",
+        "a discarding helper reached from a vertex entry",
+        "from vernon_dsl import *\n"
+        "@func\n"
+        "def drop() -> None:\n"
+        "    discard_fragment()\n"
+        "@vertex\n"
+        "def main() -> Vector[f32, 4]:\n"
+        "    drop()\n"
+        "    return Vector([0.0, 0.0, 0.0, 1.0])\n",
+        r"discard_fragment\(\) is not available in this shader stage",
+        valid_regions=frozenset({"fragment", "func"}),
+        invalid_regions=frozenset({"compute", "vertex"}),
+        capabilities=frozenset({"graphics"}),
+    ),
+    _invalid_source(
+        "LANG-DISCARD-002",
+        "helper-from-compute",
+        "a discarding helper reached from a compute entry",
+        "from vernon_dsl import *\n"
+        "@func\n"
+        "def drop() -> None:\n"
+        "    discard_fragment()\n"
+        "@kernel\n"
+        "def main() -> None:\n"
+        "    drop()\n",
+        r"discard_fragment\(\) is not available in this shader stage",
+        valid_regions=frozenset({"fragment", "func"}),
+        invalid_regions=frozenset({"compute", "vertex"}),
+        capabilities=frozenset({"compute"}),
     ),
 )
 
@@ -1076,11 +1574,40 @@ def copy(source: vd.TensorView[vd.f32, (1,), vd.read],
 
 class Copy(vd.Module):
     def forward(self, source: vd.TensorStorage) -> vd.TensorStorage:
-        output = vd.zeros_like(source)
+        output = vd.storage.zeros_like(source)
         copy(source, output, grid=(1, 1, 1))
         return output
 
 asset = vd.program_asset(id="module/copy", program=Copy())
+""",
+        valid_regions=frozenset({"compute"}),
+        capabilities=frozenset({"compute"}),
+    ),
+    _valid_source(
+        "LANG-PROGRAM-002",
+        "captured-table",
+        "a Tensor kernel argument from Module state",
+        """
+import vernon_dsl as vd
+
+@vd.kernel
+def offset(source: vd.TensorView[vd.f32, (3,), vd.read],
+           output: vd.TensorView[vd.f32, (3,), vd.write],
+           table: vd.Tensor[vd.f32, (3,)]) -> None:
+    for i in vd.static(range(3)):
+        output[i] = source[i] + table[i]
+
+class Offset(vd.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.table = (1.0, 2.0, 3.0)
+
+    def forward(self, source: vd.TensorStorage) -> vd.TensorStorage:
+        output = vd.storage.zeros_like(source)
+        offset(source, output, self.table, grid=(1, 1, 1))
+        return output
+
+asset = vd.program_asset(id="module/offset", program=Offset())
 """,
         valid_regions=frozenset({"compute"}),
         capabilities=frozenset({"compute"}),
@@ -1355,6 +1882,44 @@ INFERENCE_STATEMENT_INVALID_CASES: Final = (
 )
 
 INFERENCE_CALL_INVALID_CASES: Final = (
+    _invalid_body(
+        "LANG-SCALAR-003",
+        "bool-tensor-condition",
+        "bool Tensor as an if condition",
+        "@fragment\ndef main(left: Vector[f32, 2], right: Vector[f32, 2]) -> f32:\n"
+        "    if left < right:\n        return 1.0\n    return 0.0\n",
+        "no single truth value",
+    ),
+    _invalid_body(
+        "LANG-SCALAR-003",
+        "chained-tensor-comparison",
+        "chained Tensor comparison",
+        "@fragment\ndef main(left: Vector[f32, 2], right: Vector[f32, 2]) -> f32:\n"
+        "    return select(left < right < left, left, right)[0]\n",
+        "Tensor comparisons cannot be chained",
+    ),
+    _invalid_body(
+        "LANG-MATH-001",
+        "any-non-bool",
+        "any of a float",
+        "@fragment\ndef main(value: f32) -> f32:\n    return 1.0 if any(value) else 0.0\n",
+        "requires one bool or bool Tensor argument",
+    ),
+    _invalid_body(
+        "LANG-MATH-001",
+        "select-shape",
+        "select with a mask of another shape",
+        "@fragment\ndef main(mask: Vector[f32, 3], value: Vector[f32, 2]) -> f32:\n"
+        "    return select(mask < 0.0, value, value)[0]\n",
+        "needs values of its shape",
+    ),
+    _invalid_body(
+        "LANG-MATH-001",
+        "integer-fma",
+        "fma of integers",
+        "@fragment\ndef main(value: i32) -> f32:\n    return f32(fma(value, value, value))\n",
+        "fma requires three floating-point arguments",
+    ),
     _invalid_body(
         "LANG-ENTRY-002",
         "helper-arity",
@@ -1742,6 +2307,170 @@ FRONTEND_BOUNDARY_CASES: Final = (
         "unknown DSL type 'RawBuffer'",
         invalid_regions=DEVICE_REGIONS,
     ),
+    _invalid_source(
+        "LANG-SUBGROUP-001",
+        "fragment-region",
+        "subgroup_add() in fragment",
+        "from vernon_dsl import *\n@fragment\ndef bad() -> None:\n    total = subgroup_add(1)\n",
+        "supported only in compute kernels",
+        valid_regions=frozenset({"compute"}),
+        invalid_regions=frozenset({"vertex", "fragment", "func"}),
+        capabilities=frozenset({"compute"}),
+    ),
+    _invalid_source(
+        "LANG-SUBGROUP-001",
+        "bool-value",
+        "subgroup_add() of a bool",
+        "from vernon_dsl import *\n"
+        "@kernel(workgroup_size=(32, 1, 1))\n"
+        "def bad(output: TensorView[u32, (dyn,), write]) -> None:\n"
+        "    output[0] = subgroup_add(True)\n",
+        "takes an i32, u32, f32 or f64 value",
+        valid_regions=frozenset({"compute"}),
+        invalid_regions=frozenset({"compute"}),
+        capabilities=frozenset({"compute"}),
+    ),
+    _invalid_source(
+        "LANG-TENSOR-003",
+        "constructor-extent",
+        "tensor.zeros(f32, (0,))",
+        "from vernon_dsl import *\n@func\ndef main() -> f32:\n    return tensor.zeros(f32, (0,))[0]\n",
+        "vd.tensor.zeros extents must be positive compile-time integers",
+    ),
+    _invalid_source(
+        "LANG-TENSOR-003",
+        "constructor-keywords",
+        "tensor.zeros(dtype=f32, shape=(2,))",
+        "from vernon_dsl import *\n@func\ndef main() -> f32:\n    return tensor.zeros(dtype=f32, shape=(2,))[0]\n",
+        r"a Tensor constructor is spelled vd.tensor.zeros\(T, shape\)",
+    ),
+    _invalid_source(
+        "LANG-STORAGE-001",
+        "device-allocation",
+        "storage.zeros() in a kernel",
+        "from vernon_dsl import *\n"
+        "@kernel(workgroup_size=(1, 1, 1))\n"
+        "def main(output: TensorView[f32, (dyn,), write]) -> None:\n"
+        "    lanes = storage.zeros(dtype=f32, shape=(2,))\n"
+        "    output[0] = 1.0\n",
+        "vd.storage.zeros allocates storage, which only host code does",
+    ),
+    _invalid_source(
+        "LANG-TENSOR-006",
+        "element-assignment",
+        "value[0] = x on a Tensor Value",
+        "from vernon_dsl import *\n"
+        "@func\ndef main(value: Vector[f32, 3]) -> f32:\n    value[0] = 1.0\n    return value[0]\n",
+        r"is a Tensor value, which is never written into; build a new one with value = value.at\[0\].set\(x\)",
+    ),
+    _invalid_source(
+        "LANG-TENSOR-006",
+        "unknown-update",
+        "value.at[0].mul(2.0)",
+        "from vernon_dsl import *\n"
+        "@func\ndef main(value: Vector[f32, 3]) -> f32:\n    return value.at[0].mul(2.0)[0]\n",
+        r"\.at\[\.\.\.\] has set\(x\) and add\(x\), not mul",
+    ),
+    _invalid_source(
+        "LANG-TENSOR-006",
+        "bool-add",
+        "value.at[0].add(True) of bool elements",
+        "from vernon_dsl import *\n"
+        "@func\ndef main(value: Vector[bool, 3]) -> bool:\n    return value.at[0].add(True)[0]\n",
+        r"\.at\[\.\.\.\]\.add needs numeric elements",
+    ),
+    _invalid_source(
+        "LANG-VIEW-008",
+        "selection-shape",
+        "output[e] = a[e][0] stores a row into a 2x2 selection",
+        "from vernon_dsl import *\n"
+        "@kernel(workgroup_size=(64, 1, 1))\n"
+        "def main(\n"
+        "    a: TensorView[f32, (dyn, 2, 2), read],\n"
+        "    output: TensorView[f32, (dyn, 2, 2), write],\n"
+        "    gid: Annotated[Vector[u32, 3], builtin('global_invocation_id')],\n"
+        ") -> None:\n"
+        "    output[gid[0]] = a[gid[0]][0]\n",
+        r"cannot store Tensor\[f32, \(2,\)\] into a selection of Tensor\[f32, \(2, 2\)\]",
+        valid_regions=frozenset({"compute"}),
+        invalid_regions=frozenset({"compute"}),
+        capabilities=frozenset({"compute", "storage_buffers"}),
+    ),
+    _invalid_source(
+        "LANG-DISPATCH-002",
+        "scatter-value",
+        "x = scatter(...)",
+        "from vernon_dsl import *\n"
+        "@kernel(workgroup_size=(64, 1, 1))\n"
+        "def main(\n"
+        "    output: TensorView[f32, (dyn,), write],\n"
+        "    gid: Annotated[Vector[u32, 3], builtin('global_invocation_id')],\n"
+        ") -> None:\n"
+        "    x = scatter(output, gid[0], 1.0)\n",
+        "scatter is a statement and has no value",
+        valid_regions=frozenset({"compute"}),
+        invalid_regions=frozenset({"compute"}),
+        capabilities=frozenset({"compute", "storage_buffers"}),
+    ),
+    _invalid_source(
+        "LANG-DISPATCH-002",
+        "scatter-workgroup",
+        "scatter into workgroup storage",
+        "from vernon_dsl import *\n"
+        "@kernel(workgroup_size=(64, 1, 1))\n"
+        "def main(\n"
+        "    output: TensorView[f32, (dyn,), write],\n"
+        "    lane: Annotated[Vector[u32, 3], builtin('local_invocation_id')],\n"
+        ") -> None:\n"
+        "    shared = workgroup_storage(f32, shape=(64,))\n"
+        "    scatter(shared, 63 - lane[0], 1.0)\n"
+        "    workgroup_barrier()\n"
+        "    output[lane[0]] = shared[lane[0]]\n",
+        "scatter requires device TensorView storage",
+        valid_regions=frozenset({"compute"}),
+        invalid_regions=frozenset({"compute"}),
+        capabilities=frozenset({"compute", "workgroup_memory"}),
+    ),
+    _invalid_source(
+        "LANG-CONTROL-005",
+        "source-string",
+        "static(range(4)) compiled from a source string",
+        "from vernon_dsl import *\n"
+        "@func\n"
+        "def main(values: Vector[f32, 4]) -> f32:\n"
+        "    total = 0.0\n"
+        "    for i in static(range(4)):\n"
+        "        total = total + values[i]\n"
+        "    return total\n",
+        "vd.static loops expand when a module is loaded",
+        invalid_regions=frozenset({"func"}),
+    ),
+    _invalid_source(
+        "LANG-BARRIER-002",
+        "non-scalar",
+        "workgroup_uniform() of a vector",
+        "from vernon_dsl import *\n"
+        "@kernel(workgroup_size=(4, 1, 1))\n"
+        "def main(\n"
+        "    output: TensorView[u32, (dyn,), write],\n"
+        "    group: Annotated[Vector[u32, 3], builtin('workgroup_id')],\n"
+        ") -> None:\n"
+        "    output[0] = workgroup_uniform(group)[0]\n",
+        "workgroup_uniform takes a scalar value",
+        valid_regions=frozenset({"compute"}),
+        invalid_regions=frozenset({"compute"}),
+        capabilities=frozenset({"compute"}),
+    ),
+    _invalid_source(
+        "LANG-BARRIER-002",
+        "fragment-region",
+        "workgroup_uniform() in fragment",
+        "from vernon_dsl import *\n@fragment\ndef main(value: f32) -> f32:\n    return workgroup_uniform(value)\n",
+        "workgroup_uniform is supported only in compute kernels",
+        valid_regions=frozenset({"compute"}),
+        invalid_regions=frozenset({"vertex", "fragment", "func"}),
+        capabilities=frozenset({"compute"}),
+    ),
 )
 
 HOST_CONTRACT_CASES: Final = (
@@ -1762,6 +2491,33 @@ HOST_CONTRACT_CASES: Final = (
         valid_regions=frozenset({"host"}),
         capabilities=frozenset({"storage_buffers"}),
         expected="overlap",
+    ),
+    _valid_source(
+        "LANG-DISPATCH-003",
+        "counts-operand",
+        "mark(marks, grid=groups) in a Module forward",
+        "mark(marks, grid=groups)",
+        valid_regions=frozenset({"host"}),
+        capabilities=frozenset({"compute", "storage_buffers"}),
+        expected="workgroup_counts",
+    ),
+    _invalid_source(
+        "LANG-DISPATCH-003",
+        "counts-type",
+        "counts of i32 elements or of four elements",
+        "mark(marks, grid=signed)",
+        "must be three u32",
+        invalid_regions=frozenset({"host"}),
+        capabilities=frozenset({"compute", "storage_buffers"}),
+    ),
+    _invalid_source(
+        "LANG-DISPATCH-003",
+        "written-counts",
+        "counts the sized call writes",
+        "write_groups(count, groups, grid=groups)",
+        "the buffer its dispatch reads its device workgroup counts from",
+        invalid_regions=frozenset({"host"}),
+        capabilities=frozenset({"compute", "storage_buffers"}),
     ),
 )
 
@@ -1819,8 +2575,8 @@ class Branches:
 
 class FanOut(vd.Module):
     def forward(self, source: vd.TensorStorage) -> Branches:
-        squared = vd.empty_like(source)
-        cubed = vd.empty_like(source)
+        squared = vd.storage.empty_like(source)
+        cubed = vd.storage.empty_like(source)
         square(source, squared, grid=(1, 1, 1))
         cube(source, cubed, grid=(1, 1, 1))
         return Branches(squared, cubed)
@@ -1873,6 +2629,73 @@ SPECIALIZED_FRONTEND_IR_CASES: Final = (
         valid_regions=frozenset({"compute"}),
         capabilities=frozenset({"compute", "storage_buffers", "program_vjp"}),
         expected="first_order_vjp",
+    ),
+    _valid_source(
+        "LANG-SPECIALIZE-001",
+        "sized-local-tensor",
+        "N * (N + 1) // 2 sizes a Tensor and a static range",
+        "from vernon_dsl import *\n"
+        'N = specialization("N", i32)\n'
+        "@kernel(workgroup_size=(1, 1, 1))\n"
+        "def main(values: TensorView[f32, (dyn,), read], sums: TensorView[f32, (dyn,), write]) -> None:\n"
+        "    packed = tensor.zeros(f32, (N * (N + 1) // 2,))\n"
+        "    for i in range(N):\n"
+        "        packed = packed.at[i].set(values[i])\n"
+        "    total = 0.0\n"
+        "    for k in static(range(N * (N + 1) // 2)):\n"
+        "        total = total + packed[k]\n"
+        "    sums[0] = total\n",
+        valid_regions=frozenset({"compute"}),
+        capabilities=frozenset({"compute", "storage_buffers"}),
+        expected=MlirOracle(required=("tensor<15xf32>",), counts=(("arith.addf", 15),)),
+    ),
+    _valid_source(
+        "LANG-CONTROL-005",
+        "triangular-expansion",
+        "for j in static(range(i)) inside for i in static(range(4))",
+        "from vernon_dsl import *\n"
+        "@func\n"
+        "def main(values: Vector[f32, 4]) -> f32:\n"
+        "    total = 0.0\n"
+        "    for i in static(range(4)):\n"
+        "        for j in static(range(i)):\n"
+        "            total = total + values[i] * values[j]\n"
+        "    return total\n",
+        valid_regions=frozenset({"func"}),
+        capabilities=frozenset(),
+        expected=MlirOracle(forbidden=("scf.for",), counts=(("arith.mulf", 6),)),
+    ),
+)
+
+# `vd.static` expands when a source file is loaded, so these compile from a file.
+STATIC_LOOP_INVALID_CASES: Final = (
+    _invalid_source(
+        "LANG-CONTROL-005",
+        "not-a-range",
+        "static(4)",
+        "from vernon_dsl import *\n"
+        "@func\n"
+        "def main(values: Vector[f32, 4]) -> f32:\n"
+        "    total = 0.0\n"
+        "    for i in static(4):\n"
+        "        total = total + values[i]\n"
+        "    return total\n",
+        r"vd.static takes one range\(\.\.\.\)",
+        invalid_regions=frozenset({"func"}),
+    ),
+    _invalid_source(
+        "LANG-CONTROL-005",
+        "runtime-bound",
+        "static(range(n)) of a parameter n",
+        "from vernon_dsl import *\n"
+        "@func\n"
+        "def main(values: Vector[f32, 4], n: i32) -> f32:\n"
+        "    total = 0.0\n"
+        "    for i in static(range(n)):\n"
+        "        total = total + values[i]\n"
+        "    return total\n",
+        "vd.static range bounds must be compile-time expressions",
+        invalid_regions=frozenset({"func"}),
     ),
 )
 
@@ -2128,6 +2951,52 @@ ADDITIONAL_FRONTEND_IR_SOURCE_CASES: Final = (
         expected="arith.divf",
     ),
     _valid_source(
+        "LANG-SCALAR-003",
+        "float-floor-division",
+        "float floor division",
+        "from vernon_dsl import *\n@func\ndef main(value: f32, step: f32) -> f32:\n    return value // step\n",
+        valid_regions=frozenset({"func"}),
+        capabilities=frozenset(),
+        expected="math.floor",
+    ),
+    _valid_source(
+        "LANG-SCALAR-003",
+        "elementwise-comparison",
+        "Tensor comparison producing a bool Tensor",
+        "from vernon_dsl import *\n"
+        "@func\n"
+        "def main(left: Vector[f32, 3], right: Vector[f32, 3]) -> Vector[f32, 3]:\n"
+        "    return select(left < right, left, right)\n",
+        valid_regions=frozenset({"func"}),
+        capabilities=frozenset(),
+        expected="tensor<3xi1>, tensor<3xf32>",
+    ),
+    _valid_source(
+        "LANG-MATH-001",
+        "integer-math",
+        "integer abs, min, max, clamp, dot, and cross",
+        "from vernon_dsl import *\n"
+        "@func\n"
+        "def main(left: Vector[i32, 3], right: Vector[i32, 3]) -> i32:\n"
+        "    total = abs(min(left[0], right[0])) + max(left[1], 2) + clamp(left[2], -1, 1)\n"
+        "    return total + dot(left, right) + cross(left, right)[0]\n",
+        valid_regions=frozenset({"func"}),
+        capabilities=frozenset(),
+        expected="math.absi",
+    ),
+    _valid_source(
+        "LANG-MATH-001",
+        "bool-reductions",
+        "any and all of a bool Tensor",
+        "from vernon_dsl import *\n"
+        "@func\n"
+        "def main(left: Vector[f32, 3], right: Vector[f32, 3]) -> bool:\n"
+        "    return any(left < right) and not all(left == right)\n",
+        valid_regions=frozenset({"func"}),
+        capabilities=frozenset(),
+        expected="arith.ori",
+    ),
+    _valid_source(
         "LANG-TENSOR-003",
         "rectangular-constructors",
         "Tensor, Vector, and Matrix constructors",
@@ -2226,11 +3095,140 @@ ADDITIONAL_FRONTEND_IR_SOURCE_CASES: Final = (
     _valid_source(
         "LANG-BARRIER-001",
         "compute-barriers",
-        "workgroup_barrier() and device_barrier()",
+        "workgroup_barrier() and storage_barrier()",
         "from vernon_dsl import *\n@kernel\ndef main() -> None:\n    workgroup_barrier()\n    storage_barrier()\n",
         valid_regions=frozenset({"compute"}),
         capabilities=frozenset({"compute", "workgroup_memory"}),
         expected='"vernon.barrier"',
+    ),
+    _valid_source(
+        "LANG-SUBGROUP-001",
+        "compute-subgroup-operations",
+        "every subgroup intrinsic in a 32-invocation workgroup",
+        "from vernon_dsl import *\n"
+        "@kernel(workgroup_size=(32, 1, 1))\n"
+        "def main(\n"
+        "    output: TensorView[u32, (dyn,), write],\n"
+        "    gid: Annotated[Vector[u32, 3], builtin('global_invocation_id')],\n"
+        ") -> None:\n"
+        "    i = gid[0]\n"
+        "    flag = i > 4\n"
+        "    extremes = subgroup_min(i) + subgroup_max(i)\n"
+        "    counts = subgroup_count(flag) + subgroup_exclusive_count(flag)\n"
+        "    lanes = subgroup_shuffle(i, subgroup_lane() ^ 1) + subgroup_size()\n"
+        "    output[i] = subgroup_add(i) + extremes + counts + lanes\n",
+        valid_regions=frozenset({"compute"}),
+        capabilities=frozenset({"compute", "storage_buffers"}),
+        expected=(
+            '"vernon.subgroup_reduce"',
+            'kind = "umin"',
+            'kind = "umax"',
+            '"vernon.subgroup_shuffle"',
+            '"vernon.subgroup_count"',
+            "exclusive",
+            '"vernon.subgroup_lane"',
+            '"vernon.subgroup_size"',
+        ),
+    ),
+    _valid_source(
+        "LANG-TENSOR-003",
+        "value-constructors",
+        "vd.tensor.eye, zeros and full",
+        "from vernon_dsl import *\n"
+        "@func\n"
+        "def main(scale: f32) -> Matrix[f32, 3, 3]:\n"
+        "    return tensor.eye(f32, 3) + tensor.zeros(f32, (3, 3)) + tensor.full(f32, (3, 3), scale)\n",
+        valid_regions=frozenset({"func"}),
+        capabilities=frozenset(),
+        expected=(
+            "arith.constant dense<[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]> : tensor<3x3xf32>",
+            "arith.constant dense<0.0> : tensor<3x3xf32>",
+            '{name = "construct"}',
+        ),
+    ),
+    _valid_source(
+        "LANG-TENSOR-006",
+        "dynamic-updates",
+        "v.at[i].set(x) and v.at[i].add(x) at lane-dependent indices",
+        "from vernon_dsl import *\n"
+        "@kernel(workgroup_size=(64, 1, 1))\n"
+        "def main(\n"
+        "    output: TensorView[f32, (dyn,), write],\n"
+        "    gid: Annotated[Vector[u32, 3], builtin('global_invocation_id')],\n"
+        ") -> None:\n"
+        "    lanes = tensor.zeros(f32, (8,))\n"
+        "    for i in range(8):\n"
+        "        lanes = lanes.at[(gid[0] + u32(i)) % 8].set(f32(i))\n"
+        "    lanes = lanes.at[gid[0] % 8].add(1.0)\n"
+        "    output[gid[0]] = lanes[gid[0] % 8]\n",
+        valid_regions=frozenset({"compute"}),
+        capabilities=frozenset({"compute", "storage_buffers"}),
+        expected="tensor.insert",
+    ),
+    _valid_source(
+        "LANG-VIEW-008",
+        "subtensor-load-store",
+        "a[e] loads a 2x2 Tensor and output[e] stores one",
+        "from vernon_dsl import *\n"
+        "@kernel(workgroup_size=(64, 1, 1))\n"
+        "def main(\n"
+        "    a: TensorView[f32, (dyn, 2, 2), read],\n"
+        "    output: TensorView[f32, (dyn, 2, 2), write],\n"
+        "    gid: Annotated[Vector[u32, 3], builtin('global_invocation_id')],\n"
+        ") -> None:\n"
+        "    m = a[gid[0]]\n"
+        "    output[gid[0]] = m * 2.0\n",
+        valid_regions=frozenset({"compute"}),
+        capabilities=frozenset({"compute", "storage_buffers"}),
+        expected=MlirOracle(
+            required=('{name = "construct"} : (f32, f32, f32, f32) -> tensor<2x2xf32>',),
+            counts=(('"vernon.store"', 4),),
+        ),
+    ),
+    _valid_source(
+        "LANG-DISPATCH-002",
+        "scatter-permutation",
+        "scatter(output, destinations[i], values[i])",
+        "from vernon_dsl import *\n"
+        "@kernel(workgroup_size=(64, 1, 1))\n"
+        "def main(\n"
+        "    destinations: TensorView[u32, (dyn,), read],\n"
+        "    values: TensorView[f32, (dyn,), read],\n"
+        "    output: TensorView[f32, (dyn,), write],\n"
+        "    gid: Annotated[Vector[u32, 3], builtin('global_invocation_id')],\n"
+        ") -> None:\n"
+        "    i = gid[0]\n"
+        "    if i < values.shape[0]:\n"
+        "        scatter(output, destinations[i], values[i])\n",
+        valid_regions=frozenset({"compute"}),
+        capabilities=frozenset({"compute", "storage_buffers"}),
+        expected='{distinct} : (f32, !vernon.tensor_view<f32, [-1], "write", "device">, index) -> ()',
+    ),
+    _valid_source(
+        "LANG-BARRIER-002",
+        "uniform-loop-bound",
+        "workgroup_uniform(shared[0]) bounds a loop of barriers",
+        "from vernon_dsl import *\n"
+        "@kernel(workgroup_size=(4, 1, 1))\n"
+        "def main(\n"
+        "    totals: TensorView[i32, (dyn,), read],\n"
+        "    output: TensorView[i32, (dyn,), write],\n"
+        "    lane: Annotated[Vector[u32, 3], builtin('local_invocation_id')],\n"
+        "    group: Annotated[Vector[u32, 3], builtin('workgroup_id')],\n"
+        ") -> None:\n"
+        "    shared = workgroup_storage(i32, shape=(1,))\n"
+        "    if lane[0] == 0:\n"
+        "        shared[0] = totals[group[0]]\n"
+        "    workgroup_barrier()\n"
+        "    count = workgroup_uniform(shared[0])\n"
+        "    chunks = 0\n"
+        "    for i in range(count):\n"
+        "        workgroup_barrier()\n"
+        "        chunks = chunks + 1\n"
+        "    output[group[0] * 4 + lane[0]] = chunks\n",
+        valid_regions=frozenset({"compute"}),
+        capabilities=frozenset({"compute", "storage_buffers", "workgroup_memory"}),
+        expected=('"vernon.workgroup_uniform"', '"vernon.barrier"'),
     ),
     _valid_source(
         "LANG-ENTRY-002",
@@ -2290,7 +3288,7 @@ HOST_API_CONTRACT_CASES: Final = (
         "LANG-STORAGE-001",
         "owning-storage",
         "TensorStorage owns mutable host/runtime storage",
-        "import vernon_dsl as vd\nvalue = vd.TensorStorage.zeros(dtype=vd.f32, shape=(2,))\n",
+        "import vernon_dsl as vd\nvalue = vd.storage.zeros(dtype=vd.f32, shape=(2,))\n",
         valid_regions=frozenset({"host"}),
         capabilities=frozenset({"storage_buffers"}),
         expected="TensorStorage",
@@ -2550,6 +3548,27 @@ LANGUAGE_CONTRACT_ACCEPTANCES: Final = (
         oracle=RuntimeOracle(RuntimeOracleKind.GRAPHICS_TRIANGLE, (255, 64, 0, 255)),
     ),
     LanguageContractAcceptance(
+        id="fragment_discard_checker",
+        contract_ids=frozenset({"LANG-DISCARD-001", "LANG-GENERATED-FRAGMENT-COORD"}),
+        asset_reference="source/tests/fixtures/fragment_discard_asset.py:checker_asset",
+        requirements=AcceptanceRequirements(graphics=True),
+        oracle=RuntimeOracle(RuntimeOracleKind.FRAGMENT_DISCARD, (255, 64, 0, 255)),
+    ),
+    LanguageContractAcceptance(
+        id="fragment_discard_loop_and_helper",
+        contract_ids=frozenset({"LANG-DISCARD-002", "LANG-GENERATED-RESOLUTION"}),
+        asset_reference="source/tests/fixtures/fragment_discard_asset.py:loop_and_helper_asset",
+        requirements=AcceptanceRequirements(graphics=True),
+        oracle=RuntimeOracle(RuntimeOracleKind.FRAGMENT_DISCARD, (255, 64, 0, 255)),
+    ),
+    LanguageContractAcceptance(
+        id="fragment_discard_unreachable",
+        contract_ids=frozenset({"LANG-DISCARD-003"}),
+        asset_reference="source/tests/fixtures/fragment_discard_asset.py:unreachable_asset",
+        requirements=AcceptanceRequirements(graphics=True),
+        oracle=RuntimeOracle(RuntimeOracleKind.FRAGMENT_DISCARD, (255, 64, 0, 255)),
+    ),
+    LanguageContractAcceptance(
         id="sampled_texture",
         contract_ids=frozenset(
             {
@@ -2560,6 +3579,13 @@ LANGUAGE_CONTRACT_ACCEPTANCES: Final = (
             }
         ),
         asset_reference="source/tests/fixtures/language_contract_texture_asset.py:explicit_asset",
+        requirements=AcceptanceRequirements(graphics=True, texture_sampler_operations=True),
+        oracle=RuntimeOracle(RuntimeOracleKind.SAMPLED_PIXEL, (255, 0, 0, 255)),
+    ),
+    LanguageContractAcceptance(
+        id="language_contract_texture_bias",
+        contract_ids=frozenset({"LANG-TEXTURE-SAMPLE-BIAS"}),
+        asset_reference="source/tests/fixtures/language_contract_texture_asset.py:bias_asset",
         requirements=AcceptanceRequirements(graphics=True, texture_sampler_operations=True),
         oracle=RuntimeOracle(RuntimeOracleKind.SAMPLED_PIXEL, (255, 0, 0, 255)),
     ),
@@ -2598,7 +3624,35 @@ LANGUAGE_CONTRACT_ACCEPTANCES: Final = (
         contract_ids=frozenset({"LANG-SPECIALIZE-001", "LANG-PAIR-004"}),
         asset_reference="source/tests/fixtures/language_contract_graphics_asset.py:specialization_asset",
         requirements=AcceptanceRequirements(graphics=True),
-        oracle=RuntimeOracle(RuntimeOracleKind.SPECIALIZATION_PIXELS, (64, 128)),
+        oracle=RuntimeOracle(RuntimeOracleKind.SPECIALIZATION_PIXELS, (1, 64, 2, 128), specialization="SCALE"),
+    ),
+    LanguageContractAcceptance(
+        id="language_contract_type_specialization",
+        contract_ids=frozenset({"LANG-SPECIALIZE-001", "LANG-PAIR-004"}),
+        asset_reference="source/tests/fixtures/language_contract_graphics_asset.py:type_specialization_asset",
+        requirements=AcceptanceRequirements(graphics=True),
+        oracle=RuntimeOracle(
+            RuntimeOracleKind.TYPE_SPECIALIZATION_PIXELS,
+            (255, 64),
+            specialization="SURFACE",
+            variant_values=(
+                "source.tests.fixtures.language_contract_graphics_asset:Warm",
+                "source.tests.fixtures.language_contract_graphics_asset:Cool",
+            ),
+        ),
+    ),
+    LanguageContractAcceptance(
+        id="language_contract_format_specialization",
+        contract_ids=frozenset({"LANG-SPECIALIZE-001", "LANG-COLOR-TARGET"}),
+        asset_reference="source/tests/fixtures/language_contract_graphics_asset.py:format_specialization_asset",
+        requirements=AcceptanceRequirements(graphics=True),
+        # Red 0.25 stores as 64 in rgba8_unorm and, sRGB-encoded, as 137 in rgba8_srgb.
+        oracle=RuntimeOracle(
+            RuntimeOracleKind.FORMAT_SPECIALIZATION_PIXELS,
+            (64, 137),
+            specialization="TARGET",
+            variant_values=("rgba8_unorm", "rgba8_srgb"),
+        ),
     ),
     LanguageContractAcceptance(
         id="storage_texture",
@@ -2606,6 +3660,41 @@ LANGUAGE_CONTRACT_ACCEPTANCES: Final = (
         asset_reference="source/tests/fixtures/language_contract_texture_asset.py:storage_asset",
         requirements=AcceptanceRequirements(compute=True, storage_texture=True),
         oracle=RuntimeOracle(RuntimeOracleKind.STORAGE_TEXEL, (1.0, 1.0, 1.0, 1.0)),
+    ),
+    LanguageContractAcceptance(
+        id="compute_sampled_texture",
+        contract_ids=frozenset({"LANG-RESOURCE-002", "LANG-TEXTURE-SAMPLE-EXPLICIT-LOD"}),
+        asset_reference="source/tests/fixtures/language_contract_texture_asset.py:compute_sample_asset",
+        requirements=AcceptanceRequirements(compute=True, texture_sampler_operations=True),
+        oracle=RuntimeOracle(RuntimeOracleKind.COMPUTE_SAMPLED_TEXELS, (0.1, 0.3, 0.7, 1.0)),
+    ),
+    LanguageContractAcceptance(
+        id="texel_fetch",
+        contract_ids=frozenset({"LANG-TEXTURE-FETCH", "LANG-COLOR-TARGET"}),
+        asset_reference="source/tests/fixtures/language_contract_texture_asset.py:fetch_asset",
+        requirements=AcceptanceRequirements(graphics=True, texture_sampler_operations=True),
+        oracle=RuntimeOracle(
+            RuntimeOracleKind.TEXEL_FETCH,
+            (
+                0xFFFFFFFF,
+                (1 << 24) + 1,
+                (1 << 31) + 3,
+                7,
+                0,
+                (1 << 24) + 5,
+                0x89ABCDEF,
+                11,
+                0x7FFFFFFF,
+                (1 << 25) + 1,
+                13,
+                0xFEDCBA98,
+                17,
+                (1 << 24) + 19,
+                0x80000000,
+                23,
+            ),
+            parameter="identifiers",
+        ),
     ),
     LanguageContractAcceptance(
         id="synchronization",
@@ -2653,6 +3742,18 @@ LANGUAGE_CONTRACT_ACCEPTANCES: Final = (
             }
         ),
         asset_reference="source/tests/fixtures/language_contract_synchronization_asset.py:floating_asset",
+        requirements=AcceptanceRequirements(
+            compute=True,
+            storage_buffers=True,
+            device_atomics=True,
+            f32_atomic_add=True,
+        ),
+        oracle=RuntimeOracle(RuntimeOracleKind.FLOAT_BUFFER, (16.0, 16.0), parameter="device", grid=(4, 1, 1)),
+    ),
+    LanguageContractAcceptance(
+        id="helper_contention",
+        contract_ids=frozenset({"LANG-HELPER-001", "LANG-ATOMIC-002", "LANG-BARRIER-001"}),
+        asset_reference="source/tests/fixtures/language_contract_synchronization_asset.py:helper_asset",
         requirements=AcceptanceRequirements(
             compute=True,
             storage_buffers=True,
@@ -2806,6 +3907,8 @@ _LANGUAGE_CONTRACT_CASES: Final = (
     + TEXTURE_OPERATION_INVALID_CASES
     + ATOMIC_INVALID_CASES
     + WORKGROUP_INVALID_CASES
+    + FRAGMENT_DISCARD_VALID_CASES
+    + FRAGMENT_DISCARD_INVALID_CASES
     + SYNCHRONIZATION_VALID_CASES
     + TENSOR_VIEW_VALID_CASES
     + TENSOR_VIEW_INVALID_CASES
@@ -2826,6 +3929,7 @@ _LANGUAGE_CONTRACT_CASES: Final = (
     + FRONTEND_BOUNDARY_CASES
     + HOST_CONTRACT_CASES
     + SPECIALIZED_FRONTEND_IR_CASES
+    + STATIC_LOOP_INVALID_CASES
     + PAIRWISE_IR_SOURCE_CASES
     + PAIRWISE_SPECIALIZED_CASES
     + HOST_API_CONTRACT_CASES
@@ -2850,10 +3954,13 @@ CONTRACT_CASE_GROUPS: Final = {
     "METADATA_INVALID_CASES": METADATA_INVALID_CASES,
     "BUILTIN_INVALID_CASES": BUILTIN_INVALID_CASES,
     "READONLY_ATOMIC_INVALID_CASES": READONLY_ATOMIC_INVALID_CASES,
+    "FRAGMENT_DISCARD_VALID_CASES": FRAGMENT_DISCARD_VALID_CASES,
+    "FRAGMENT_DISCARD_INVALID_CASES": FRAGMENT_DISCARD_INVALID_CASES,
     "RAW_BUILTIN_VALID_CASES": RAW_BUILTIN_VALID_CASES,
     "GENERATED_BUILTIN_VALID_CASES": GENERATED_BUILTIN_VALID_CASES,
     "FRONTEND_IR_SOURCE_CASES": FRONTEND_IR_SOURCE_CASES,
     "FRONTEND_BOUNDARY_CASES": FRONTEND_BOUNDARY_CASES,
+    "STATIC_LOOP_INVALID_CASES": STATIC_LOOP_INVALID_CASES,
     "PAIRWISE_IR_SOURCE_CASES": PAIRWISE_IR_SOURCE_CASES,
     "TENSOR_ELEMENT_INVALID_CASES": TENSOR_ELEMENT_INVALID_CASES,
     "STRUCT_FIELD_INVALID_CASES": STRUCT_FIELD_INVALID_CASES,

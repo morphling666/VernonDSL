@@ -1,5 +1,6 @@
 #include "mlir/Dialect/Vernon/Transforms/VernonConvertGPUToSPIRV.h"
 
+#include "VernonSpirvImageFormat.h"
 #include "VernonSpirvMath.h"
 
 #include "mlir/Conversion/ArithToSPIRV/ArithToSPIRV.h"
@@ -19,10 +20,11 @@
 #include "mlir/Dialect/Vernon/IR/VernonAttrs.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonLowerAccumulation.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "llvm/ADT/BitVector.h"
-#include "llvm/ADT/StringSwitch.h"
+#include "llvm/ADT/SmallPtrSet.h"
 
 #include <optional>
 
@@ -92,6 +94,42 @@ struct Atan2ToSPIRVPattern final : OpConversionPattern<math::Atan2Op> {
         if (failed(result))
             return failure();
         rewriter.replaceOp(op, *result);
+        return success();
+    }
+};
+
+struct TruncToSPIRVPattern final : OpConversionPattern<math::TruncOp> {
+    using OpConversionPattern::OpConversionPattern;
+
+    LogicalResult matchAndRewrite(math::TruncOp op, OpAdaptor adaptor,
+                                  ConversionPatternRewriter &rewriter) const override {
+        Type resultType = getTypeConverter()->convertType(op.getType());
+        if (!resultType)
+            return failure();
+        FailureOr<Value> result = lowerTruncToSpirv(op.getLoc(), resultType, adaptor.getOperand(), rewriter);
+        if (failed(result))
+            return failure();
+        rewriter.replaceOp(op, *result);
+        return success();
+    }
+};
+
+struct IsFiniteToSPIRVPattern final : OpConversionPattern<math::IsFiniteOp> {
+    using OpConversionPattern::OpConversionPattern;
+
+    LogicalResult matchAndRewrite(math::IsFiniteOp op, OpAdaptor adaptor,
+                                  ConversionPatternRewriter &rewriter) const override {
+        rewriter.replaceOp(op, lowerIsFiniteToSpirv(op.getLoc(), adaptor.getOperand(), rewriter));
+        return success();
+    }
+};
+
+struct RemFToSPIRVPattern final : OpConversionPattern<arith::RemFOp> {
+    using OpConversionPattern::OpConversionPattern;
+
+    LogicalResult matchAndRewrite(arith::RemFOp op, OpAdaptor adaptor,
+                                  ConversionPatternRewriter &rewriter) const override {
+        rewriter.replaceOp(op, lowerRemFToSpirv(op.getLoc(), adaptor.getLhs(), adaptor.getRhs(), rewriter));
         return success();
     }
 };
@@ -195,62 +233,108 @@ struct AtomicRMWToSPIRVPattern final : OpConversionPattern<memref::AtomicRMWOp> 
     }
 };
 
-FailureOr<Type> convertStorageTextureType(TextureType texture) {
-    if (texture.getAccess() == "sampled" || texture.getDimension() == "cube")
-        return failure();
-    std::optional<spirv::Dim> dimension = llvm::StringSwitch<std::optional<spirv::Dim>>(texture.getDimension())
-                                              .Case("2d", spirv::Dim::Dim2D)
-                                              .Case("3d", spirv::Dim::Dim3D)
-                                              .Default(std::nullopt);
-    std::optional<spirv::ImageFormat> format =
-        llvm::StringSwitch<std::optional<spirv::ImageFormat>>(texture.getFormat())
-            .Case("r8_unorm", spirv::ImageFormat::R8)
-            .Case("r16_float", spirv::ImageFormat::R16f)
-            .Case("r32_float", spirv::ImageFormat::R32f)
-            .Case("rg8_unorm", spirv::ImageFormat::Rg8)
-            .Case("rgba8_unorm", spirv::ImageFormat::Rgba8)
-            .Case("rgba16_float", spirv::ImageFormat::Rgba16f)
-            .Case("rgba32_float", spirv::ImageFormat::Rgba32f)
-            .Default(std::nullopt);
-    if (!dimension || !format)
-        return failure();
-    Type image = spirv::ImageType::get(texture.getElementType(), *dimension, spirv::ImageDepthInfo::NoDepth,
-                                       spirv::ImageArrayedInfo::NonArrayed, spirv::ImageSamplingInfo::SingleSampled,
-                                       spirv::ImageSamplerUseInfo::NoSampler, *format);
-    return spirv::PointerType::get(image, spirv::StorageClass::UniformConstant);
-}
-
-struct StorageTextureIntrinsicToSPIRVPattern final : OpConversionPattern<IntrinsicOp> {
+struct TextureIntrinsicToSPIRVPattern final : OpConversionPattern<IntrinsicOp> {
     using OpConversionPattern::OpConversionPattern;
 
     LogicalResult matchAndRewrite(IntrinsicOp op, OpAdaptor adaptor,
                                   ConversionPatternRewriter &rewriter) const override {
         if (adaptor.getOperands().empty())
             return failure();
-        Value image = adaptor.getOperands()[0];
-        auto pointer = dyn_cast<spirv::PointerType>(image.getType());
-        if (!pointer || !isa<spirv::ImageType>(pointer.getPointeeType()))
+        Value descriptor = adaptor.getOperands()[0];
+        auto pointer = dyn_cast<spirv::PointerType>(descriptor.getType());
+        if (!pointer || !isa<spirv::ImageType, spirv::SampledImageType>(pointer.getPointeeType()))
             return failure();
-        image = spirv::LoadOp::create(rewriter, op.getLoc(), image);
-        if (op.getName() == "texture_load") {
-            Type resultType = getTypeConverter()->convertType(op.getResult().getType());
-            if (!resultType || adaptor.getOperands().size() != 2)
-                return failure();
-            rewriter.replaceOpWithNewOp<spirv::ImageReadOp>(op, resultType, image, adaptor.getOperands()[1],
-                                                            spirv::ImageOperandsAttr(), ValueRange{});
-            return success();
-        }
-        if (op.getName() == "texture_store") {
-            if (adaptor.getOperands().size() != 3)
-                return failure();
-            spirv::ImageWriteOp::create(rewriter, op.getLoc(), image, adaptor.getOperands()[1],
-                                        adaptor.getOperands()[2], spirv::ImageOperandsAttr(), ValueRange{});
+        const bool sampled = isa<spirv::SampledImageType>(pointer.getPointeeType());
+        const StringRef name = op.getName();
+        const size_t operandCount = adaptor.getOperands().size();
+        const bool matches =
+            sampled ? name == "texture_sample" && operandCount == 4
+                    : (name == "texture_load" && operandCount == 2) || (name == "texture_store" && operandCount == 3);
+        if (!matches)
+            return failure();
+        Type resultType = op.getNumResults() == 1 ? getTypeConverter()->convertType(op.getResult().getType()) : Type();
+        if (op.getNumResults() == 1 && !resultType)
+            return failure();
+
+        Value image = spirv::LoadOp::create(rewriter, op.getLoc(), descriptor);
+        if (sampled) {
+            rewriter.replaceOp(op, buildSpirvTextureSample(rewriter, op.getLoc(), resultType, image,
+                                                           adaptor.getOperands()[2], adaptor.getOperands()[3]));
+        } else if (name == "texture_load") {
+            rewriter.replaceOp(
+                op, buildSpirvTextureLoad(rewriter, op.getLoc(), resultType, image, adaptor.getOperands()[1]));
+        } else {
+            buildSpirvTextureStore(rewriter, op.getLoc(), image, adaptor.getOperands()[1], adaptor.getOperands()[2]);
             rewriter.eraseOp(op);
-            return success();
         }
-        return failure();
+        return success();
     }
 };
+
+// A sampler binds through the combined image-sampler of the texture it samples, so it has no SPIR-V value. It stays a
+// kernel argument until conversion because texture_sample needs it as an operand and the function conversion is
+// one-to-one; this pass-private mark survives the conversion, which replaces the sampler type with a placeholder.
+constexpr llvm::StringLiteral kCombinedSamplerAttrName = "vernon.combined_sampler";
+
+/* Marks every sampler argument after checking that the combined image-sampler model can lower its uses: the sampler
+ * placeholder has no SPIR-V value, so it may reach only the sampler operand of texture_sample, and compute has no
+ * implicit derivatives, so a sampled texture is only ever sampled at an explicit lod. */
+LogicalResult prepareComputeSampling(gpu::GPUModuleOp module) {
+    WalkResult result = module.walk([](Operation *op) -> WalkResult {
+        if (auto function = dyn_cast<gpu::GPUFuncOp>(op)) {
+            for (BlockArgument argument : function.getArguments()) {
+                if (!isa<SamplerType>(argument.getType()))
+                    continue;
+                for (OpOperand &use : argument.getUses()) {
+                    auto intrinsic = dyn_cast<IntrinsicOp>(use.getOwner());
+                    if (!intrinsic || intrinsic.getName() != "texture_sample" || use.getOperandNumber() != 1) {
+                        use.getOwner()->emitError() << "compute sampler argument #" << argument.getArgNumber()
+                                                    << " may be used only as the sampler of texture_sample";
+                        return WalkResult::interrupt();
+                    }
+                }
+                function.setArgAttr(argument.getArgNumber(), kCombinedSamplerAttrName,
+                                    UnitAttr::get(function.getContext()));
+            }
+            return WalkResult::advance();
+        }
+        auto intrinsic = dyn_cast<IntrinsicOp>(op);
+        auto texture = intrinsic && intrinsic.getNumOperands() != 0
+                           ? dyn_cast<TextureType>(intrinsic.getOperand(0).getType())
+                           : TextureType();
+        if (!texture || texture.getAccess() != "sampled")
+            return WalkResult::advance();
+        if (intrinsic.getName() != "texture_sample") {
+            intrinsic.emitOpError() << intrinsic.getName()
+                                    << " from a sampled texture is supported only in graphics stages";
+            return WalkResult::interrupt();
+        }
+        if (intrinsic.getNumOperands() != 4) {
+            intrinsic.emitOpError("texture_sample without lod is supported only in graphics stages");
+            return WalkResult::interrupt();
+        }
+        return WalkResult::advance();
+    });
+    return failure(result.wasInterrupted());
+}
+
+LogicalResult eraseCombinedSamplerArguments(ModuleOp module) {
+    SmallVector<spirv::FuncOp> functions;
+    module.walk([&](spirv::FuncOp function) { functions.push_back(function); });
+    for (spirv::FuncOp function : functions) {
+        llvm::BitVector erase(function.getNumArguments());
+        for (unsigned index = 0; index < function.getNumArguments(); ++index) {
+            if (!function.getArgAttr(index, kCombinedSamplerAttrName))
+                continue;
+            if (!function.getArgument(index).use_empty())
+                return function.emitError() << "combined sampler argument #" << index << " is still used";
+            erase.set(index);
+        }
+        if (erase.any() && failed(function.eraseArguments(erase)))
+            return function.emitError("cannot remove combined sampler arguments");
+    }
+    return success();
+}
 
 // Aggregate metadata is one explicit Uniform block. The generic SPIR-V ABI
 // lowering can assign storage classes only to scalar function arguments, so
@@ -337,7 +421,7 @@ LogicalResult materializeStorageImageInterfaceVariables(ModuleOp module) {
                 return function.emitError() << "storage image argument #" << index << " has no interface ABI";
             OpBuilder moduleBuilder(function);
             const std::string name = (function.getName() + "_storage_image_" + Twine(index)).str();
-            auto access = function.getArgAttrOfType<StringAttr>(index, "vernon.texture_access");
+            auto access = function.getArgAttrOfType<StringAttr>(index, kResourceAccessAttrName);
             OpBuilder bodyBuilder = OpBuilder::atBlockBegin(&function.front());
             auto global = spirv::GlobalVariableOp::create(moduleBuilder, function.getLoc(), pointer, name,
                                                           abi.getDescriptorSet(), abi.getBinding());
@@ -353,6 +437,31 @@ LogicalResult materializeStorageImageInterfaceVariables(ModuleOp module) {
             return function.emitError("cannot remove materialized storage image arguments");
     }
     return success();
+}
+
+LogicalResult recordNonWritableStorageBindings(ModuleOp module) {
+    const StringRef abiName = spirv::getInterfaceVarABIAttrName();
+    WalkResult result = module.walk([&](spirv::FuncOp function) {
+        SmallVector<Attribute> bindings;
+        for (unsigned index = 0; index < function.getNumArguments(); ++index) {
+            auto access = function.getArgAttrOfType<StringAttr>(index, kResourceAccessAttrName);
+            auto abi = function.getArgAttrOfType<spirv::InterfaceVarABIAttr>(index, abiName);
+            auto pointer = dyn_cast<spirv::PointerType>(function.getArgument(index).getType());
+            const bool storage = pointer ? pointer.getStorageClass() == spirv::StorageClass::StorageBuffer
+                                         : abi && abi.getStorageClass() == spirv::StorageClass::StorageBuffer;
+            if (!access || access.getValue() != "read" || !storage)
+                continue;
+            if (!abi) {
+                function.emitError() << "read storage argument #" << index << " has no interface ABI";
+                return WalkResult::interrupt();
+            }
+            bindings.push_back(abi);
+        }
+        if (!bindings.empty())
+            function->setAttr(kNonWritableStorageBindingsAttrName, ArrayAttr::get(function.getContext(), bindings));
+        return WalkResult::advance();
+    });
+    return failure(result.wasInterrupted());
 }
 
 struct ConvertGPUToSPIRVPass final : PassWrapper<ConvertGPUToSPIRVPass, OperationPass<ModuleOp>> {
@@ -372,6 +481,10 @@ struct ConvertGPUToSPIRVPass final : PassWrapper<ConvertGPUToSPIRVPass, Operatio
         for (gpu::GPUModuleOp gpuModule : gpuModules) {
             OpBuilder builder(gpuModule);
             auto clone = cast<gpu::GPUModuleOp>(builder.clone(*gpuModule.getOperation()));
+            if (failed(prepareComputeSampling(clone))) {
+                signalPassFailure();
+                return;
+            }
             bool usesIntegerCasStorage = false;
             clone.walk([&](memref::AtomicRMWOp atomic) {
                 auto implementation = atomic->getAttrOfType<StringAttr>(kAtomicImplementationAttrName);
@@ -392,9 +505,13 @@ struct ConvertGPUToSPIRVPass final : PassWrapper<ConvertGPUToSPIRVPass, Operatio
                 });
             }
             typeConverter.addConversion([](TextureType texture) -> std::optional<Type> {
-                FailureOr<Type> converted = convertStorageTextureType(texture);
-                return succeeded(converted) ? std::optional<Type>(*converted) : std::nullopt;
+                std::optional<Type> descriptor = spirvTextureDescriptorType(texture);
+                if (!descriptor)
+                    return std::nullopt;
+                return spirv::PointerType::get(*descriptor, spirv::StorageClass::UniformConstant);
             });
+            typeConverter.addConversion(
+                [](SamplerType sampler) -> Type { return IntegerType::get(sampler.getContext(), 32); });
 
             RewritePatternSet patterns(&getContext());
             populateGPUToSPIRVPatterns(typeConverter, patterns);
@@ -406,9 +523,10 @@ struct ConvertGPUToSPIRVPass final : PassWrapper<ConvertGPUToSPIRVPass, Operatio
             populateMemRefToSPIRVPatterns(typeConverter, patterns);
             populateFuncToSPIRVPatterns(typeConverter, patterns);
             populateVectorToSPIRVPatterns(typeConverter, patterns);
-            patterns.add<Atan2ToSPIRVPattern>(typeConverter, &getContext(), PatternBenefit(2));
+            patterns.add<Atan2ToSPIRVPattern, RemFToSPIRVPattern, TruncToSPIRVPattern, IsFiniteToSPIRVPattern>(
+                typeConverter, &getContext(), PatternBenefit(2));
             patterns.add<AtomicRMWToSPIRVPattern>(typeConverter, &getContext(), PatternBenefit(2));
-            patterns.add<StorageTextureIntrinsicToSPIRVPattern>(typeConverter, &getContext());
+            patterns.add<TextureIntrinsicToSPIRVPattern>(typeConverter, &getContext());
             if (usesIntegerCasStorage) {
                 patterns.add<CasBackedLoadToSPIRVPattern, CasBackedStoreToSPIRVPattern>(typeConverter, &getContext(),
                                                                                         PatternBenefit(2));
@@ -419,8 +537,76 @@ struct ConvertGPUToSPIRVPass final : PassWrapper<ConvertGPUToSPIRVPass, Operatio
                 return;
             }
         }
-        if (failed(materializeMetadataInterfaceVariables(getOperation())) ||
-            failed(materializeStorageImageInterfaceVariables(getOperation())))
+        if (failed(eraseCombinedSamplerArguments(getOperation())) ||
+            failed(materializeMetadataInterfaceVariables(getOperation())) ||
+            failed(materializeStorageImageInterfaceVariables(getOperation())) ||
+            failed(recordNonWritableStorageBindings(getOperation())))
+            signalPassFailure();
+    }
+};
+
+// The generic ABI lowering gives equal storage leaves one block type, and drivers may apply a decoration of one
+// variable to every variable of its block type: a NonWritable variable then makes the reads of written leaves stale.
+// So NonWritable decorates the members of a block type that only read buffers use, as glslang emits it.
+spirv::PointerType nonWritableStoragePointer(spirv::PointerType pointer) {
+    auto block = cast<spirv::StructType>(pointer.getPointeeType());
+    SmallVector<Type> members(block.getElementTypes());
+    SmallVector<spirv::StructType::OffsetInfo> offsets;
+    for (unsigned member = 0; member < block.getNumElements(); ++member)
+        offsets.push_back(static_cast<spirv::StructType::OffsetInfo>(block.getMemberOffset(member)));
+    SmallVector<spirv::StructType::MemberDecorationInfo> memberDecorations;
+    block.getMemberDecorations(memberDecorations);
+    for (unsigned member = 0; member < block.getNumElements(); ++member)
+        memberDecorations.emplace_back(member, spirv::Decoration::NonWritable, UnitAttr::get(block.getContext()));
+    SmallVector<spirv::StructType::StructDecorationInfo> structDecorations;
+    block.getStructDecorations(structDecorations);
+    return spirv::PointerType::get(spirv::StructType::get(members, offsets, memberDecorations, structDecorations),
+                                   pointer.getStorageClass());
+}
+
+// Kernels of one module number their bindings independently, so a function's bindings match only the globals it
+// references.
+struct DecorateNonWritableStoragePass final
+    : PassWrapper<DecorateNonWritableStoragePass, OperationPass<spirv::ModuleOp>> {
+    MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(DecorateNonWritableStoragePass)
+
+    StringRef getArgument() const override { return "vernon-decorate-non-writable-storage"; }
+    StringRef getDescription() const override {
+        return "Decorate the storage globals of read kernel arguments NonWritable";
+    }
+
+    void runOnOperation() override {
+        SymbolTable symbols(getOperation());
+        WalkResult result = getOperation().walk([&](spirv::FuncOp function) {
+            auto bindings = function->getAttrOfType<ArrayAttr>(kNonWritableStorageBindingsAttrName);
+            if (!bindings)
+                return WalkResult::advance();
+            function->removeAttr(kNonWritableStorageBindingsAttrName);
+            llvm::SmallPtrSet<Operation *, 8> decorated;
+            function.walk([&](spirv::AddressOfOp address) {
+                auto global = symbols.lookup<spirv::GlobalVariableOp>(address.getVariable());
+                auto pointer = global ? dyn_cast<spirv::PointerType>(global.getType()) : spirv::PointerType();
+                if (!pointer || pointer.getStorageClass() != spirv::StorageClass::StorageBuffer ||
+                    !global.getDescriptorSet() || !global.getBinding())
+                    return;
+                const bool nonWritable = llvm::any_of(bindings, [&](Attribute binding) {
+                    auto abi = cast<spirv::InterfaceVarABIAttr>(binding);
+                    return abi.getDescriptorSet() == *global.getDescriptorSet() &&
+                           abi.getBinding() == *global.getBinding();
+                });
+                if (!nonWritable)
+                    return;
+                if (decorated.insert(global).second)
+                    global.setTypeAttr(TypeAttr::get(nonWritableStoragePointer(pointer)));
+                address.getPointer().setType(global.getType());
+            });
+            if (decorated.size() != bindings.size()) {
+                function.emitError("a read storage argument has no storage-buffer global");
+                return WalkResult::interrupt();
+            }
+            return WalkResult::advance();
+        });
+        if (result.wasInterrupted())
             signalPassFailure();
     }
 };
@@ -430,5 +616,11 @@ struct ConvertGPUToSPIRVPass final : PassWrapper<ConvertGPUToSPIRVPass, Operatio
 std::unique_ptr<Pass> createVernonConvertGPUToSPIRVPass() { return std::make_unique<ConvertGPUToSPIRVPass>(); }
 
 void registerVernonConvertGPUToSPIRVPass() { PassRegistration<ConvertGPUToSPIRVPass>(); }
+
+std::unique_ptr<Pass> createVernonDecorateNonWritableStoragePass() {
+    return std::make_unique<DecorateNonWritableStoragePass>();
+}
+
+void registerVernonDecorateNonWritableStoragePass() { PassRegistration<DecorateNonWritableStoragePass>(); }
 
 } // namespace mlir::vernon

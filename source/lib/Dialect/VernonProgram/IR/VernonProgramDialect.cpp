@@ -24,10 +24,21 @@ LogicalResult ComputeOp::verify() {
         controls &&
         (controls.size() != 3 || llvm::any_of(controls.asArrayRef(), [](int64_t value) { return value < -1; })))
         return emitOpError("grid_control_arguments must contain three function argument indices or -1");
-    if (getOperandNames().size() != getArguments().size())
-        return emitOpError("operand_names must match operands");
+    if (getOperandNames().size() > getOperands().size() || getOperands().size() > getOperandNames().size() + 1)
+        return emitOpError("operand_names must name every operand but the workgroup counts");
     if (getResultNames().size() != getResults().size())
         return emitOpError("result_names must match results");
+    if (Value counts = getCounts()) {
+        if (!llvm::all_of(getGrid(), [](int64_t value) { return value == 1; }) ||
+            (*this)->hasAttr("vernon_program.grid_control_arguments"))
+            return emitOpError("a dispatch with workgroup counts has the grid [1, 1, 1] and no grid controls");
+        // A written argument's SSA value is the version before the write, which the counts would then name.
+        auto accesses = (*this)->getAttrOfType<ArrayAttr>(kOperandAccessesAttrName);
+        for (auto [index, argument] : llvm::enumerate(getArguments()))
+            if (argument == counts && accesses && index < accesses.size())
+                if (auto access = dyn_cast<StringAttr>(accesses[index]); access && access.getValue() != "read")
+                    return emitOpError("a dispatch writes no operand its workgroup counts are read from");
+    }
     return success();
 }
 

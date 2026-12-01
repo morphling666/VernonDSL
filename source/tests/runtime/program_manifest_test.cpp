@@ -1,17 +1,11 @@
-#include "backend_runtime_owner.h"
-#include "backend_test_matrix.h"
-#include "runtime/autodiff/retained_pullback_state.h"
+#include "VernonFormats.hpp"
 #include "runtime/content_hash.h"
-#include "runtime/program_execution/failure_injection.h"
-#include "runtime/program_execution/program_boundary_contract.h"
-#include "runtime/program_execution/program_invocation_state.h"
-#include "runtime/program_execution/publication_transaction.h"
+#include "runtime/program_boundary_contract.h"
+#include "runtime/program_execution_backend.h"
 #include "runtime/program_execution_manifest.h"
-#include "runtime/program_graph_linker.h"
+#include "runtime/program_graph_composition.h"
 #include "runtime/runtime_pipeline_backend.h"
 #include "runtime/target_binding_plan.h"
-#include "runtime_rhi_test_utils.h"
-
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
@@ -20,7 +14,7 @@
 namespace {
 
 TEST(ProgramBoundaryContract, UsesOneAccessCapabilityLatticeForBindingAndExecution) {
-    using vernon::runtime::program_execution::valueAccessSatisfies;
+    using vernon::runtime::valueAccessSatisfies;
 
     EXPECT_TRUE(valueAccessSatisfies(VERNON_ACCESS_READ, VERNON_ACCESS_READ));
     EXPECT_FALSE(valueAccessSatisfies(VERNON_ACCESS_READ, VERNON_ACCESS_WRITE));
@@ -31,12 +25,6 @@ TEST(ProgramBoundaryContract, UsesOneAccessCapabilityLatticeForBindingAndExecuti
     EXPECT_FALSE(valueAccessSatisfies(VERNON_ACCESS_READ_WRITE, VERNON_ACCESS_READ));
     EXPECT_FALSE(valueAccessSatisfies(VERNON_ACCESS_READ_WRITE, VERNON_ACCESS_WRITE));
     EXPECT_TRUE(valueAccessSatisfies(VERNON_ACCESS_READ_WRITE, VERNON_ACCESS_READ_WRITE));
-}
-
-std::unique_ptr<VernonRuntimeContext> makeRuntimeContext() {
-    auto created = VernonRuntimeContext::create();
-    EXPECT_TRUE(created.isOk());
-    return created.isOk() ? std::move(created).value() : nullptr;
 }
 
 vernon::runtime::ProgramVariantDeployment graphLinkFixture(bool output) {
@@ -96,130 +84,130 @@ vernon::runtime::ProgramVariantDeployment graphStorageLinkFixture(bool output = 
     return deployment;
 }
 
-TEST(ProgramGraphLinker, KeepsNodeNamespacesAndInternalizesConnectedBoundaries) {
+TEST(ProgramGraphComposition, KeepsNodeNamespacesAndInternalizesConnectedBoundaries) {
     using namespace vernon::runtime;
     ProgramVariantDeployment producer = graphLinkFixture(true);
     ProgramVariantDeployment consumer = graphLinkFixture(false);
-    const std::vector<ProgramGraphNodeSource> nodes{{3, "producer", "producer-hash", &producer, {}},
-                                                    {7, "consumer", "consumer-hash", &consumer, {}}};
-    LinkedProgramDeployment linked;
+    ProgramVariantDeployment unconnected = graphLinkFixture(false);
+    const std::vector<ProgramGraphNodeSource> nodes{{3, "producer", "producer-hash", &producer},
+                                                    {7, "consumer", "consumer-hash", &consumer},
+                                                    {9, "unconnected", "unconnected-hash", &unconnected}};
+    ComposedProgramAbi composed;
     program::Diagnostic diagnostic;
-    ASSERT_TRUE(linkProgramGraph(nodes, {{{3, 0}, {7, 0}}}, {}, {{{3, 0}, "result"}}, linked, diagnostic))
+    ASSERT_TRUE(composeProgramGraph(nodes, {{{3, 0}, {7, 0}}}, {}, {{{3, 0}, "result"}}, composed, diagnostic))
         << diagnostic.message;
-    ASSERT_EQ(linked.deployment.program.values.size(), 1u);
-    ASSERT_EQ(linked.deployment.program.abi.boundarySlots.size(), 1u);
-    EXPECT_EQ(linked.deployment.program.abi.boundarySlots[0].path, "result");
-    EXPECT_EQ(linked.boundarySlots.at({3, 0}), 0u);
-    EXPECT_FALSE(linked.boundarySlots.count({7, 0}));
-    EXPECT_EQ(linked.id.rfind("program-graph:", 0), 0u);
-    ASSERT_EQ(linked.deployment.program.graphs.size(), 1u);
-    EXPECT_TRUE(linked.deployment.program.graphs[0].inputs.empty());
+    const std::vector<program::BoundarySlot> &slots = composed.program.abi.boundarySlots;
+    ASSERT_EQ(slots.size(), 2u);
+    EXPECT_EQ(slots[0].path, "result");
+    EXPECT_EQ(slots[1].path, "node/9/value");
+    EXPECT_NE(slots[0].value, slots[1].value);
+    EXPECT_EQ(composed.boundarySlots.at({3, 0}), 0u);
+    EXPECT_FALSE(composed.boundarySlots.count({7, 0}));
+    EXPECT_EQ(composed.id.rfind("program-graph:", 0), 0u);
+    EXPECT_TRUE(composed.program.graphs.empty());
 }
 
-TEST(ProgramGraphLinker, IdentityDoesNotDependOnConnectionInsertionOrder) {
+TEST(ProgramGraphComposition, IdentityDoesNotDependOnConnectionInsertionOrder) {
     using namespace vernon::runtime;
     ProgramVariantDeployment producer = graphLinkFixture(true);
     ProgramVariantDeployment firstConsumer = graphLinkFixture(false);
     ProgramVariantDeployment secondConsumer = graphLinkFixture(false);
-    const std::vector<ProgramGraphNodeSource> nodes{{0, "producer", "producer-hash", &producer, {}},
-                                                    {1, "first", "first-hash", &firstConsumer, {}},
-                                                    {2, "second", "second-hash", &secondConsumer, {}}};
+    const std::vector<ProgramGraphNodeSource> nodes{{0, "producer", "producer-hash", &producer},
+                                                    {1, "first", "first-hash", &firstConsumer},
+                                                    {2, "second", "second-hash", &secondConsumer}};
     const ProgramGraphConnection first{{0, 0}, {1, 0}};
     const ProgramGraphConnection second{{0, 0}, {2, 0}};
-    LinkedProgramDeployment linked;
-    LinkedProgramDeployment reordered;
+    ComposedProgramAbi composed;
+    ComposedProgramAbi reordered;
     program::Diagnostic diagnostic;
-    ASSERT_TRUE(linkProgramGraph(nodes, {first, second}, {}, {{{0, 0}, "result"}}, linked, diagnostic))
+    ASSERT_TRUE(composeProgramGraph(nodes, {first, second}, {}, {{{0, 0}, "result"}}, composed, diagnostic))
         << diagnostic.message;
-    ASSERT_TRUE(linkProgramGraph(nodes, {second, first}, {}, {{{0, 0}, "result"}}, reordered, diagnostic))
+    ASSERT_TRUE(composeProgramGraph(nodes, {second, first}, {}, {{{0, 0}, "result"}}, reordered, diagnostic))
         << diagnostic.message;
-    EXPECT_EQ(linked.id, reordered.id);
-    EXPECT_EQ(linked.deployment.program.values.size(), reordered.deployment.program.values.size());
-    EXPECT_EQ(linked.deployment.program.abi.boundarySlots.size(),
-              reordered.deployment.program.abi.boundarySlots.size());
+    EXPECT_EQ(composed.id, reordered.id);
+    EXPECT_EQ(composed.program.abi.boundarySlots.size(), reordered.program.abi.boundarySlots.size());
 }
 
-TEST(ProgramGraphLinker, RejectsIncompleteNodeIdentityAndAllowsNodeLocalSpecializations) {
+TEST(ProgramGraphComposition, RejectsIncompleteNodeIdentityAndAllowsNodeLocalSpecializations) {
     using namespace vernon::runtime;
     ProgramVariantDeployment first = graphLinkFixture(true);
     ProgramVariantDeployment second = graphLinkFixture(false);
     first.key = {{"mode", ProgramSpecializationKind::Bool, true}};
     second.key = {{"rank", ProgramSpecializationKind::U32, uint32_t{2}}};
-    LinkedProgramDeployment linked;
+    ComposedProgramAbi composed;
     program::Diagnostic diagnostic;
-    EXPECT_FALSE(linkProgramGraph({{0, "first", "", &first, {}}}, {}, {}, {}, linked, diagnostic));
+    EXPECT_FALSE(composeProgramGraph({{0, "first", "", &first}}, {}, {}, {}, composed, diagnostic));
     EXPECT_EQ(diagnostic.path, "/nodes/0");
-    EXPECT_TRUE(linkProgramGraph({{0, "first", "first-hash", &first, {}}, {1, "second", "second-hash", &second, {}}},
-                                 {{{0, 0}, {1, 0}}}, {}, {}, linked, diagnostic))
+    EXPECT_TRUE(composeProgramGraph({{0, "first", "first-hash", &first}, {1, "second", "second-hash", &second}},
+                                    {{{0, 0}, {1, 0}}}, {}, {}, composed, diagnostic))
         << diagnostic.message;
 }
 
-TEST(ProgramGraphLinker, RejectsExportOfAnInternalizedDestination) {
+TEST(ProgramGraphComposition, RejectsExportOfAnInternalizedDestination) {
     using namespace vernon::runtime;
     ProgramVariantDeployment producer = graphLinkFixture(true);
     ProgramVariantDeployment consumer = graphLinkFixture(false);
-    LinkedProgramDeployment linked;
+    ComposedProgramAbi composed;
     program::Diagnostic diagnostic;
-    EXPECT_FALSE(linkProgramGraph(
-        {{0, "producer", "producer-hash", &producer, {}}, {1, "consumer", "consumer-hash", &consumer, {}}},
-        {{{0, 0}, {1, 0}}}, {}, {{{1, 0}, "internal"}}, linked, diagnostic));
+    EXPECT_FALSE(
+        composeProgramGraph({{0, "producer", "producer-hash", &producer}, {1, "consumer", "consumer-hash", &consumer}},
+                            {{{0, 0}, {1, 0}}}, {}, {{{1, 0}, "internal"}}, composed, diagnostic));
     EXPECT_EQ(diagnostic.path, "/exports/0");
 }
 
-TEST(ProgramGraphLinker, VariantBoundaryContractIncludesDirectionAccessLayoutAndPublication) {
-    using namespace vernon::runtime;
-    using namespace vernon::runtime::program;
-    ProgramVariantDeployment deployment = graphLinkFixture(true);
-    const BoundarySlot &boundary = deployment.program.abi.boundarySlots.front();
-    BoundarySlot candidate = boundary;
-    EXPECT_TRUE(sameProgramGraphBoundaryContract(boundary, candidate));
-    candidate.access = BoundaryAccess::Read;
-    EXPECT_FALSE(sameProgramGraphBoundaryContract(boundary, candidate));
-    candidate = boundary;
-    candidate.publication = BoundaryPublication::InPlace;
-    EXPECT_FALSE(sameProgramGraphBoundaryContract(boundary, candidate));
-    candidate = boundary;
-    candidate.layout = vernon::runtime::program::ValueLayout{};
-    EXPECT_FALSE(sameProgramGraphBoundaryContract(boundary, candidate));
-}
-
-TEST(ProgramGraphLinker, RejectsBranchedAndReversedStorageVersionChains) {
+TEST(ProgramGraphComposition, RejectsBranchedAndReversedStorageVersionChains) {
     using namespace vernon::runtime;
     ProgramVariantDeployment first = graphStorageLinkFixture();
     ProgramVariantDeployment second = graphStorageLinkFixture();
     ProgramVariantDeployment third = graphStorageLinkFixture();
-    const std::vector<ProgramGraphNodeSource> nodes{{0, "first", "first-hash", &first, {}},
-                                                    {1, "second", "second-hash", &second, {}},
-                                                    {2, "third", "third-hash", &third, {}}};
-    LinkedProgramDeployment linked;
+    const std::vector<ProgramGraphNodeSource> nodes{
+        {0, "first", "first-hash", &first}, {1, "second", "second-hash", &second}, {2, "third", "third-hash", &third}};
+    ComposedProgramAbi composed;
     program::Diagnostic diagnostic;
-    EXPECT_FALSE(linkProgramGraph(nodes, {{{0, 0}, {1, 0}, true}, {{0, 0}, {2, 0}, true}}, {}, {}, linked, diagnostic));
+    EXPECT_FALSE(
+        composeProgramGraph(nodes, {{{0, 0}, {1, 0}, true}, {{0, 0}, {2, 0}, true}}, {}, {}, composed, diagnostic));
     EXPECT_EQ(diagnostic.path, "/connections/1");
-    EXPECT_FALSE(linkProgramGraph(nodes, {{{1, 0}, {0, 0}, true}}, {}, {}, linked, diagnostic));
+    EXPECT_FALSE(composeProgramGraph(nodes, {{{1, 0}, {0, 0}, true}}, {}, {}, composed, diagnostic));
     EXPECT_EQ(diagnostic.path, "/connections/0");
-    EXPECT_FALSE(linkProgramGraph(nodes, {{{0, 0}, {1, 0}, true}}, {{0, 0}}, {}, linked, diagnostic));
+    EXPECT_FALSE(composeProgramGraph(nodes, {{{0, 0}, {1, 0}, true}}, {{0, 0}}, {}, composed, diagnostic));
     EXPECT_EQ(diagnostic.path, "/retained_boundaries/0");
 }
 
-TEST(ProgramGraphLinker, RetainsBindableStorageThatAlsoFeedsAValueConnection) {
+TEST(ProgramGraphComposition, StorageChainVersionsShareTheFinalSlotAndStorage) {
+    using namespace vernon::runtime;
+    ProgramVariantDeployment first = graphStorageLinkFixture();
+    ProgramVariantDeployment second = graphStorageLinkFixture();
+    const std::vector<ProgramGraphNodeSource> nodes{{0, "first", "first-hash", &first},
+                                                    {1, "second", "second-hash", &second}};
+    ComposedProgramAbi composed;
+    program::Diagnostic diagnostic;
+    ASSERT_TRUE(composeProgramGraph(nodes, {{{0, 0}, {1, 0}, true}}, {{1, 0}}, {}, composed, diagnostic))
+        << diagnostic.message;
+    ASSERT_EQ(composed.program.abi.boundarySlots.size(), 1u);
+    EXPECT_EQ(composed.boundarySlots.at({0, 0}), 0u);
+    EXPECT_EQ(composed.boundarySlots.at({1, 0}), 0u);
+    EXPECT_EQ(composed.program.abi.boundarySlots[0].aliasOwner.kind, program::ProgramOwnerKind::Storage);
+}
+
+TEST(ProgramGraphComposition, RetainsBindableStorageThatAlsoFeedsAValueConnection) {
     using namespace vernon::runtime;
     ProgramVariantDeployment producer = graphStorageLinkFixture();
     ProgramVariantDeployment consumer = graphStorageLinkFixture(false);
     producer.key = {{"rank", ProgramSpecializationKind::U32, uint32_t{1}}};
     consumer.key = {{"rank", ProgramSpecializationKind::U32, uint32_t{1}}};
-    const std::vector<ProgramGraphNodeSource> nodes{{0, "producer", "producer-hash", &producer, {}},
-                                                    {1, "consumer", "consumer-hash", &consumer, {}}};
-    LinkedProgramDeployment linked;
+    const std::vector<ProgramGraphNodeSource> nodes{{0, "producer", "producer-hash", &producer},
+                                                    {1, "consumer", "consumer-hash", &consumer}};
+    ComposedProgramAbi composed;
     program::Diagnostic diagnostic;
-    ASSERT_TRUE(linkProgramGraph(nodes, {{{0, 0}, {1, 0}}}, {{0, 0}}, {}, linked, diagnostic)) << diagnostic.message;
-    ASSERT_EQ(linked.deployment.program.abi.boundarySlots.size(), 1u);
-    EXPECT_EQ(linked.boundarySlots.at({0, 0}), 0u);
-    EXPECT_TRUE(linked.deployment.key.empty());
+    ASSERT_TRUE(composeProgramGraph(nodes, {{{0, 0}, {1, 0}}}, {{0, 0}}, {}, composed, diagnostic))
+        << diagnostic.message;
+    ASSERT_EQ(composed.program.abi.boundarySlots.size(), 1u);
+    EXPECT_EQ(composed.boundarySlots.at({0, 0}), 0u);
 
-    LinkedProgramDeployment internalized;
-    ASSERT_TRUE(linkProgramGraph(nodes, {{{0, 0}, {1, 0}}}, {}, {}, internalized, diagnostic)) << diagnostic.message;
-    EXPECT_NE(linked.id, internalized.id);
-    EXPECT_TRUE(internalized.deployment.program.abi.boundarySlots.empty());
+    ComposedProgramAbi internalized;
+    ASSERT_TRUE(composeProgramGraph(nodes, {{{0, 0}, {1, 0}}}, {}, {}, internalized, diagnostic)) << diagnostic.message;
+    EXPECT_NE(composed.id, internalized.id);
+    EXPECT_TRUE(internalized.program.abi.boundarySlots.empty());
 }
 
 TEST(ProgramSemanticType, StrictCanonicalRoundTripAndClassification) {
@@ -244,27 +232,6 @@ TEST(ProgramSemanticType, StrictCanonicalRoundTripAndClassification) {
          {"bf16", "f8E4M3FN", "tensor<3xi32,>", "tensor<03xi32>", "tensor<0xi32>", "tensor<3xi32> ", "tensor<3xsi32>",
           "!vernon.tensor<i32, [3]>", "struct<x:i32,x:u32>"})
         EXPECT_FALSE(parseSemanticType(rejected)) << rejected;
-}
-
-VernonProgramArgument hostTensor(void *data, size_t size) {
-    VernonProgramArgument argument{};
-    argument.kind = VERNON_PROGRAM_TENSOR;
-    argument.tensor.struct_size = sizeof(VernonTensorView);
-    argument.tensor.storage = VERNON_TENSOR_HOST;
-    argument.tensor.host_data = data;
-    argument.tensor.byte_size = size;
-    argument.tensor.element_layout.byte_size = size;
-    return argument;
-}
-
-VernonProgramArgument deviceTensor(size_t size) {
-    VernonProgramArgument argument{};
-    argument.kind = VERNON_PROGRAM_TENSOR;
-    argument.tensor.struct_size = sizeof(VernonTensorView);
-    argument.tensor.storage = VERNON_TENSOR_RHI_RESOURCE;
-    argument.tensor.byte_size = size;
-    argument.tensor.element_layout.byte_size = size;
-    return argument;
 }
 
 struct BoundarySpec {
@@ -309,268 +276,6 @@ void setProgramAbi(nlohmann::json &manifest, std::initializer_list<BoundarySpec>
     manifest["abi"] = {{"boundary_slots", std::move(slots)},
                        {"derivative_projections", nlohmann::json::array()},
                        {"tape_plans", nlohmann::json::array()}};
-}
-
-TEST(ProgramPublication, ValidatesEveryTargetBeforeCommit) {
-    float firstSource = 3.0f;
-    float secondSource = 4.0f;
-    float firstDestination = -1.0f;
-    float secondDestination = -2.0f;
-    using namespace vernon::runtime;
-    using namespace vernon::runtime::program;
-    std::vector<program_execution::ProgramValueState> storage(2);
-    storage[0].argument = hostTensor(&firstSource, sizeof(firstSource));
-    storage[1].argument = hostTensor(&secondSource, sizeof(secondSource));
-
-    std::vector<PublicationTarget> targets{
-        {0,
-         0,
-         vernon::runtime::program::BoundaryRole::Output,
-         {vernon::runtime::program::ProgramOwnerKind::Storage, 0}},
-        {1,
-         1,
-         vernon::runtime::program::BoundaryRole::Output,
-         {vernon::runtime::program::ProgramOwnerKind::Storage, 1}},
-    };
-    ResolvedExecutionPlan plan;
-    plan.publications.transactions = {
-        {0, 0, {ProgramOwnerKind::Storage, 0}, PublicationCommitMode::CommitAfterSuccess},
-        {1, 1, {ProgramOwnerKind::Storage, 1}, PublicationCommitMode::CommitAfterSuccess},
-    };
-    program_execution::ProgramInvocationState invocation(plan, std::move(storage), {});
-    program_execution::PublicationTransaction invalid(plan.publications);
-    std::string error;
-    ASSERT_TRUE(invalid.bindHostCommit(0, targets[0], hostTensor(&firstDestination, sizeof(firstDestination))).isOk());
-    ASSERT_TRUE(
-        invalid.bindHostCommit(1, targets[1], hostTensor(&secondDestination, sizeof(secondDestination) * 2)).isOk());
-    auto context = makeRuntimeContext();
-    ASSERT_NE(context, nullptr);
-    auto invalidCommit = invalid.commit(*context, invocation);
-    ASSERT_TRUE(invalidCommit.isErr());
-    EXPECT_EQ(program_execution::publicationErrorStatus(invalidCommit.error()), VERNON_STATUS_INVALID_ARGUMENT);
-    EXPECT_EQ(invalid.status(), program_execution::PublicationTransaction::Status::RolledBack);
-    EXPECT_EQ(firstDestination, -1.0f);
-    EXPECT_EQ(secondDestination, -2.0f);
-
-    program_execution::PublicationTransaction valid(plan.publications);
-    ASSERT_TRUE(valid.bindHostCommit(0, targets[0], hostTensor(&firstDestination, sizeof(firstDestination))).isOk());
-    ASSERT_TRUE(valid.bindHostCommit(1, targets[1], hostTensor(&secondDestination, sizeof(secondDestination))).isOk());
-    ASSERT_TRUE(valid.commit(*context, invocation).isOk());
-    EXPECT_EQ(valid.status(), program_execution::PublicationTransaction::Status::Committed);
-    EXPECT_EQ(firstDestination, firstSource);
-    EXPECT_EQ(secondDestination, secondSource);
-}
-
-TEST(ProgramPublication, RollbackLeavesDestinationUnchanged) {
-    using namespace vernon::runtime;
-    using namespace vernon::runtime::program;
-    float destination = -1.0f;
-    PublicationTarget target{0, 0, BoundaryRole::Output, {ProgramOwnerKind::Storage, 7}};
-    ResolvedPublicationPlan plan{{
-        {0, 0, {ProgramOwnerKind::Storage, 7}, PublicationCommitMode::CommitAfterSuccess},
-    }};
-    program_execution::PublicationTransaction transaction(plan);
-    std::string error;
-    ASSERT_TRUE(transaction.bindHostCommit(0, target, hostTensor(&destination, sizeof(destination))).isOk());
-    transaction.rollback();
-    EXPECT_EQ(transaction.status(), program_execution::PublicationTransaction::Status::RolledBack);
-    EXPECT_EQ(destination, -1.0f);
-}
-
-TEST(ProgramPublication, CommitInjectionLeavesHostDestinationUnchanged) {
-    using namespace vernon::runtime;
-    using namespace vernon::runtime::program;
-    float source = 9.0f;
-    float destination = -3.0f;
-    PublicationTarget target{0, 0, BoundaryRole::Output, {ProgramOwnerKind::Storage, 0}};
-    ResolvedExecutionPlan plan;
-    plan.publications.transactions = {
-        {0, 0, {ProgramOwnerKind::Storage, 0}, PublicationCommitMode::CommitAfterSuccess},
-    };
-    std::vector<program_execution::ProgramValueState> values(1);
-    values[0].argument = hostTensor(&source, sizeof(source));
-    program_execution::ProgramInvocationState invocation(plan, std::move(values), {});
-    program_execution::PublicationTransaction transaction(plan.publications);
-    std::string error;
-    ASSERT_TRUE(transaction.bindHostCommit(0, target, hostTensor(&destination, sizeof(destination))).isOk());
-    program_execution::setFailureInjectionForTesting(program_execution::FailureBoundary::Commit);
-    auto context = makeRuntimeContext();
-    ASSERT_NE(context, nullptr);
-    auto failedCommit = transaction.commit(*context, invocation);
-    ASSERT_TRUE(failedCommit.isErr());
-    EXPECT_EQ(program_execution::publicationErrorStatus(failedCommit.error()), VERNON_STATUS_INTERNAL_ERROR);
-    program_execution::clearFailureInjectionForTesting();
-    EXPECT_EQ(transaction.status(), program_execution::PublicationTransaction::Status::RolledBack);
-    EXPECT_EQ(destination, -3.0f);
-}
-
-TEST(ProgramPublication, CommitsStridedHostOutputByValidatedRegions) {
-    using namespace vernon::runtime;
-    using namespace vernon::runtime::program;
-    std::array<float, 4> source{1, 2, 3, 4};
-    std::array<float, 6> destination{-1, -1, -1, -1, -1, -1};
-    const uint64_t shape[]{2, 2};
-    const int64_t sourceStrides[]{2 * static_cast<int64_t>(sizeof(float)), sizeof(float)};
-    const int64_t destinationStrides[]{3 * static_cast<int64_t>(sizeof(float)), sizeof(float)};
-    VernonProgramArgument staged = hostTensor(source.data(), sizeof(source));
-    staged.tensor.element_layout = vernonRuntimeGetScalarValueLayout(VERNON_DATA_F32);
-    staged.tensor.rank = 2;
-    staged.tensor.shape = shape;
-    staged.tensor.byte_strides = sourceStrides;
-    VernonProgramArgument output = hostTensor(destination.data(), sizeof(destination));
-    output.tensor.element_layout = vernonRuntimeGetScalarValueLayout(VERNON_DATA_F32);
-    output.tensor.rank = 2;
-    output.tensor.shape = shape;
-    output.tensor.byte_strides = destinationStrides;
-    PublicationTarget target{0, 0, BoundaryRole::Output, {ProgramOwnerKind::Storage, 0}};
-    ResolvedExecutionPlan plan;
-    plan.publications.transactions = {
-        {0, 0, {ProgramOwnerKind::Storage, 0}, PublicationCommitMode::CommitAfterSuccess},
-    };
-    std::vector<program_execution::ProgramValueState> values(1);
-    values[0].argument = staged;
-    program_execution::ProgramInvocationState invocation(plan, std::move(values), {});
-    program_execution::PublicationTransaction transaction(plan.publications);
-    std::string error;
-    ASSERT_TRUE(transaction.bindHostCommit(0, target, output).isOk());
-    auto context = makeRuntimeContext();
-    ASSERT_NE(context, nullptr);
-    ASSERT_TRUE(transaction.commit(*context, invocation).isOk());
-    EXPECT_EQ(destination, (std::array<float, 6>{1, 2, -1, 3, 4, -1}));
-}
-
-TEST(ProgramPublication, InPlaceBindingIsExplicitAndNotRollbackStaged) {
-    using namespace vernon::runtime;
-    using namespace vernon::runtime::program;
-    float destination = 2.0f;
-    VernonProgramArgument argument = hostTensor(&destination, sizeof(destination));
-    argument.tensor.access = VERNON_ACCESS_WRITE;
-    ResolvedPublicationPlan plan{{
-        {3, 0, {ProgramOwnerKind::Storage, 4}, PublicationCommitMode::InPlace},
-    }};
-    program_execution::PublicationTransaction transaction(plan);
-    std::string error;
-    ASSERT_TRUE(transaction.bindInPlace(3, argument).isOk());
-    destination = 11.0f; // Graph execution writes the explicitly mutable backing directly.
-    transaction.rollback();
-    EXPECT_EQ(transaction.status(), program_execution::PublicationTransaction::Status::RolledBack);
-    EXPECT_EQ(destination, 11.0f);
-}
-
-class ProgramPublicationDevice : public testing::TestWithParam<vernon::tests::BackendTestRow> {
-protected:
-    void SetUp() override {
-        vernon::tests::BackendTestRequirements requirements;
-        requirements.storageBuffers = true;
-        const vernon::tests::BackendProbeResult probe = runtimeOwner_.initialize(GetParam(), requirements);
-        if (!probe.available()) {
-            if (probe.skippable())
-                GTEST_SKIP() << probe.reason;
-            FAIL() << probe.reason;
-        }
-    }
-
-    vernon::tests::RhiRuntime &runtime() { return runtimeOwner_.context(); }
-
-private:
-    vernon::tests::BackendRuntimeOwner runtimeOwner_;
-};
-
-TEST_P(ProgramPublicationDevice, ValidDeviceInPlaceBackingRetainsWritesAfterRollback) {
-    using namespace vernon::runtime;
-    using namespace vernon::runtime::program;
-    auto &runtime = this->runtime();
-    const float initial = 2.0f;
-    auto buffer =
-        vernon::tests::createBuffer(runtime, sizeof(float), alignof(float), VERNON_RHI_BUFFER_STORAGE, &initial);
-    ASSERT_NE(buffer.handle.index, VERNON_RHI_INVALID_HANDLE_INDEX);
-    VernonProgramArgument argument = deviceTensor(sizeof(float));
-    argument.tensor.resource = buffer.reference;
-    argument.tensor.access = VERNON_ACCESS_WRITE;
-    ResolvedPublicationPlan plan{{
-        {3, 0, {ProgramOwnerKind::Storage, 4}, PublicationCommitMode::InPlace},
-    }};
-    program_execution::PublicationTransaction transaction(plan);
-    std::string error;
-    ASSERT_TRUE(transaction.bindInPlace(3, argument).isOk());
-
-    const float written = 11.0f; // Graph execution writes the explicitly mutable device backing directly.
-    ASSERT_EQ(vernonRhiDeviceUploadBuffer(runtime.device, buffer.handle, 0, &written, sizeof(written)),
-              VERNON_RHI_STATUS_OK);
-    transaction.rollback();
-    float observed = 0.0f;
-    ASSERT_EQ(vernonRhiDeviceDownloadBuffer(runtime.device, buffer.handle, 0, &observed, sizeof(observed)),
-              VERNON_RHI_STATUS_OK);
-    EXPECT_EQ(transaction.status(), program_execution::PublicationTransaction::Status::RolledBack);
-    EXPECT_FLOAT_EQ(observed, written);
-
-    EXPECT_EQ(vernonRhiDeviceDestroyBuffer(runtime.device, buffer.handle), VERNON_RHI_STATUS_OK);
-}
-
-INSTANTIATE_TEST_SUITE_P(Backends, ProgramPublicationDevice, testing::ValuesIn(vernon::tests::rhiBackendCases()),
-                         [](const testing::TestParamInfo<vernon::tests::BackendTestRow> &info) {
-                             return std::string(info.param.name);
-                         });
-
-TEST(ProgramPublication, InvalidDeviceCommitRollsBackBeforeSubmission) {
-    using namespace vernon::runtime;
-    using namespace vernon::runtime::program;
-    float source = 1.0f;
-    float destination = -1.0f;
-    PublicationTarget target{0, 0, BoundaryRole::Output, {ProgramOwnerKind::Storage, 0}};
-    ResolvedExecutionPlan plan;
-    plan.publications.transactions = {{
-        0,
-        0,
-        {ProgramOwnerKind::Storage, 0},
-        PublicationCommitMode::CommitAfterSuccess,
-    }};
-    std::vector<program_execution::ProgramValueState> values(1);
-    values[0].argument = hostTensor(&source, sizeof(source));
-    program_execution::ProgramInvocationState invocation(plan, std::move(values), {});
-    program_execution::PublicationTransaction transaction(plan.publications);
-    std::string error;
-    ASSERT_TRUE(
-        transaction.bindDeviceCommit(0, target, deviceTensor(sizeof(destination)), VernonRhiBuffer{1, 1}).isOk());
-    auto context = makeRuntimeContext();
-    ASSERT_NE(context, nullptr);
-    auto aliasedCommit = transaction.commit(*context, invocation);
-    ASSERT_TRUE(aliasedCommit.isErr());
-    EXPECT_EQ(program_execution::publicationErrorStatus(aliasedCommit.error()), VERNON_STATUS_INVALID_ARGUMENT);
-    EXPECT_EQ(transaction.status(), program_execution::PublicationTransaction::Status::RolledBack);
-    EXPECT_EQ(destination, -1.0f);
-}
-
-TEST(RetainedPullbackState, SnapshotsDoNotAliasInvocationOrRetryScratch) {
-    using namespace vernon::runtime;
-    using namespace vernon::runtime::program;
-    ResolvedExecutionPlan plan;
-    std::vector<program_execution::ProgramValueState> forwardValues(1);
-    forwardValues[0].ownedHostBytes = {7, 8, 9, 10};
-    forwardValues[0].argument =
-        hostTensor(forwardValues[0].ownedHostBytes.data(), forwardValues[0].ownedHostBytes.size());
-    program_execution::ProgramInvocationState forward(plan, std::move(forwardValues), {});
-    ad::ProgramResidualPlan residuals;
-    residuals.retainedValues = {0};
-    ad::ProgramTapeScratch tapeScratch(1);
-    ad::RetainedPullbackState retained(std::move(residuals), forward, tapeScratch.releaseSnapshot());
-
-    forward.values()[0].ownedHostBytes[0] = 42;
-    std::vector<program_execution::ProgramValueState> applyValues(1);
-    program_execution::ProgramInvocationState apply(plan, std::move(applyValues), {});
-    ad::ProgramTapeScratch applyTape(1);
-    std::string error;
-    ASSERT_TRUE(retained.importInto(apply, applyTape, true, error)) << error;
-    ASSERT_EQ(apply.values()[0].ownedHostBytes[0], 7);
-    EXPECT_NE(retained.snapshotHostIdentity(0), apply.values()[0].ownedHostBytes.data());
-
-    apply.values()[0].ownedHostBytes[0] = 99;
-    std::vector<program_execution::ProgramValueState> retryValues(1);
-    program_execution::ProgramInvocationState retry(plan, std::move(retryValues), {});
-    ad::ProgramTapeScratch retryTape(1);
-    ASSERT_TRUE(retained.importInto(retry, retryTape, true, error)) << error;
-    EXPECT_EQ(retry.values()[0].ownedHostBytes[0], 7);
-    EXPECT_NE(apply.values()[0].ownedHostBytes.data(), retry.values()[0].ownedHostBytes.data());
 }
 
 TEST(ProgramTargetBinding, PreservesCanonicalNumericShapeAcrossComputeAndGraphics) {
@@ -841,7 +546,7 @@ TEST(ProgramExecutionManifest, ResolvesCanonicalComputePrograms) {
            {{"kind", "product"}, {"offset", 0}, {"size", 48}, {"alignment", 8}, {"children", metadataChildren}}}}}};
     nlohmann::json reflection{
         {"required_features", nlohmann::json::array()},
-        {"metadata_carrier", {{"fields", metadataFields}}},
+        {"metadata_carriers", {{"compute", {{"fields", metadataFields}}}}},
         {"endpoints",
          nlohmann::json::array(
              {{{"tag", "resource"},
@@ -920,7 +625,7 @@ TEST(ProgramExecutionManifest, ResolvesCanonicalComputePrograms) {
                                        {{"target", "cpu"},
                                         {"metadata", nlohmann::json::object()},
                                         {"endpoints", nlohmann::json::array()},
-                                        {"metadata_carrier", hostMetadataCarrier}}}}}}}};
+                                        {"metadata_carriers", {{"compute", hostMetadataCarrier}}}}}}}}}};
 
     vernon::runtime::program::Program program;
     vernon::runtime::program::ArtifactSystem artifacts;
@@ -1034,7 +739,8 @@ TEST(ProgramExecutionManifest, ResolvesCanonicalComputePrograms) {
     expectBoundaryMismatch(std::move(byValueInPlace), "/publication");
 
     nlohmann::json hostWithParameterOrdinal = artifactSystem;
-    hostWithParameterOrdinal["artifacts"]["scale"]["implementation"]["metadata_carrier"]["parameter_ordinal"] = 2;
+    hostWithParameterOrdinal["artifacts"]["scale"]["implementation"]["metadata_carriers"]["compute"]
+                            ["parameter_ordinal"] = 2;
     EXPECT_TRUE(
         vernon::runtime::program::parseArtifactSystem(target, blobs, hostWithParameterOrdinal, diagnostic).isErr());
     EXPECT_NE(diagnostic.message.find("host metadata carrier"), std::string::npos) << diagnostic.message;
@@ -1043,18 +749,27 @@ TEST(ProgramExecutionManifest, ResolvesCanonicalComputePrograms) {
           nlohmann::json{{"ordinal", 0}, {"argument", 0}, {"kind", 7}, {"units", "logical_elements"}},
           nlohmann::json{{"ordinal", 0}, {"argument", 0}, {"kind", "offset"}, {"units", 7}}}) {
         nlohmann::json invalidMetadataField = artifactSystem;
-        invalidMetadataField["artifacts"]["scale"]["reflection"]["metadata_carrier"]["fields"][0] = invalidField;
+        invalidMetadataField["artifacts"]["scale"]["reflection"]["metadata_carriers"]["compute"]["fields"][0] =
+            invalidField;
         EXPECT_TRUE(
             vernon::runtime::program::parseArtifactSystem(target, blobs, invalidMetadataField, diagnostic).isErr());
     }
     nlohmann::json gappedMetadata = artifactSystem;
-    auto &gappedCarrier = gappedMetadata["artifacts"]["scale"]["implementation"]["metadata_carrier"];
+    auto &gappedCarrier = gappedMetadata["artifacts"]["scale"]["implementation"]["metadata_carriers"]["compute"];
     gappedCarrier["encoded_size"] = 56;
     gappedCarrier["size"] = 56;
     gappedCarrier["members"][5]["byte_offset"] = 48;
     gappedCarrier["interface_plan"]["root"]["size"] = 56;
     gappedCarrier["interface_plan"]["root"]["children"][5]["offset"] = 48;
     EXPECT_TRUE(vernon::runtime::program::parseArtifactSystem(target, blobs, gappedMetadata, diagnostic).isErr());
+    for (const char *section : {"reflection", "implementation"}) {
+        nlohmann::json foreignModule = artifactSystem;
+        auto &carriers = foreignModule["artifacts"]["scale"][section]["metadata_carriers"];
+        carriers["vertex"] = carriers["compute"];
+        carriers.erase("compute");
+        EXPECT_TRUE(vernon::runtime::program::parseArtifactSystem(target, blobs, foreignModule, diagnostic).isErr())
+            << section;
+    }
     auto parsedArtifacts = vernon::runtime::program::parseArtifactSystem(target, blobs, artifactSystem, diagnostic);
     ASSERT_TRUE(parsedArtifacts.isOk()) << diagnostic.message;
     artifacts = std::move(parsedArtifacts).value();
@@ -1070,6 +785,44 @@ TEST(ProgramExecutionManifest, ResolvesCanonicalComputePrograms) {
     ASSERT_TRUE(inPlaceResolvedResult.isOk()) << diagnostic.message;
     vernon::runtime::program::ResolvedProgram inPlaceResolved = std::move(inPlaceResolvedResult).value();
     EXPECT_TRUE(inPlaceResolved.program.abi.publication.targets.empty());
+
+    // The scheduler orders nodes by their edges' accesses, so a `read` edge into a stage that writes the operand
+    // would drop the write's hazards.
+    for (const char *reflectedAccess : {"read_write", "write"}) {
+        nlohmann::json writingReflection = reflection;
+        writingReflection["endpoints"][0]["access"] = reflectedAccess;
+        const std::string writingContract =
+            nlohmann::json{{"operation", "compute"}, {"reflection", writingReflection}}.dump(-1, ' ', false);
+        const std::string writingHash = vernon::runtime::sha256Hex(writingContract.data(), writingContract.size());
+        nlohmann::json writingManifest = manifest;
+        writingManifest["stages"]["scale"]["contract_hash"] = writingHash;
+        nlohmann::json writingSystem = artifactSystem;
+        writingSystem["artifacts"]["scale"]["contract_hash"] = writingHash;
+        writingSystem["artifacts"]["scale"]["reflection"] = writingReflection;
+        auto writingProgram = vernon::runtime::program::parse(writingManifest, diagnostic);
+        ASSERT_TRUE(writingProgram.isOk()) << diagnostic.message;
+        auto writingArtifacts = vernon::runtime::program::parseArtifactSystem(target, blobs, writingSystem, diagnostic);
+        ASSERT_TRUE(writingArtifacts.isOk()) << diagnostic.message;
+        EXPECT_TRUE(
+            vernon::runtime::program::resolve(std::move(writingProgram).value(), writingArtifacts.value(), diagnostic)
+                .isErr())
+            << reflectedAccess;
+        EXPECT_EQ(diagnostic.code, "PROGRAM_BINDING_MISMATCH") << diagnostic.message;
+        EXPECT_EQ(diagnostic.path, "/graphs/0/nodes/0/bindings/0");
+    }
+
+    nlohmann::json namedCounts = manifest;
+    namedCounts["graphs"][0]["nodes"][0]["operation"]["workgroup_counts"] = "x";
+    EXPECT_TRUE(vernon::runtime::program::parse(namedCounts, diagnostic).isErr());
+    EXPECT_EQ(diagnostic.code, "PROGRAM_OPERATION_UNSUPPORTED") << diagnostic.message;
+    EXPECT_EQ(diagnostic.path, "/graphs/0/nodes/0/operation/workgroup_counts");
+    nlohmann::json floatCounts = manifest;
+    floatCounts["graphs"][0]["nodes"][0]["operation"]["workgroup_counts"] = 0;
+    auto parsedFloatCounts = vernon::runtime::program::parse(floatCounts, diagnostic);
+    ASSERT_TRUE(parsedFloatCounts.isOk()) << diagnostic.message;
+    EXPECT_TRUE(vernon::runtime::program::resolve(std::move(parsedFloatCounts).value(), artifacts, diagnostic).isErr());
+    EXPECT_EQ(diagnostic.code, "PROGRAM_OPERATION_UNSUPPORTED") << diagnostic.message;
+    EXPECT_EQ(diagnostic.path, "/graphs/0/nodes/0/operation/workgroup_counts");
 
     nlohmann::json multiManifest = manifest;
     multiManifest["stages"]["bias"] = {{"operation", "compute"}, {"contract_hash", contractHash}};
@@ -1140,7 +893,14 @@ TEST(ProgramExecutionManifest, ResolvesCanonicalComputePrograms) {
     EXPECT_EQ(diagnostic.path, "/graphs/0/nodes/0/dependencies");
 }
 
-TEST(ProgramExecutionManifest, ResolvesCanonicalGraphicsAttachment) {
+struct GraphicsAttachmentFixture {
+    nlohmann::json reflection;
+    std::string contractHash;
+    nlohmann::json manifest;
+};
+
+// One draw into a borrowed color attachment of `format`.
+GraphicsAttachmentFixture graphicsAttachmentFixture(const std::string &format = "rgba8_unorm", bool blended = false) {
     nlohmann::json reflection{
         {"required_features", nlohmann::json::array()},
         {"endpoints", nlohmann::json::array()},
@@ -1166,18 +926,18 @@ TEST(ProgramExecutionManifest, ResolvesCanonicalGraphicsAttachment) {
                                              {"descriptor",
                                               {{"tag", "image"},
                                                {"dimension", "2d"},
-                                               {"format", "rgba8_unorm"},
+                                               {"format", format},
                                                {"sample_count", 1},
                                                {"mip_levels", 1},
                                                {"array_layers", 1},
                                                {"aspects", nlohmann::json::array({"color"})},
                                                {"usage", nlohmann::json::array({"color_attachment"})}}}}})},
         {"values", nlohmann::json::array({{{"id", 0},
-                                           {"type", "image<rgba8_unorm>"},
+                                           {"type", "image<" + format + ">"},
                                            {"origin", {{"tag", "argument"}, {"graph", "forward"}, {"slot", 0}}},
                                            {"storage", 0}},
                                           {{"id", 1},
-                                           {"type", "image<rgba8_unorm>"},
+                                           {"type", "image<" + format + ">"},
                                            {"origin", {{"tag", "node_result"}, {"graph", "forward"}, {"node", 0}}},
                                            {"storage", 0}}})},
         {"graphs",
@@ -1225,7 +985,7 @@ TEST(ProgramExecutionManifest, ResolvesCanonicalGraphicsAttachment) {
                             {"stencil_read_mask", 255},
                             {"stencil_write_mask", 255}}},
                           {"color_blends", nlohmann::json::array({{0,
-                                                                   {{"enabled", false},
+                                                                   {{"enabled", blended},
                                                                     {"source_color", "ONE"},
                                                                     {"destination_color", "ZERO"},
                                                                     {"color_operation", "ADD"},
@@ -1237,7 +997,7 @@ TEST(ProgramExecutionManifest, ResolvesCanonicalGraphicsAttachment) {
                          {{"control", 0},
                           {"colors", nlohmann::json::array({{{"location", 0},
                                                              {"access", 0},
-                                                             {"formats", nlohmann::json::array({"rgba8_unorm"})},
+                                                             {"formats", nlohmann::json::array({format})},
                                                              {"sample_counts", nlohmann::json::array({1})}}})},
                           {"depth_stencil", nullptr}}},
                         {"draw",
@@ -1245,6 +1005,11 @@ TEST(ProgramExecutionManifest, ResolvesCanonicalGraphicsAttachment) {
                           {"default", {{"tag", "direct"}, {"vertex_count", 3}, {"instance_count", 1}}}}},
                         {"dynamic_state", {{"control", 2}}}}}}})}}})}};
     setProgramAbi(manifest, {{"target", 0, "input", "input"}, {"target", 1, "output", "output"}});
+    return {std::move(reflection), contractHash, std::move(manifest)};
+}
+
+TEST(ProgramExecutionManifest, ResolvesCanonicalGraphicsAttachment) {
+    auto [reflection, contractHash, manifest] = graphicsAttachmentFixture();
     const std::string codeBytes = "test";
     const std::string codeHash = vernon::runtime::sha256Hex(codeBytes.data(), codeBytes.size());
     nlohmann::json target{{"kind", "metal"}, {"options", {{"platform", "macos"}}}};
@@ -1295,6 +1060,76 @@ TEST(ProgramExecutionManifest, ResolvesCanonicalGraphicsAttachment) {
     EXPECT_TRUE(vernon::runtime::program::parse(placeholder, diagnostic).isErr());
     EXPECT_FALSE(diagnostic.code.empty());
     EXPECT_NE(diagnostic.path.find("/descriptor"), std::string::npos);
+}
+
+TEST(ProgramExecutionManifest, SampledImageStorageNamesTheResultClassOfItsFormat) {
+    const auto parseDescriptor = [](const std::string &format, const nlohmann::json &usage,
+                                    const nlohmann::json &resultClass,
+                                    vernon::runtime::program::Diagnostic &diagnostic) {
+        nlohmann::json manifest = graphicsAttachmentFixture(format).manifest;
+        nlohmann::json &descriptor = manifest["storages"][0]["descriptor"];
+        descriptor["usage"] = usage;
+        if (!resultClass.is_null())
+            descriptor["sample_result_class"] = resultClass;
+        for (nlohmann::json &slot : manifest["abi"]["boundary_slots"])
+            slot["storage_descriptor"] = descriptor;
+        return vernon::runtime::program::parse(manifest, diagnostic).isOk();
+    };
+    const nlohmann::json sampled = nlohmann::json::array({"color_attachment", "sampled"});
+    const std::string path = "/storages/0/descriptor/sample_result_class";
+
+    vernon::runtime::program::Diagnostic diagnostic;
+    EXPECT_TRUE(parseDescriptor("rgba8_unorm", sampled, "float", diagnostic)) << diagnostic.message;
+    EXPECT_TRUE(parseDescriptor("r32_uint", sampled, "uint", diagnostic)) << diagnostic.message;
+
+    for (const auto &[format, usage, resultClass] :
+         {std::tuple{"rgba8_unorm", sampled, nlohmann::json()},
+          std::tuple{"r32_uint", sampled, nlohmann::json("float")},
+          std::tuple{"rgba8_unorm", sampled, nlohmann::json("half")},
+          std::tuple{"rgba8_unorm", nlohmann::json::array({"color_attachment"}), nlohmann::json("float")}}) {
+        diagnostic = {};
+        EXPECT_FALSE(parseDescriptor(format, usage, resultClass, diagnostic)) << format << " " << resultClass;
+        EXPECT_EQ(diagnostic.code, "PROGRAM_STORAGE_DESCRIPTOR");
+        EXPECT_EQ(diagnostic.path, path);
+    }
+}
+
+TEST(ProgramTargetFormats, RejectsTargetsTheDeviceCannotUseAsDeclared) {
+    const auto baseline = [](const vernon::formats::Format &format) { return format.baseline; };
+    const auto validate = [](const std::string &format, bool blended,
+                             const vernon::runtime::program::FormatCapabilityQuery &capabilities,
+                             vernon::runtime::program::Diagnostic &diagnostic) {
+        auto program = vernon::runtime::program::parse(graphicsAttachmentFixture(format, blended).manifest, diagnostic);
+        EXPECT_TRUE(program.isOk()) << diagnostic.message;
+        return program.isOk() &&
+               vernon::runtime::program::validateTargetFormats(program.value(), capabilities, diagnostic);
+    };
+    const std::string colorPath = "/graphs/0/nodes/0/operation/render_pass/colors/0";
+
+    vernon::runtime::program::Diagnostic diagnostic;
+    EXPECT_TRUE(validate("rgba8_unorm", false, baseline, diagnostic)) << diagnostic.message;
+    EXPECT_TRUE(validate("r32_uint", false, baseline, diagnostic)) << diagnostic.message;
+    EXPECT_TRUE(validate("r32_float", true, baseline, diagnostic)) << diagnostic.message;
+
+    EXPECT_FALSE(validate("r32_uint", true, baseline, diagnostic));
+    EXPECT_EQ(diagnostic.code, "PROGRAM_OPERATION_UNSUPPORTED");
+    EXPECT_EQ(diagnostic.path, colorPath);
+    EXPECT_EQ(diagnostic.message, "integer color targets cannot blend");
+
+    const auto withoutFloatBlending = [](const vernon::formats::Format &format) {
+        return format.dataType == VERNON_HAL_IMAGE_DATA_FLOAT32 ? format.baseline & ~VERNON_HAL_FORMAT_BLENDABLE
+                                                                : format.baseline;
+    };
+    EXPECT_FALSE(validate("r32_float", true, withoutFloatBlending, diagnostic));
+    EXPECT_EQ(diagnostic.path, colorPath);
+    EXPECT_EQ(diagnostic.message, "device cannot render and blend any format of this attachment");
+
+    const auto unrenderable = [](const vernon::formats::Format &format) {
+        return format.baseline & ~VERNON_HAL_FORMAT_RENDERABLE;
+    };
+    EXPECT_FALSE(validate("rgba8_unorm", false, unrenderable, diagnostic));
+    EXPECT_EQ(diagnostic.code, "PROGRAM_OPERATION_UNSUPPORTED");
+    EXPECT_EQ(diagnostic.path, "/storages/0/descriptor/format");
 }
 
 } // namespace

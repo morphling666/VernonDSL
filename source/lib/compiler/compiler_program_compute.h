@@ -4,6 +4,7 @@
 #include "VernonProgramPlanTypes.h"
 #include "compiler_program_plan_records.h"
 #include "compiler_program_stage.h"
+#include "compiler_program_storage.h"
 
 #include "llvm/Support/JSON.h"
 
@@ -14,15 +15,13 @@
 
 namespace vernon::compiler {
 
-struct ProgramLogicalResource;
-
 struct ProgramComputeEndpointPlan {
     ProgramEndpointRecords endpoints;
     ProgramEndpointBindingRecords endpointBindings;
     ProgramImplementationEndpointRecords implementationEndpoints;
     ProgramAccessRecords accesses;
-    std::optional<llvm::json::Object> semanticMetadataCarrier;
-    std::optional<llvm::json::Object> physicalMetadataCarrier;
+    ProgramModuleMetadataCarriers metadataCarriers;
+    ProgramStorageUsageRequirements storageUsageRequirements;
 };
 
 bool isProgramTapeCarrierRole(llvm::StringRef role);
@@ -36,7 +35,7 @@ bool prepareCanonicalComputeInterface(const llvm::json::Object &compiledEntry, c
                                       std::string &error);
 
 bool buildCanonicalComputeEndpoints(const llvm::json::Object &compiledEntry, const llvm::json::Array &rawValues,
-                                    const ProgramNodeBindingIndex &boundValues,
+                                    const llvm::json::Array &storages, const ProgramNodeBindingIndex &boundValues,
                                     std::map<int64_t, ProgramLogicalResource> &resources, int64_t nextPortableSlot,
                                     ProgramComputeEndpointPlan &plan, std::string &error);
 
@@ -44,7 +43,7 @@ bool validateCanonicalComputePortableSlots(const llvm::json::Array &endpoints, s
 
 bool buildCanonicalComputeStageContract(const llvm::json::Object &compiledEntry,
                                         const llvm::json::Object &compiledReflection, llvm::json::Array endpoints,
-                                        std::optional<llvm::json::Object> metadataCarrier,
+                                        const ProgramModuleMetadataCarriers &metadataCarriers,
                                         llvm::json::Object &stageContract, std::string &error);
 
 } // namespace vernon::compiler

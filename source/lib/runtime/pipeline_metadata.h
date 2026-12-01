@@ -15,16 +15,17 @@
 
 namespace vernon::runtime {
 
-struct ReflectedStorageLeaf {
-    size_t elementSize{};
-    size_t byteOffset{};
-    uint32_t binding{UINT32_MAX};
-};
-
 struct PhysicalArgumentLayout {
     size_t offset{};
     size_t size{};
     size_t alignment{1};
+};
+
+// `size` bytes of a value at `physicalOffset` of its physical bytes and `canonicalOffset` of its canonical ones.
+struct ValueByteCopy {
+    size_t physicalOffset{};
+    size_t canonicalOffset{};
+    size_t size{};
 };
 
 struct ReflectedArgument {
@@ -32,8 +33,15 @@ struct ReflectedArgument {
     std::string kind;
     std::string builtin;
     std::string autodiffRole;
+    // The access the compiled module declares, which selects native descriptor kinds and write hazards.
+    std::string access;
     std::optional<VernonDataType> dtype;
     bool result{};
+    // A value argument whose physical bytes are its canonical value's bytes, such as one scalar or a Struct whose
+    // leaves keep their canonical offsets, so a linked schedule copies it whole.
+    bool canonicalBytes{};
+    // A CPU result's physical bytes as its canonical value's, which a linked schedule copies out of the results frame.
+    std::vector<ValueByteCopy> resultCopies;
     uint32_t index{UINT32_MAX};
     PhysicalArgumentLayout physical;
     size_t tensorBytes{};
@@ -78,7 +86,16 @@ const char *physicalValueProfileName(VernonRuntimeBackend backend, const std::st
 
 std::optional<VernonProgramArgumentKind> pipelineArgumentKind(const std::string &kind);
 
+// Accepts both the plain spellings ("u32") and the canonical MLIR ones a Program's values carry ("ui32").
 std::optional<VernonDataType> pipelineDataType(const std::string &dtype);
+
+struct IntegerScalarType {
+    uint32_t bytes{};
+    bool isSigned{};
+};
+
+// A 32- or 64-bit integer dtype in either spelling; "index" is an unsigned 64-bit integer.
+std::optional<IntegerScalarType> integerScalarType(const std::string &dtype);
 
 VernonValueLayoutView pipelineValueLayout(const ValueLayout &layout);
 

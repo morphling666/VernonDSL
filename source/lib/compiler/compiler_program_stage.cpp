@@ -6,6 +6,8 @@
 
 #include "llvm/ADT/STLExtras.h"
 
+#include <algorithm>
+
 namespace vernon::compiler {
 namespace {
 
@@ -107,12 +109,16 @@ llvm::json::Object compiledProgramEndpointAbi(const llvm::json::Object &row, llv
         compiled["builtin"] = builtin->str();
     if (const std::optional<llvm::StringRef> transport = row.getString("value_transport"))
         compiled["value_transport"] = transport->str();
+    if (std::optional<std::string> access = reflectedProgramResourceAccess(row))
+        compiled["access"] = std::move(*access);
     if (const std::optional<int64_t> set = row.getInteger("vernon.set"))
         compiled["set"] = *set;
     if (const std::optional<int64_t> binding = row.getInteger("vernon.binding"))
         compiled["binding"] = *binding;
     if (const llvm::json::Array *sampled = row.getArray("sampled_image_bindings"))
         compiled["sampled_image_bindings"] = copyJsonArray(*sampled);
+    if (const llvm::json::Array *leaves = row.getArray("storage_leaves"))
+        compiled["storage_leaves"] = copyJsonArray(*leaves);
     if (const llvm::json::Object *element = row.getObject("element_layout"))
         compiled["element_layout"] = copyJsonObject(*element);
     if (const llvm::json::Object *plan = selectedTransportPlan(row))
@@ -122,6 +128,59 @@ llvm::json::Object compiledProgramEndpointAbi(const llvm::json::Object &row, llv
             if (const std::optional<int64_t> offset = host->getInteger("frame_offset"); offset && *offset >= 0)
                 compiled["packed_frame_offset"] = *offset;
     return compiled;
+}
+
+bool projectProgramMetadataCarrier(const llvm::json::Object &compiled, llvm::StringRef module,
+                                   ProgramModuleMetadataCarrier &carrier, std::string &error) {
+    carrier = {};
+    const llvm::json::Array *fields = compiled.getArray("fields");
+    if (!fields || fields->empty()) {
+        error = "compiled " + module.str() + " metadata carrier has no semantic fields";
+        return false;
+    }
+    llvm::json::Array semanticFields;
+    for (const auto &[ordinal, fieldValue] : llvm::enumerate(*fields)) {
+        const llvm::json::Object *field = fieldValue.getAsObject();
+        const std::optional<int64_t> argument = field ? field->getInteger("argument") : std::nullopt;
+        const std::optional<llvm::StringRef> kind = field ? field->getString("kind") : std::nullopt;
+        const std::optional<int64_t> dimension = field ? field->getInteger("dimension") : std::nullopt;
+        const bool dimensional = kind == "extent" || kind == "stride";
+        if (!argument || *argument < 0 || (kind != "offset" && !dimensional) ||
+            dimensional != (field->get("dimension") != nullptr) || dimensional != dimension.has_value() ||
+            (dimension && *dimension < 0) || field->getInteger("ordinal") != static_cast<int64_t>(ordinal) ||
+            field->getString("units") != "logical_elements") {
+            error = "compiled " + module.str() + " metadata carrier has an invalid semantic field";
+            return false;
+        }
+        int64_t &rank = carrier.argumentRanks[*argument];
+        llvm::json::Object projected{{"ordinal", static_cast<int64_t>(ordinal)},
+                                     {"argument", *argument},
+                                     {"kind", kind->str()},
+                                     {"units", "logical_elements"}};
+        if (dimension) {
+            projected["dimension"] = *dimension;
+            rank = std::max(rank, *dimension + 1);
+        }
+        semanticFields.emplace_back(std::move(projected));
+    }
+    carrier.semantic = llvm::json::Object{{"fields", std::move(semanticFields)}};
+    carrier.physical = copyJsonObject(compiled);
+    carrier.physical.erase("fields");
+    return true;
+}
+
+llvm::json::Object semanticProgramMetadataCarriers(const ProgramModuleMetadataCarriers &carriers) {
+    llvm::json::Object projected;
+    for (const auto &[module, carrier] : carriers)
+        projected[module] = copyJsonObject(carrier.semantic);
+    return projected;
+}
+
+llvm::json::Object physicalProgramMetadataCarriers(const ProgramModuleMetadataCarriers &carriers) {
+    llvm::json::Object projected;
+    for (const auto &[module, carrier] : carriers)
+        projected[module] = copyJsonObject(carrier.physical);
+    return projected;
 }
 
 bool indexProgramNodeBindings(const llvm::json::Array &rawBindings, ProgramNodeBindingIndex &boundValues,
@@ -185,22 +244,6 @@ std::optional<int64_t> ensureProgramResourceAccess(int64_t valueId, bool attachm
     return accessIndex;
 }
 
-bool compatibleProgramBindingShape(llvm::StringRef role, llvm::StringRef carrier, const llvm::json::Array *logical,
-                                   const llvm::json::Array *physical) {
-    if (programAbiShapesCompatible(logical, physical))
-        return true;
-    if (role != "cotangent" || carrier != "invocation_linear" || !logical || !physical ||
-        physical->size() != logical->size() + 1)
-        return false;
-    for (size_t index = 0; index < logical->size(); ++index) {
-        const std::optional<int64_t> expected = (*logical)[index].getAsInteger();
-        const std::optional<int64_t> actual = (*physical)[index + 1].getAsInteger();
-        if (!expected || !actual || (*expected > 0 && *actual > 0 && *expected != *actual))
-            return false;
-    }
-    return true;
-}
-
 bool verifyProgramEndpointAbi(const ProgramEndpointExpectation &expected, const llvm::json::Object &compiled,
                               std::string &error) {
     const llvm::StringRef kind = compiled.getString("kind").value_or("");
@@ -221,8 +264,7 @@ bool verifyProgramEndpointAbi(const ProgramEndpointExpectation &expected, const 
         *expectedLayoutHash == *actualLayoutHash)
         return true;
     const bool shapeMatches = expected.vertexElement ? compatibleAbiShapeSuffix(expected.shape, actualShape)
-                                                     : compatibleProgramBindingShape(expected.role, expected.carrier,
-                                                                                     expected.shape, actualShape);
+                                                     : programAbiShapesCompatible(expected.shape, actualShape);
     if ((expected.dtype && actualDtype && *expected.dtype != *actualDtype) || !shapeMatches) {
         error = "compiled endpoint does not match its Program Value (dtype " + expected.dtype.value_or("<none>").str() +
                 " vs " + actualDtype.value_or("<none>").str() + ", rank " +

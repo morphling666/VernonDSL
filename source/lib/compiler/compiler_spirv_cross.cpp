@@ -1,15 +1,16 @@
 #include "compiler_spirv_cross.h"
 
+#include "runtime/interface_names.h"
 #include "spirv_glsl.hpp"
 #include "spirv_hlsl.hpp"
 #include "spirv_msl.hpp"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/Support/thread.h"
 
 #include <cstring>
-#include <exception>
 #include <map>
+#include <optional>
 #include <set>
-#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -146,7 +147,6 @@ bool assignMetalArgumentBindings(std::vector<MetalBinding> &bindings, std::strin
     using SetKey = std::tuple<std::string, spv::ExecutionModel, uint32_t>;
     using MemberKey =
         std::tuple<std::string, spv::ExecutionModel, uint32_t, uint32_t, MetalResourceClass, std::string, std::string>;
-    std::map<EntryKey, std::set<uint32_t>> entrySets;
     std::map<MemberKey, uint32_t> memberCounts;
     for (const auto &binding : bindings) {
         if (binding.pushConstant || binding.descriptorSet == UINT32_MAX)
@@ -155,7 +155,6 @@ bool assignMetalArgumentBindings(std::vector<MetalBinding> &bindings, std::strin
             diagnostics = "Metal argument buffers support descriptor set indices 0-7";
             return false;
         }
-        entrySets[{binding.entryPoint, binding.stage}].insert(binding.descriptorSet);
         const MemberKey key{binding.entryPoint,    binding.stage, binding.descriptorSet, binding.binding,
                             binding.resourceClass, binding.kind,  binding.name};
         const auto [iterator, inserted] = memberCounts.emplace(key, binding.count);
@@ -165,12 +164,6 @@ bool assignMetalArgumentBindings(std::vector<MetalBinding> &bindings, std::strin
         }
     }
 
-    std::map<SetKey, uint32_t> argumentBufferIndices;
-    for (const auto &[entry, sets] : entrySets) {
-        uint32_t index = 0;
-        for (uint32_t set : sets)
-            argumentBufferIndices[{entry.first, entry.second, set}] = index++;
-    }
     std::map<MemberKey, uint32_t> memberIds;
     std::map<SetKey, uint32_t> nextMemberId;
     for (const auto &[key, count] : memberCounts) {
@@ -184,22 +177,21 @@ bool assignMetalArgumentBindings(std::vector<MetalBinding> &bindings, std::strin
         next += count;
     }
 
+    // Descriptor set g is group g, which every stage binds as argument buffer g, so direct buffers start after the
+    // argument-buffer indices of every group.
     std::map<EntryKey, uint32_t> nextDirectBuffer;
-    for (const auto &[entry, sets] : entrySets)
-        nextDirectBuffer[entry] = static_cast<uint32_t>(sets.size());
     for (auto &binding : bindings) {
         if (binding.pushConstant)
             continue;
         const EntryKey entry{binding.entryPoint, binding.stage};
         if (binding.descriptorSet != UINT32_MAX) {
-            const SetKey setKey{binding.entryPoint, binding.stage, binding.descriptorSet};
             const MemberKey memberKey{binding.entryPoint,    binding.stage, binding.descriptorSet, binding.binding,
                                       binding.resourceClass, binding.kind,  binding.name};
-            binding.argumentBufferIndex = argumentBufferIndices.at(setKey);
+            binding.argumentBufferIndex = binding.descriptorSet;
             binding.memberId = memberIds.at(memberKey);
             continue;
         }
-        uint32_t &index = nextDirectBuffer[entry];
+        uint32_t &index = nextDirectBuffer.try_emplace(entry, metalMaxArgumentBuffers).first->second;
         if (index == metalPushConstantBufferIndex)
             ++index;
         if ((binding.stage != spv::ExecutionModelGLCompute && index >= metalPushConstantBufferIndex) ||
@@ -226,7 +218,7 @@ void applyMetalBindings(spirv_cross::CompilerMSL &compiler, llvm::StringRef entr
                         const std::vector<MetalBinding> &bindings) {
     using ResourceKey = std::pair<uint32_t, uint32_t>;
     std::map<ResourceKey, spirv_cross::MSLResourceBinding> resources;
-    std::map<uint32_t, uint32_t> argumentBuffers;
+    std::set<uint32_t> argumentBuffers;
     for (const MetalBinding &binding : bindings) {
         if (binding.entryPoint != entryPoint || binding.stage != stage)
             continue;
@@ -252,11 +244,7 @@ void applyMetalBindings(spirv_cross::CompilerMSL &compiler, llvm::StringRef entr
             resource.msl_buffer = binding.directBufferIndex;
             continue;
         }
-        const auto [setIterator, inserted] =
-            argumentBuffers.emplace(binding.descriptorSet, binding.argumentBufferIndex);
-        if (!inserted && setIterator->second != binding.argumentBufferIndex) {
-            throw std::runtime_error("Metal descriptor set has inconsistent argument-buffer indices");
-        }
+        argumentBuffers.insert(binding.argumentBufferIndex);
         auto iterator = resources.try_emplace({binding.descriptorSet, binding.binding}).first;
         auto &resource = iterator->second;
         resource.stage = stage;
@@ -270,10 +258,10 @@ void applyMetalBindings(spirv_cross::CompilerMSL &compiler, llvm::StringRef entr
         else
             resource.msl_sampler = binding.memberId;
     }
-    for (const auto &[set, index] : argumentBuffers) {
+    for (uint32_t index : argumentBuffers) {
         spirv_cross::MSLResourceBinding resource;
         resource.stage = stage;
-        resource.desc_set = set;
+        resource.desc_set = index;
         resource.binding = spirv_cross::kArgumentBufferBinding;
         resource.count = 1;
         resource.msl_buffer = index;
@@ -283,12 +271,73 @@ void applyMetalBindings(spirv_cross::CompilerMSL &compiler, llvm::StringRef entr
         compiler.add_msl_resource_binding(resource.second);
 }
 
-} // namespace
+void bindDirectXRootConstants(spirv_cross::CompilerHLSL &compiler, spv::ExecutionModel stage) {
+    spirv_cross::HLSLResourceBinding binding;
+    binding.stage = stage;
+    binding.desc_set = spirv_cross::ResourceBindingPushConstantDescriptorSet;
+    binding.binding = spirv_cross::ResourceBindingPushConstantBinding;
+    binding.cbv.register_binding = ::vernon::runtime::kDirectXRootConstantRegister;
+    binding.cbv.register_space = ::vernon::runtime::kDirectXRootConstantRegisterSpace;
+    compiler.add_hlsl_resource_binding(binding);
+}
 
-bool crossCompileSpirv(std::vector<Artifact> &artifacts, std::string &diagnostics, VernonTarget target,
-                       uint32_t glslVersion, uint32_t hlslShaderModel, VernonMetalPlatform metalPlatform,
-                       std::vector<TargetResourceSlot> *targetResourceSlots) {
+void shiftDirectXDescriptorSets(spirv_cross::Compiler &compiler) {
+    const spirv_cross::ShaderResources resources = compiler.get_shader_resources();
+    for (const auto *list : {&resources.uniform_buffers, &resources.storage_buffers, &resources.storage_images,
+                             &resources.sampled_images, &resources.separate_images, &resources.separate_samplers})
+        for (const spirv_cross::Resource &resource : *list)
+            if (compiler.has_decoration(resource.id, spv::DecorationBinding))
+                compiler.set_decoration(resource.id, spv::DecorationDescriptorSet,
+                                        compiler.get_decoration(resource.id, spv::DecorationDescriptorSet) +
+                                            ::vernon::runtime::kDirectXDescriptorSetRegisterSpaceOffset);
+}
+
+// D3D12 links a pixel shader's input signature to the vertex shader's output signature by register, and SPIRV-Cross
+// places SV_Position after the varyings on both sides, so a fragment that declares fewer varyings than its vertex
+// stage writes, or reads no position, would shift every register after them. Each stage compiles alone, so it cannot
+// see the other's varyings. Instead both signatures start with SV_Position, the pixel shader's even when it reads no
+// position. A fragment declares a prefix of the vertex outputs by location, so its signature is then always a
+// register prefix of the vertex shader's.
+bool leadWithDirectXPosition(std::string &source, spv::ExecutionModel stage, std::string &diagnostics) {
+    if (stage != spv::ExecutionModelVertex && stage != spv::ExecutionModelFragment)
+        return true;
+    const std::string header =
+        stage == spv::ExecutionModelVertex ? "struct SPIRV_Cross_Output\n{\n" : "struct SPIRV_Cross_Input\n{\n";
+    const size_t open = source.find(header);
+    if (open == std::string::npos)
+        return true;
+    const size_t first = open + header.size();
+    const size_t close = source.find("};\n", first);
+    if (close == std::string::npos) {
+        diagnostics = "DirectX stage signature struct is not closed";
+        return false;
+    }
+    std::string position;
+    size_t line = first;
+    while (line < close) {
+        const size_t end = source.find('\n', line) + 1;
+        if (llvm::StringRef(source).slice(line, end).contains(" : SV_Position;")) {
+            position = source.substr(line, end - line);
+            source.erase(line, end - line);
+            break;
+        }
+        line = end;
+    }
+    // A vertex stage that writes no position feeds no pixel shader.
+    if (position.empty() && stage == spv::ExecutionModelVertex)
+        return true;
+    if (position.empty())
+        position = "    float4 vernon_position : SV_Position;\n";
+    source.insert(first, position);
+    return true;
+}
+
+bool crossCompileSpirvOnThisThread(std::vector<Artifact> &artifacts, std::string &diagnostics, VernonTarget target,
+                                   uint32_t glslVersion, uint32_t hlslShaderModel, VernonMetalPlatform metalPlatform,
+                                   std::vector<TargetResourceSlot> *targetResourceSlots) {
     std::vector<Artifact> translated;
+    // SPIRV-Cross is built with RTTI and this file without, so a catch of a standard exception base names a private
+    // type_info that Apple's C++ ABI never matches; only SPIRV-Cross's own error type is shared.
     try {
         std::vector<MetalBinding> metalBindings;
         if (target == VERNON_TARGET_METAL) {
@@ -389,10 +438,18 @@ bool crossCompileSpirv(std::vector<Artifact> &artifacts, std::string &diagnostic
                     spirv_cross::CompilerHLSL compiler(words);
                     compiler.set_entry_point(entry.name, entry.execution_model);
                     canonicalizeInterface(compiler);
+                    shiftDirectXDescriptorSets(compiler);
+                    bindDirectXRootConstants(compiler, entry.execution_model);
                     spirv_cross::CompilerHLSL::Options options;
                     options.shader_model = hlslShaderModel;
+                    options.support_nonzero_base_vertex_base_instance = true;
                     compiler.set_hlsl_options(options);
+                    compiler.set_hlsl_aux_buffer_binding(spirv_cross::HLSL_AUX_BINDING_BASE_VERTEX_INSTANCE,
+                                                         ::vernon::runtime::kDirectXDrawOffsetsRegister,
+                                                         ::vernon::runtime::kDirectXRootConstantRegisterSpace);
                     source = compiler.compile();
+                    if (!leadWithDirectXPosition(source, entry.execution_model, diagnostics))
+                        return false;
                     extension = "hlsl";
                 } else {
                     spirv_cross::CompilerGLSL compiler(words);
@@ -429,6 +486,15 @@ bool crossCompileSpirv(std::vector<Artifact> &artifacts, std::string &diagnostic
                     // fragment inputs. Prefer the source-derived vertex output name;
                     // vertex inputs and fragment outputs retain their own source names.
                     canonicalizeInterface(compiler);
+                    for (const spirv_cross::Resource &uniform : compiler.get_shader_resources().uniform_buffers) {
+                        if (!compiler.has_decoration(uniform.id, spv::DecorationBinding)) {
+                            diagnostics = "OpenGL uniform block '" + compiler.get_name(uniform.id) + "' has no binding";
+                            return false;
+                        }
+                        compiler.set_name(uniform.base_type_id,
+                                          ::vernon::runtime::openGLUniformBlockName(
+                                              compiler.get_decoration(uniform.id, spv::DecorationBinding)));
+                    }
                     spirv_cross::CompilerGLSL::Options options;
                     options.es = target == VERNON_TARGET_OPENGL_ES;
                     options.version = glslVersion != 0                                        ? glslVersion
@@ -436,6 +502,13 @@ bool crossCompileSpirv(std::vector<Artifact> &artifacts, std::string &diagnostic
                                       : entry.execution_model == spv::ExecutionModelGLCompute ? 430
                                                                                               : 330;
                     options.enable_420pack_extension = options.es;
+                    // Image row 0 is the top (normalized device y = +1) on every target, but GL rasterizes y = +1
+                    // to the last row. Negating y in the vertex stage also reverses winding, which the OpenGL
+                    // adapter compensates by inverting the front face.
+                    options.vertex.flip_vert_y = entry.execution_model == spv::ExecutionModelVertex;
+                    // Clip depth is [0, w] on every target, but GL clips to [-w, w]; the vertex stage remaps it, so
+                    // stored depth is clip z / w as elsewhere.
+                    options.vertex.fixup_clipspace = entry.execution_model == spv::ExecutionModelVertex;
                     compiler.set_common_options(options);
                     source = compiler.compile();
                     extension = options.es ? "gles" : "glsl";
@@ -452,7 +525,7 @@ bool crossCompileSpirv(std::vector<Artifact> &artifacts, std::string &diagnostic
                                        binding.descriptorSet, binding.binding, binding.argumentBufferIndex,
                                        binding.memberId, binding.directBufferIndex, binding.count});
         }
-    } catch (const std::exception &exception) {
+    } catch (const spirv_cross::CompilerError &exception) {
         diagnostics = exception.what();
         return false;
     }
@@ -462,6 +535,23 @@ bool crossCompileSpirv(std::vector<Artifact> &artifacts, std::string &diagnostic
     }
     artifacts = std::move(translated);
     return true;
+}
+
+} // namespace
+
+bool crossCompileSpirv(std::vector<Artifact> &artifacts, std::string &diagnostics, VernonTarget target,
+                       uint32_t glslVersion, uint32_t hlslShaderModel, VernonMetalPlatform metalPlatform,
+                       std::vector<TargetResourceSlot> *targetResourceSlots) {
+    // SPIRV-Cross walks the control-flow graph recursively, one frame per block, so a large kernel overflows the
+    // stack of a caller's secondary thread (512 KiB by default on Apple platforms). Its exceptions are caught inside.
+    const std::optional<unsigned> spirvCrossStackBytes = 64u << 20;
+    bool result = false;
+    llvm::thread worker(spirvCrossStackBytes, [&] {
+        result = crossCompileSpirvOnThisThread(artifacts, diagnostics, target, glslVersion, hlslShaderModel,
+                                               metalPlatform, targetResourceSlots);
+    });
+    worker.join();
+    return result;
 }
 
 } // namespace vernon::compiler

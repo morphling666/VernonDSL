@@ -14,6 +14,7 @@ from language_contract_runner import assert_frontend_rejects, assert_verified_ir
 from language_contract_traceability import covers_case, covers_case_group
 from vernon_dsl import CompileError, compile_file, compile_source
 from vernon_dsl.cli import main
+from vernon_dsl.compiler import Compiler, FrontendCompileRequest
 from vernon_dsl.types import SpecializationAssignment
 
 
@@ -27,26 +28,26 @@ class Vertex:
     position: Tensor[f32, (3,)]
     weights: Tensor[f32, (4,)]
 
-@func
+@vertex
 def resources(
-    a: Vector[f32, 3],
-    b: Matrix[f32, 2, 3],
-    data: Annotated[TensorView[Vertex, (dyn,), read], resource(set=1, binding=2)],
+    a: Annotated[Vector[f32, 3], uniform()],
+    b: Annotated[Matrix[f32, 2, 3], uniform()],
+    data: Annotated[TensorView[Vertex, (dyn,), read], resource(set=1)],
     image: Texture["2d", f32],
     sampler: Sampler,
-    flag: bool,
-    signed: i32,
-    unsigned: u32,
-    half: f16,
-    double: f64,
+    flag: Annotated[bool, uniform()],
+    signed: Annotated[i32, uniform()],
+    unsigned: Annotated[u32, uniform()],
+    half: Annotated[f16, uniform()],
+    double: Annotated[f64, uniform()],
     rate: Annotated[f32, attribute(location=5, divisor=2)],
-) -> None:
-    pass
+) -> Annotated[Vector[f32, 4], builtin("position")]:
+    return Vector([rate, 0.0, 0.0, 1.0])
 """
         output = compile_source(source, "types.py")
         self.assertIn("tensor<3xf32>", output)
         self.assertIn("tensor<2x3xf32>", output)
-        self.assertEqual(output.count("tensor<4xf32>"), 1)
+        self.assertIn('"weights:tensor<4xf32>"', output)
         self.assertIn(
             '!vernon.tensor_view<!vernon.struct<"Vertex">, [-1], "read", "device">',
             output,
@@ -63,11 +64,15 @@ def resources(
     @covers_case("LANG-RESOURCE-002/sampled-2d", layers="FI")
     @covers_case("LANG-RESOURCE-002/sampled-3d", layers="FI")
     @covers_case("LANG-RESOURCE-002/sampled-cube", layers="FI")
+    @covers_case("LANG-RESOURCE-002/sampled-2d_array", layers="FI")
+    @covers_case("LANG-RESOURCE-002/sampled-cube_array", layers="FI")
     def test_texture_dimensions_and_coordinate_ranks(self) -> None:
         cases = (
             case_by_id("LANG-RESOURCE-002/sampled-2d"),
             case_by_id("LANG-RESOURCE-002/sampled-3d"),
             case_by_id("LANG-RESOURCE-002/sampled-cube"),
+            case_by_id("LANG-RESOURCE-002/sampled-2d_array"),
+            case_by_id("LANG-RESOURCE-002/sampled-cube_array"),
         )
         for case in cases:
             output = compile_source(case.source, f"{case.name}.py")
@@ -78,21 +83,78 @@ def resources(
 
     @covers_case("LANG-RESOURCE-002/sampled-dimension", layers="F")
     @covers_case("LANG-TEXTURE-SAMPLE-EXPLICIT/cube-coordinate-rank", layers="F")
+    @covers_case("LANG-TEXTURE-SAMPLE-EXPLICIT/cube-array-coordinate-rank", layers="F")
     def test_texture_dimension_and_coordinate_rank_are_validated(self) -> None:
         assert_frontend_rejects(self, case_by_id("LANG-RESOURCE-002/sampled-dimension"))
         assert_frontend_rejects(self, case_by_id("LANG-TEXTURE-SAMPLE-EXPLICIT/cube-coordinate-rank"))
+        assert_frontend_rejects(self, case_by_id("LANG-TEXTURE-SAMPLE-EXPLICIT/cube-array-coordinate-rank"))
+
+    @covers_case("LANG-TEXTURE-SIZE/array-layer-count", layers="FI")
+    def test_array_texture_size_appends_layer_count(self) -> None:
+        case = case_by_id("LANG-TEXTURE-SIZE/array-layer-count")
+        output = compile_source(case.source, f"{case.name}.py")
+        assert_verified_ir(self, output, case)
+        self.assertEqual(output.count('name = "texture_size"'), 2)
+        self.assertIn('(!vernon.texture<"cube_array", f32, "unknown", "sampled">, i32) -> tensor<3xi32>', output)
 
     @covers_case("LANG-TEXTURE-STORAGE/three-dimensional-store", layers="FI")
+    @covers_case("LANG-TEXTURE-STORAGE/array-layer-store", layers="FI")
+    @covers_case("LANG-TEXTURE-STORAGE/integer-load-store", layers="FI")
     @covers_case("LANG-RESOURCE-002/cube-storage", layers="F")
+    @covers_case("LANG-RESOURCE-002/cube-array-storage", layers="F")
     def test_storage_texture_uses_unified_texture_annotation(self) -> None:
-        case = case_by_id("LANG-TEXTURE-STORAGE/three-dimensional-store")
+        cases = (
+            case_by_id("LANG-TEXTURE-STORAGE/three-dimensional-store"),
+            case_by_id("LANG-TEXTURE-STORAGE/array-layer-store"),
+            case_by_id("LANG-TEXTURE-STORAGE/integer-load-store"),
+        )
+        for case in cases:
+            output = compile_source(case.source, f"{case.name}.py")
+            assert_verified_ir(self, output, case)
+            assert isinstance(case.expected, str)
+            self.assertIn(case.expected, output)
+            self.assertIn('name = "texture_store"', output)
+
+        assert_frontend_rejects(self, case_by_id("LANG-RESOURCE-002/cube-storage"))
+        assert_frontend_rejects(self, case_by_id("LANG-RESOURCE-002/cube-array-storage"))
+
+    @covers_case("LANG-TEXTURE-FETCH/integer-fetch", layers="FI")
+    @covers_case("LANG-TEXTURE-FETCH/cube-fetch", layers="F")
+    @covers_case("LANG-TEXTURE-FETCH/floating-coordinates", layers="F")
+    @covers_case("LANG-TEXTURE-FETCH/compute-fetch", layers="F")
+    @covers_case("LANG-TEXTURE-FETCH/integer-sample", layers="F")
+    @covers_case("LANG-TEXTURE-STORAGE/sampled-store", layers="F")
+    def test_sampled_texture_fetch_uses_texel_coordinates(self) -> None:
+        case = case_by_id("LANG-TEXTURE-FETCH/integer-fetch")
         output = compile_source(case.source, f"{case.name}.py")
         assert_verified_ir(self, output, case)
         assert isinstance(case.expected, str)
         self.assertIn(case.expected, output)
-        self.assertIn('name = "texture_store"', output)
+        self.assertIn(
+            '(!vernon.texture<"2d_array", f32, "unknown", "sampled">, tensor<3xi32>) -> tensor<4xf32>',
+            output,
+        )
+        self.assertRegex(output, r'source_name = "identifiers"[^}]*vernon\.dtype = "u32"')
+        self.assertIn('vernon.implicit_texture = "identifiers"', output)
+        self.assertIn('vernon.implicit_texture = "layers"', output)
 
-        assert_frontend_rejects(self, case_by_id("LANG-RESOURCE-002/cube-storage"))
+        assert_frontend_rejects(self, case_by_id("LANG-TEXTURE-FETCH/cube-fetch"))
+        assert_frontend_rejects(self, case_by_id("LANG-TEXTURE-FETCH/floating-coordinates"))
+        assert_frontend_rejects(self, case_by_id("LANG-TEXTURE-FETCH/compute-fetch"))
+        assert_frontend_rejects(self, case_by_id("LANG-TEXTURE-FETCH/integer-sample"))
+        assert_frontend_rejects(self, case_by_id("LANG-TEXTURE-STORAGE/sampled-store"))
+
+    @covers_case("LANG-COLOR-TARGET/unsigned-output", layers="FI")
+    def test_fragment_result_keeps_its_unsigned_type(self) -> None:
+        case = case_by_id("LANG-COLOR-TARGET/unsigned-output")
+        output = compile_source(case.source, f"{case.name}.py")
+        assert_verified_ir(self, output, case)
+        assert isinstance(case.expected, str)
+        self.assertIn(case.expected, output)
+
+    @covers_case("LANG-INTERFACE-001/kernel-resource-binding", layers="F")
+    def test_kernel_resources_reject_explicit_bindings(self) -> None:
+        assert_frontend_rejects(self, case_by_id("LANG-INTERFACE-001/kernel-resource-binding"))
 
     def test_sampling_overloads_and_texture_size(self) -> None:
         source = """
@@ -172,6 +234,22 @@ def main(image: Texture["2d", f32], sampler: Sampler,
         assert_verified_ir(self, output, fragment_case)
         self.assertIn('name = "texture_sample"', output)
 
+    @covers_case("LANG-TEXTURE-SAMPLE-BIAS/fragment", layers="FI")
+    @covers_case("LANG-TEXTURE-SAMPLE-BIAS/vertex", layers="F")
+    @covers_case("LANG-TEXTURE-SAMPLE-BIAS/implicit-sampler", layers="F")
+    @covers_case("LANG-TEXTURE-SAMPLE-BIAS/integer-bias", layers="F")
+    def test_biased_sampling_is_fragment_only_with_an_explicit_sampler(self) -> None:
+        fragment_case = case_by_id("LANG-TEXTURE-SAMPLE-BIAS/fragment")
+        output = compile_source(fragment_case.source, f"{fragment_case.name}.py")
+        assert_verified_ir(self, output, fragment_case)
+        self.assertIn('name = "texture_sample_bias"', output)
+        for case in (
+            case_by_id("LANG-TEXTURE-SAMPLE-BIAS/vertex"),
+            case_by_id("LANG-TEXTURE-SAMPLE-BIAS/implicit-sampler"),
+            case_by_id("LANG-TEXTURE-SAMPLE-BIAS/integer-bias"),
+        ):
+            assert_frontend_rejects(self, case)
+
     def test_implicit_sampler_binding_skips_declared_resources(self) -> None:
         source = """
 from vernon_dsl import *
@@ -185,8 +263,56 @@ def main(
 """
         output = compile_source(source, "sampler_binding_collision.py")
         sampler = output[output.index('vernon.source_name = "__vernon_implicit_sampler_image"') :]
+        sampler = sampler[: sampler.index("}")]
+        # The sampler joins its texture's set; the graphics binding planner owns its binding.
         self.assertIn("vernon.set = 1 : i64", sampler)
-        self.assertIn("vernon.binding = 1 : i64", sampler)
+        self.assertNotIn("vernon.binding", sampler)
+        self.assertNotIn("vernon.binding", sampler)
+
+    def test_every_unpaired_sampled_texture_gets_an_implicit_sampler(self) -> None:
+        source = """
+from vernon_dsl import *
+
+@func
+def shade(image: Texture["2d", f32], sampler: Sampler, uv: Vector[f32, 2]) -> Vector[f32, 4]:
+    return texture_sample(image, sampler, uv)
+
+@fragment
+def main(
+    measured: Annotated[Texture["2d", f32], resource(set=0, binding=0)],
+    explicit: Annotated[Texture["2d", f32], resource(set=0, binding=1)],
+    linear: Annotated[Sampler, resource(set=0, binding=2)],
+    uv: Vector[f32, 2],
+) -> Vector[f32, 4]:
+    extent = texture_size(measured)
+    return shade(explicit, linear, uv) * f32(extent.x)
+"""
+        output = compile_source(source, "unpaired_sampled_textures.py")
+        # A combined image-sampler binding needs a sampler even when nothing samples through it.
+        self.assertIn('vernon.implicit_texture = "measured"', output)
+        self.assertNotIn('vernon.implicit_texture = "explicit"', output)
+
+    def test_unread_sampled_texture_gets_an_implicit_sampler_unless_read_elsewhere(self) -> None:
+        source = """
+from vernon_dsl import *
+
+@fragment
+def main(
+    unread: Annotated[Texture["2d", f32], resource(set=0, binding=0)],
+    tint: Annotated[Vector[f32, 4], uniform(set=0, binding=1)],
+) -> Vector[f32, 4]:
+    return tint
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "unread_sampled_texture.py"
+            path.write_text(source, encoding="utf-8")
+            compiler = Compiler()
+            alone = compiler.compile_request(FrontendCompileRequest(path, "main")).mlir
+            paired = compiler.compile_request(
+                FrontendCompileRequest(path, "main", textures_read_elsewhere=("unread",))
+            ).mlir
+        self.assertIn('vernon.implicit_texture = "unread"', alone)
+        self.assertNotIn("vernon.implicit_texture", paired)
 
     def test_swizzle_aliases_are_canonicalized(self) -> None:
         source = """
@@ -235,8 +361,10 @@ class StageTests(unittest.TestCase):
             assert_frontend_rejects(self, case)
 
     @covers_case("LANG-TEXTURE-SAMPLE-EXPLICIT/mixed-sampler-mode", layers="F")
+    @covers_case("LANG-TEXTURE-SAMPLE-EXPLICIT/mixed-sampler-mode-through-helper", layers="F")
     def test_texture_cannot_mix_implicit_and_explicit_samplers(self) -> None:
         assert_frontend_rejects(self, case_by_id("LANG-TEXTURE-SAMPLE-EXPLICIT/mixed-sampler-mode"))
+        assert_frontend_rejects(self, case_by_id("LANG-TEXTURE-SAMPLE-EXPLICIT/mixed-sampler-mode-through-helper"))
 
     @covers_case_group("GENERATED_BUILTIN_VALID_CASES", layers="FI")
     def test_parameterless_graphics_builtins(self) -> None:
@@ -256,6 +384,34 @@ def main() -> u32:
 """
         with self.assertRaisesRegex(CompileError, "only in vertex shaders"):
             compile_source(invalid, "bad_builtin_stage.py")
+
+    def test_docstrings_are_not_device_code(self) -> None:
+        source = '''
+"""Module docstring."""
+from vernon_dsl import *
+
+@struct
+class Pair:
+    """Struct docstring."""
+
+    a: f32
+    b: f32
+
+@func
+def total(pair: Pair) -> f32:
+    """Helper docstring."""
+    return pair.a + pair.b
+
+@kernel
+def documented(values: TensorView[f32, (4,), read_write]) -> None:
+    """Kernel docstring."""
+    values[0] = total(Pair(1.0, 2.0))
+
+@kernel
+def only_docstring(values: TensorView[f32, (4,), read_write]) -> None:
+    """A body that is only a docstring is empty."""
+'''
+        assert_verified_ir(self, compile_source(source, "docstrings.py"))
 
     def test_graphics_intrinsics_and_bound_uniforms(self) -> None:
         source = """
@@ -343,7 +499,7 @@ def shade(color: Annotated[Vector[f32, 4], varying()]) -> f32:
 
 @kernel(workgroup_size=(8, 4, 1))
 def update(
-    values: Annotated[TensorView[f32, (dyn,), read_write], resource(set=0, binding=3)],
+    values: TensorView[f32, (dyn,), read_write],
     invocation: Annotated[Vector[u32, 3], builtin("global_invocation_id")],
 ) -> None:
     current = values[invocation[0]]
@@ -551,8 +707,6 @@ def main(value: f32) -> f32:
                         "FLAG:bool=true",
                         "--specialization",
                         "rank:u32=4",
-                        "--specialization-binding",
-                        "RANK=rank",
                     ]
                 ),
                 0,
@@ -620,6 +774,56 @@ class ModuleGraphTests(unittest.TestCase):
             self.assertIn("vernon.source_dependencies", output)
             self.assertIn("lighting.py=", output)
             self.assertIn("shader.py=", output)
+
+    def test_project_local_constants_fold_at_compile_time_across_imports(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "base.py").write_text("SCALE = 4.0\n", encoding="utf-8")
+            (root / "units.py").write_text(
+                "from base import SCALE\nINVERSE = 1.0 / SCALE\nOFFSET = -(SCALE - 3.25) ** 2\n",
+                encoding="utf-8",
+            )
+            shader = root / "shader.py"
+            shader.write_text(
+                "from vernon_dsl import *\n"
+                "import units\n"
+                "from units import INVERSE\n"
+                "DOUBLE = 2.0 * INVERSE\n"
+                "@fragment\n"
+                "def main(value: f32) -> f32:\n"
+                "    return value * DOUBLE + units.OFFSET\n",
+                encoding="utf-8",
+            )
+
+            output = compile_file(shader)
+
+            self.assertIn("arith.constant 0.5 : f32", output)
+            self.assertIn("arith.constant -0.5625 : f32", output)
+            self.assertIn("base.py=", output)
+            self.assertIn("units.py=", output)
+
+    def test_project_local_constant_imports_reject_values_that_do_not_fold(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "units.py").write_text(
+                "import numpy\nRUNTIME = numpy.ones(3)\nFIRST = SECOND + 1\nSECOND = FIRST * 2\n",
+                encoding="utf-8",
+            )
+            shader = root / "shader.py"
+            for name, message in (
+                ("RUNTIME", "module 'units' assigns 'RUNTIME' a value that is not a compile-time constant"),
+                ("FIRST", "module constant 'FIRST' depends on itself"),
+            ):
+                shader.write_text(
+                    "from vernon_dsl import *\n"
+                    f"from units import {name}\n"
+                    "@fragment\n"
+                    "def main(value: f32) -> f32:\n"
+                    f"    return value * {name}\n",
+                    encoding="utf-8",
+                )
+                with self.subTest(name), self.assertRaisesRegex(CompileError, message):
+                    compile_file(shader)
 
     def test_unreferenced_project_import_is_not_loaded_or_hashed(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -796,7 +1000,7 @@ def main(
             )
             with self.assertRaisesRegex(CompileError, "disabled value"):
                 compile_file(path)
-            with self.assertRaisesRegex(CompileError, "undeclared feature"):
+            with self.assertRaisesRegex(CompileError, "undeclared specialization"):
                 compile_file(path, specializations=(SpecializationAssignment("SKIN", "bool", True),))
 
     def test_selected_entry_prunes_unrelated_stages(self) -> None:

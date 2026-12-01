@@ -68,12 +68,12 @@ struct ReflectedEndpoint {
     std::string transport;
     std::string access;
     std::string builtin;
-    std::string autodiffCarrier;
     uint32_t viewRank{};
     std::vector<int64_t> viewShape;
     bool viewDescriptor{};
     std::string imageDimension;
     std::string imageFormat;
+    VernonImageSampleResultClass imageSampleResultClass{VERNON_IMAGE_SAMPLE_NONE};
     std::vector<EndpointAbiBinding> abiBindings;
     std::string writeFootprintKind;
     std::vector<uint32_t> writeFootprintIndices;
@@ -100,12 +100,15 @@ struct CompiledEndpointAbi {
     uint32_t index{};
     std::string builtin;
     std::string valueTransport;
+    // The access the compiled module declares for a resource; it may be wider than the endpoint's logical access.
+    std::optional<std::string> access;
     uint32_t descriptorSet{UINT32_MAX};
     uint32_t binding{UINT32_MAX};
     std::optional<vernon::runtime::InterfacePlan> interfacePlan;
     std::optional<uint64_t> packedFrameOffset;
     std::optional<vernon::runtime::ValueLayout> elementLayout;
     std::vector<vernon::runtime::SampledImageBinding> sampledImageBindings;
+    std::vector<vernon::runtime::ReflectedStorageLeaf> storageLeaves;
 };
 
 struct StageArtifact {
@@ -116,7 +119,9 @@ struct StageArtifact {
     std::vector<CodeModule> modules;
     std::vector<ReflectedEndpoint> endpoints;
     std::vector<CompiledEndpointAbi> compiledAbi;
-    std::optional<vernon::runtime::MetadataCarrier> metadataCarrier;
+    // TensorView metadata carriers keyed by module role. Field `argument` is the
+    // endpoint index within that module.
+    std::map<std::string, vernon::runtime::MetadataCarrier> metadataCarriers;
     std::vector<vernon::runtime::NativeResourceSlot> nativeSlots;
     uint32_t workgroupSize[3]{1, 1, 1};
     std::vector<std::string> capabilities;
@@ -196,6 +201,8 @@ struct ImageDescriptor {
     std::vector<uint64_t> extent;
     std::vector<ControlComponent> extentControls;
     std::string format;
+    // NONE exactly when usage lacks "sampled"; otherwise the class every sampled view of this Storage reads.
+    VernonImageSampleResultClass sampleResultClass{VERNON_IMAGE_SAMPLE_NONE};
     uint32_t sampleCount{};
     uint32_t mipLevels{};
     uint32_t arrayLayers{};
@@ -342,6 +349,9 @@ struct ResourceAccess {
 
 struct ComputeOperation {
     ControlComponent workgroups[3];
+    // The node's read access of the u32[3] TensorView the device reads its workgroup counts from, in place of
+    // `workgroups`, when the dispatch runs. Its Value need be no argument of the Stage.
+    std::optional<uint32_t> workgroupCounts;
 };
 
 enum class ExecutionKind {

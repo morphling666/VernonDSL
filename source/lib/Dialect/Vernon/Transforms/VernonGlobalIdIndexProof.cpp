@@ -8,6 +8,7 @@
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Vernon/IR/Vernon.h"
 #include "mlir/Dialect/Vernon/IR/VernonAttrs.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/ScopeExit.h"
@@ -16,6 +17,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <tuple>
 #include <utility>
 
 namespace mlir::vernon {
@@ -82,10 +84,66 @@ std::optional<BuiltinAxis> builtinAxis(Value value, StringRef expectedBuiltin) {
 }
 
 func::FuncOp enclosingFunction(Value value) {
-    if (auto argument = dyn_cast<BlockArgument>(value))
-        return dyn_cast_or_null<func::FuncOp>(argument.getOwner()->getParentOp());
+    if (auto argument = dyn_cast<BlockArgument>(value)) {
+        Operation *parent = argument.getOwner()->getParentOp();
+        if (auto function = dyn_cast_or_null<func::FuncOp>(parent))
+            return function;
+        return parent ? parent->getParentOfType<func::FuncOp>() : func::FuncOp();
+    }
     Operation *definition = value.getDefiningOp();
     return definition ? definition->getParentOfType<func::FuncOp>() : func::FuncOp();
+}
+
+// Whether every invocation of a launch computes `value` alike: an entry argument other than a builtin, or a
+// region-free pure operation or a device load from a read-only view (which no writable view of the launch may
+// alias) whose operands are. A loop counter is not an entry argument, so no loop-variant value is uniform.
+bool isLaunchUniform(Value value, DenseSet<Value> &visiting) {
+    if (!visiting.insert(value).second)
+        return false;
+    const auto remove = llvm::make_scope_exit([&] { visiting.erase(value); });
+    if (auto argument = dyn_cast<BlockArgument>(value)) {
+        auto function = dyn_cast_or_null<func::FuncOp>(argument.getOwner()->getParentOp());
+        return function && argument.getOwner() == &function.getBody().front() &&
+               !function.getArgAttr(argument.getArgNumber(), kBuiltinAttrName);
+    }
+    Operation *definition = value.getDefiningOp();
+    if (!definition || definition->getNumRegions() != 0)
+        return false;
+    if (auto load = dyn_cast<LoadOp>(definition)) {
+        auto view = dyn_cast<TensorViewType>(load.getStorage().getType());
+        if (!view || view.getAccess() != "read" || view.getAddressSpace() != "device")
+            return false;
+    } else if (!isMemoryEffectFree(definition)) {
+        return false;
+    }
+    return llvm::all_of(definition->getOperands(), [&](Value operand) { return isLaunchUniform(operand, visiting); });
+}
+
+GlobalIdAffineIndex uniformTerm(Value value, IndexOwnershipDomain domain) {
+    GlobalIdAffineIndex result;
+    result.uniformTerms.emplace_back(value, 1);
+    result.domain = domain;
+    return result;
+}
+
+void addUniformTerms(GlobalIdAffineIndex &result, ArrayRef<std::pair<Value, int64_t>> terms, int64_t sign) {
+    for (auto [value, coefficient] : terms) {
+        auto *existing = llvm::find_if(result.uniformTerms, [&](const auto &term) { return term.first == value; });
+        if (existing == result.uniformTerms.end())
+            result.uniformTerms.emplace_back(value, sign * coefficient);
+        else
+            existing->second += sign * coefficient;
+    }
+    llvm::erase_if(result.uniformTerms, [](const auto &term) { return term.second == 0; });
+    llvm::sort(result.uniformTerms, [](const auto &left, const auto &right) {
+        return left.first.getAsOpaquePointer() < right.first.getAsOpaquePointer();
+    });
+}
+
+void scaleUniformTerms(GlobalIdAffineIndex &index, int64_t scale) {
+    for (auto &term : index.uniformTerms)
+        term.second *= scale;
+    llvm::erase_if(index.uniformTerms, [](const auto &term) { return term.second == 0; });
 }
 
 std::optional<GlobalIdAffineIndex> reconstructedGlobalInvocation(Value value) {
@@ -130,6 +188,8 @@ NormalizationResult normalize(Value value, DenseSet<Value> &visiting) {
         return normalize(transparent, visiting);
     if (std::optional<int64_t> constant = constantInteger(value))
         return {GlobalIdAffineIndex{{}, *constant}, false};
+    if (DenseSet<Value> uniformVisiting; isLaunchUniform(value, uniformVisiting))
+        return {uniformTerm(value, IndexOwnershipDomain::Invocation), false};
     if (auto reconstructed = reconstructedGlobalInvocation(value))
         return {*reconstructed, false};
     if (std::optional<BuiltinAxis> builtin = builtinAxis(value, "global_invocation_id")) {
@@ -138,18 +198,18 @@ NormalizationResult normalize(Value value, DenseSet<Value> &visiting) {
         result.scalarGlobalId = builtin->scalar;
         return {result, false};
     }
-    if (auto cast = value.getDefiningOp<arith::IndexCastOp>()) {
-        auto sourceType = dyn_cast<IntegerType>(cast.getIn().getType());
-        if (!isa<IndexType>(cast.getOut().getType()) || !sourceType || sourceType.getWidth() > 32)
-            return {{}, true};
-        return normalize(cast.getIn(), visiting);
-    }
-    if (auto cast = value.getDefiningOp<arith::IndexCastUIOp>()) {
-        auto sourceType = dyn_cast<IntegerType>(cast.getIn().getType());
-        if (!isa<IndexType>(cast.getOut().getType()) || !sourceType || sourceType.getWidth() > 32)
-            return {{}, true};
-        return normalize(cast.getIn(), visiting);
-    }
+    auto normalizeCast = [&](Value in, Type out) -> NormalizationResult {
+        auto sourceType = dyn_cast<IntegerType>(in.getType());
+        if (isa<IndexType>(out) && sourceType && sourceType.getWidth() <= 32)
+            return normalize(in, visiting);
+        // A narrowing cast of a term that is already unknown cannot lose a global-id digit.
+        NormalizationResult inner = normalize(in, visiting);
+        return inner.index || inner.invalidArithmetic ? NormalizationResult{{}, true} : NormalizationResult{};
+    };
+    if (auto cast = value.getDefiningOp<arith::IndexCastOp>())
+        return normalizeCast(cast.getIn(), cast.getOut().getType());
+    if (auto cast = value.getDefiningOp<arith::IndexCastUIOp>())
+        return normalizeCast(cast.getIn(), cast.getOut().getType());
     auto combine = [&](Value lhs, Value rhs, int64_t sign) -> NormalizationResult {
         NormalizationResult left = normalize(lhs, visiting);
         NormalizationResult right = normalize(rhs, visiting);
@@ -161,6 +221,7 @@ NormalizationResult normalize(Value value, DenseSet<Value> &visiting) {
         for (unsigned axis = 0; axis < result.coefficients.size(); ++axis)
             result.coefficients[axis] += sign * right.index->coefficients[axis];
         result.constant += sign * right.index->constant;
+        addUniformTerms(result, right.index->uniformTerms, sign);
         result.scalarGlobalId |= right.index->scalarGlobalId;
         return {result, false};
     };
@@ -183,13 +244,41 @@ NormalizationResult normalize(Value value, DenseSet<Value> &visiting) {
         for (int64_t &coefficient : result.index->coefficients)
             coefficient *= *scale;
         result.index->constant *= *scale;
+        scaleUniformTerms(*result.index, *scale);
         return result;
     }
-    if (value.getDefiningOp<arith::DivSIOp>() || value.getDefiningOp<arith::DivUIOp>() ||
-        value.getDefiningOp<arith::RemSIOp>() || value.getDefiningOp<arith::RemUIOp>() ||
-        value.getDefiningOp<arith::TruncIOp>())
+    if (value.getDefiningOp<arith::DivSIOp>() || value.getDefiningOp<arith::FloorDivSIOp>() ||
+        value.getDefiningOp<arith::DivUIOp>() || value.getDefiningOp<arith::RemSIOp>() ||
+        value.getDefiningOp<arith::RemUIOp>() || value.getDefiningOp<arith::TruncIOp>())
         return {{}, true};
     return {};
+}
+
+std::optional<unsigned> uniqueGlobalIdAxis(const GlobalIdAffineIndex &index);
+
+// `gid[a] // W_a` with the static workgroup extent `W_a` is exactly `workgroup_id[a]`, because
+// `gid[a] = workgroup_id[a] * W_a + local_id[a]` with `0 <= local_id[a] < W_a`.
+std::optional<unsigned> workgroupQuotientAxis(Value value) {
+    Value dividend;
+    Value divisor;
+    if (auto divide = value.getDefiningOp<arith::DivUIOp>())
+        std::tie(dividend, divisor) = std::pair(divide.getLhs(), divide.getRhs());
+    else if (auto divide = value.getDefiningOp<arith::FloorDivSIOp>())
+        std::tie(dividend, divisor) = std::pair(divide.getLhs(), divide.getRhs());
+    else if (auto divide = value.getDefiningOp<arith::DivSIOp>())
+        std::tie(dividend, divisor) = std::pair(divide.getLhs(), divide.getRhs());
+    else
+        return std::nullopt;
+    std::optional<int64_t> extent = constantInteger(divisor);
+    std::optional<GlobalIdAffineIndex> lane = normalizeGlobalIdAffineIndex(dividend);
+    if (!extent || !lane || lane->scalarGlobalId || lane->constant || !lane->uniformTerms.empty())
+        return std::nullopt;
+    std::optional<unsigned> axis = uniqueGlobalIdAxis(*lane);
+    func::FuncOp function = enclosingFunction(value);
+    auto workgroup = function ? function->getAttrOfType<DenseI32ArrayAttr>(kWorkgroupSizeAttrName) : nullptr;
+    if (!axis || lane->coefficients[*axis] != 1 || !workgroup || workgroup.size() != 3 || *extent != workgroup[*axis])
+        return std::nullopt;
+    return axis;
 }
 
 std::optional<unsigned> uniqueGlobalIdAxis(const GlobalIdAffineIndex &index) {
@@ -216,10 +305,18 @@ NormalizationResult normalizeWorkgroup(Value value, DenseSet<Value> &visiting) {
         result.domain = IndexOwnershipDomain::Workgroup;
         return {result, false};
     }
+    if (DenseSet<Value> uniformVisiting; isLaunchUniform(value, uniformVisiting))
+        return {uniformTerm(value, IndexOwnershipDomain::Workgroup), false};
     if (std::optional<BuiltinAxis> builtin = builtinAxis(value, "workgroup_id")) {
         GlobalIdAffineIndex result;
         result.coefficients[builtin->axis] = 1;
         result.scalarGlobalId = builtin->scalar;
+        result.domain = IndexOwnershipDomain::Workgroup;
+        return {result, false};
+    }
+    if (std::optional<unsigned> axis = workgroupQuotientAxis(value)) {
+        GlobalIdAffineIndex result;
+        result.coefficients[*axis] = 1;
         result.domain = IndexOwnershipDomain::Workgroup;
         return {result, false};
     }
@@ -234,6 +331,7 @@ NormalizationResult normalizeWorkgroup(Value value, DenseSet<Value> &visiting) {
         for (unsigned axis = 0; axis < result.coefficients.size(); ++axis)
             result.coefficients[axis] += sign * right.index->coefficients[axis];
         result.constant += sign * right.index->constant;
+        addUniformTerms(result, right.index->uniformTerms, sign);
         result.scalarGlobalId |= right.index->scalarGlobalId;
         return {result, false};
     };
@@ -260,11 +358,12 @@ NormalizationResult normalizeWorkgroup(Value value, DenseSet<Value> &visiting) {
         for (int64_t &coefficient : result.index->coefficients)
             coefficient *= *scale;
         result.index->constant *= *scale;
+        scaleUniformTerms(*result.index, *scale);
         return result;
     }
-    if (value.getDefiningOp<arith::DivSIOp>() || value.getDefiningOp<arith::DivUIOp>() ||
-        value.getDefiningOp<arith::RemSIOp>() || value.getDefiningOp<arith::RemUIOp>() ||
-        value.getDefiningOp<arith::TruncIOp>())
+    if (value.getDefiningOp<arith::DivSIOp>() || value.getDefiningOp<arith::FloorDivSIOp>() ||
+        value.getDefiningOp<arith::DivUIOp>() || value.getDefiningOp<arith::RemSIOp>() ||
+        value.getDefiningOp<arith::RemUIOp>() || value.getDefiningOp<arith::TruncIOp>())
         return {{}, true};
     return {};
 }
@@ -275,22 +374,17 @@ std::optional<ConditionalIndexProof> proveWorkgroupOwnedIndex(ValueRange indices
         return std::nullopt;
     GlobalIdAffineIndexTuple tuple;
     DenseSet<unsigned> axes;
-    bool sawUnknownSuffix = false;
     for (auto [dimension, value] : llvm::enumerate(indices)) {
         DenseSet<Value> visiting;
         NormalizationResult normalized = normalizeWorkgroup(value, visiting);
         if (normalized.invalidArithmetic)
             return std::nullopt;
-        if (!normalized.index) {
-            sawUnknownSuffix = true;
+        if (!normalized.index)
             continue;
-        }
         std::optional<unsigned> axis = uniqueGlobalIdAxis(*normalized.index);
-        if (!axis) {
-            sawUnknownSuffix = true;
+        if (!axis)
             continue;
-        }
-        if (sawUnknownSuffix || !axes.insert(*axis).second)
+        if (!axes.insert(*axis).second)
             return std::nullopt;
         normalized.index->dimension = dimension;
         tuple.push_back(*normalized.index);
@@ -597,23 +691,18 @@ std::optional<ConditionalIndexProof> proveAffineInvocationOwnedIndex(ValueRange 
         return std::nullopt;
     GlobalIdAffineIndexTuple tuple;
     DenseSet<unsigned> axes;
-    bool sawUnknownSuffix = false;
     func::FuncOp function = enclosingFunction(indices.front());
     for (auto [dimension, value] : llvm::enumerate(indices)) {
         DenseSet<Value> visiting;
         NormalizationResult normalized = normalize(value, visiting);
         if (normalized.invalidArithmetic)
             return std::nullopt;
-        if (!normalized.index) {
-            sawUnknownSuffix = true;
+        if (!normalized.index)
             continue;
-        }
         std::optional<unsigned> axis = uniqueGlobalIdAxis(*normalized.index);
-        if (!axis) {
-            sawUnknownSuffix = true;
+        if (!axis)
             continue;
-        }
-        if (sawUnknownSuffix || !axes.insert(*axis).second)
+        if (!axes.insert(*axis).second)
             return std::nullopt;
         normalized.index->dimension = dimension;
         if (normalized.index->scalarGlobalId)
@@ -736,8 +825,8 @@ std::optional<ConditionalIndexProof> proveMixedRadixInvocationOwnedIndex(ValueRa
 } // namespace
 
 bool GlobalIdAffineIndex::operator==(const GlobalIdAffineIndex &other) const {
-    return coefficients == other.coefficients && constant == other.constant && dimension == other.dimension &&
-           scalarGlobalId == other.scalarGlobalId && domain == other.domain;
+    return coefficients == other.coefficients && constant == other.constant && uniformTerms == other.uniformTerms &&
+           dimension == other.dimension && scalarGlobalId == other.scalarGlobalId && domain == other.domain;
 }
 
 bool MixedRadixExtent::operator==(const MixedRadixExtent &other) const {
@@ -795,6 +884,97 @@ std::optional<ConditionalIndexProof> proveInvocationOwnedIndex(ValueRange indice
     if (auto workgroupRadix = proveWorkgroupRadixInvocationOwnedIndex(indices))
         return workgroupRadix;
     return proveMixedRadixInvocationOwnedIndex(indices);
+}
+
+namespace {
+
+Value strippedIntegerCasts(Value value) {
+    for (;;) {
+        value = transparentIntegerValue(value);
+        if (auto cast = value.getDefiningOp<arith::IndexCastOp>())
+            value = cast.getIn();
+        else if (auto cast = value.getDefiningOp<arith::IndexCastUIOp>())
+            value = cast.getIn();
+        else
+            return value;
+    }
+}
+
+bool isLocalInvocation(Value value, unsigned axis) {
+    std::optional<BuiltinAxis> local = builtinAxis(value, "local_invocation_id");
+    return local && !local->scalar && local->axis == axis;
+}
+
+// `value` is `local_invocation_id[axis] + extent * t` for some iteration count `t`: the local id itself, or the
+// counter of a loop that starts at it and steps by the workgroup's extent on that axis.
+bool isLaneStridedTerm(Value value, unsigned axis, int64_t extent) {
+    value = strippedIntegerCasts(value);
+    if (isLocalInvocation(value, axis))
+        return true;
+    auto argument = dyn_cast<BlockArgument>(value);
+    if (!argument)
+        return false;
+    Operation *parent = argument.getOwner()->getParentOp();
+    if (auto forOp = dyn_cast_or_null<scf::ForOp>(parent)) {
+        std::optional<int64_t> step = constantInteger(forOp.getStep());
+        return argument == forOp.getInductionVar() && step && *step == extent &&
+               isLocalInvocation(strippedIntegerCasts(forOp.getLowerBound()), axis);
+    }
+    auto whileOp = dyn_cast_or_null<scf::WhileOp>(parent);
+    if (!whileOp || !whileOp.getBefore().hasOneBlock() || !whileOp.getAfter().hasOneBlock())
+        return false;
+    auto condition = cast<scf::ConditionOp>(whileOp.getBefore().front().getTerminator());
+    auto yield = cast<scf::YieldOp>(whileOp.getAfter().front().getTerminator());
+    Block &afterBlock = whileOp.getAfter().front();
+    BlockArgument before = argument;
+    if (argument.getOwner() == &afterBlock) {
+        before = dyn_cast<BlockArgument>(strippedIntegerCasts(condition.getArgs()[argument.getArgNumber()]));
+        if (!before || before.getOwner() != &whileOp.getBefore().front())
+            return false;
+    }
+    // The counter as the body sees it: the before argument, or an after argument the condition forwards it to.
+    auto isCounter = [&](Value value) {
+        value = strippedIntegerCasts(value);
+        if (value == before)
+            return true;
+        auto forwarded = dyn_cast<BlockArgument>(value);
+        return forwarded && forwarded.getOwner() == &afterBlock &&
+               strippedIntegerCasts(condition.getArgs()[forwarded.getArgNumber()]) == before;
+    };
+    const unsigned position = before.getArgNumber();
+    if (!isLocalInvocation(strippedIntegerCasts(whileOp.getInits()[position]), axis))
+        return false;
+    auto add = strippedIntegerCasts(yield.getOperand(position)).getDefiningOp<arith::AddIOp>();
+    if (!add)
+        return false;
+    const std::optional<int64_t> rightStep = constantInteger(add.getRhs());
+    const std::optional<int64_t> leftStep = constantInteger(add.getLhs());
+    return (rightStep && *rightStep == extent && isCounter(add.getLhs())) ||
+           (leftStep && *leftStep == extent && isCounter(add.getRhs()));
+}
+
+} // namespace
+
+std::optional<ConditionalIndexProof> proveLaneStridedWorkgroupOwnedIndex(Operation *operation, ValueRange indices) {
+    // specs/compiler/invocation_index_ownership.md §5.1
+    func::FuncOp function = operation ? operation->getParentOfType<func::FuncOp>() : func::FuncOp();
+    auto workgroup = function ? function->getAttrOfType<DenseI32ArrayAttr>(kWorkgroupSizeAttrName) : nullptr;
+    if (!workgroup || workgroup.size() != 3)
+        return std::nullopt;
+    std::optional<unsigned> laneAxis;
+    for (auto [axis, extent] : llvm::enumerate(workgroup.asArrayRef())) {
+        if (extent <= 1)
+            continue;
+        if (laneAxis)
+            return std::nullopt;
+        laneAxis = static_cast<unsigned>(axis);
+    }
+    if (!laneAxis)
+        return std::nullopt;
+    const int64_t extent = workgroup[*laneAxis];
+    if (!llvm::any_of(indices, [&](Value index) { return isLaneStridedTerm(index, *laneAxis, extent); }))
+        return std::nullopt;
+    return proveWorkgroupOwnedIndex(indices);
 }
 
 std::optional<ConditionalIndexProof> proveLeaderGuardedWorkgroupOwnedIndex(Operation *operation, ValueRange indices) {

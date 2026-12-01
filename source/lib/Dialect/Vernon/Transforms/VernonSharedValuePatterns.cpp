@@ -1,5 +1,6 @@
 #include "mlir/Dialect/Vernon/Transforms/VernonSharedValuePatterns.h"
 
+#include "VernonTensorElementAccess.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/SCF/Transforms/Patterns.h"
@@ -7,6 +8,7 @@
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/Dialect/Vernon/IR/Vernon.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonTensorShapeSemantics.h"
+#include "mlir/IR/TypeUtilities.h"
 #include "mlir/Transforms/DialectConversion.h"
 
 namespace mlir::vernon {
@@ -84,14 +86,7 @@ struct ExtractPattern final : OpConversionPattern<tensor::ExtractOp> {
             adaptor.getIndices().size() != static_cast<size_t>(sourceType.getRank()))
             return failure();
 
-        Location location = op.getLoc();
-        Value linear = adaptor.getIndices().front();
-        for (auto [dimension, index] :
-             llvm::zip_equal(sourceType.getShape().drop_front(), adaptor.getIndices().drop_front())) {
-            Value extent = arith::ConstantIndexOp::create(rewriter, location, dimension);
-            linear = arith::MulIOp::create(rewriter, location, linear, extent);
-            linear = arith::AddIOp::create(rewriter, location, linear, index);
-        }
+        Value linear = linearTensorIndex(op.getLoc(), sourceType.getShape(), adaptor.getIndices(), rewriter);
         rewriter.replaceOpWithNewOp<vector::ExtractOp>(op, adaptor.getTensor(), OpFoldResult(linear));
         return success();
     }
@@ -105,20 +100,7 @@ template <typename Op> struct ElementwisePattern final : OpConversionPattern<Op>
         Type resultType = this->getTypeConverter()->convertType(op.getResult().getType());
         if (!resultType || resultType == op.getResult().getType())
             return failure();
-        rewriter.replaceOpWithNewOp<Op>(op, resultType, adaptor.getOperands()[0], adaptor.getOperands()[1]);
-        return success();
-    }
-};
-
-template <typename Op> struct UnaryElementwisePattern final : OpConversionPattern<Op> {
-    using OpConversionPattern<Op>::OpConversionPattern;
-    using OpAdaptor = typename Op::Adaptor;
-
-    LogicalResult matchAndRewrite(Op op, OpAdaptor adaptor, ConversionPatternRewriter &rewriter) const override {
-        Type resultType = this->getTypeConverter()->convertType(op.getResult().getType());
-        if (!resultType || resultType == op.getResult().getType())
-            return failure();
-        rewriter.replaceOpWithNewOp<Op>(op, resultType, adaptor.getOperands().front());
+        rewriter.replaceOpWithNewOp<Op>(op, TypeRange{resultType}, adaptor.getOperands(), op->getAttrs());
         return success();
     }
 };
@@ -138,8 +120,28 @@ SmallVector<Value> flattenConstructOperands(Location location, ValueRange operan
     return elements;
 }
 
+bool hasFloatElements(Value value) { return isa<FloatType>(getElementTypeOrSelf(value.getType())); }
+
+Value createMultiply(Location location, Value lhs, Value rhs, ConversionPatternRewriter &rewriter) {
+    if (hasFloatElements(lhs))
+        return arith::MulFOp::create(rewriter, location, lhs, rhs);
+    return arith::MulIOp::create(rewriter, location, lhs, rhs);
+}
+
+Value createAdd(Location location, Value lhs, Value rhs, ConversionPatternRewriter &rewriter) {
+    if (hasFloatElements(lhs))
+        return arith::AddFOp::create(rewriter, location, lhs, rhs);
+    return arith::AddIOp::create(rewriter, location, lhs, rhs);
+}
+
+Value createSubtract(Location location, Value lhs, Value rhs, ConversionPatternRewriter &rewriter) {
+    if (hasFloatElements(lhs))
+        return arith::SubFOp::create(rewriter, location, lhs, rhs);
+    return arith::SubIOp::create(rewriter, location, lhs, rhs);
+}
+
 Value createDot(Location location, Value lhs, Value rhs, ConversionPatternRewriter &rewriter) {
-    Value product = arith::MulFOp::create(rewriter, location, lhs, rhs);
+    Value product = createMultiply(location, lhs, rhs, rewriter);
     return vector::ReductionOp::create(rewriter, location, vector::CombiningKind::ADD, product);
 }
 
@@ -204,7 +206,7 @@ struct IntrinsicPattern final : OpConversionPattern<IntrinsicOp> {
                     resultIndex = *mapped;
                 }
                 Value element = vector::ExtractOp::create(rewriter, location, adaptor.getOperands()[0], sourceIndex);
-                sums[resultIndex] = arith::AddFOp::create(rewriter, location, sums[resultIndex], element);
+                sums[resultIndex] = createAdd(location, sums[resultIndex], element, rewriter);
             }
             Type convertedResult = getTypeConverter()->convertType(op.getResult().getType());
             if (auto resultVector = dyn_cast_if_present<VectorType>(convertedResult))
@@ -244,13 +246,13 @@ struct IntrinsicPattern final : OpConversionPattern<IntrinsicOp> {
             constexpr int64_t rhsSecond[] = {1, 2, 0};
             SmallVector<Value> elements;
             for (int64_t index = 0; index < 3; ++index) {
-                Value first = arith::MulFOp::create(
-                    rewriter, location, vector::ExtractOp::create(rewriter, location, lhs, lhsFirst[index]),
-                    vector::ExtractOp::create(rewriter, location, rhs, rhsFirst[index]));
-                Value second = arith::MulFOp::create(
-                    rewriter, location, vector::ExtractOp::create(rewriter, location, lhs, lhsSecond[index]),
-                    vector::ExtractOp::create(rewriter, location, rhs, rhsSecond[index]));
-                elements.push_back(arith::SubFOp::create(rewriter, location, first, second));
+                Value first =
+                    createMultiply(location, vector::ExtractOp::create(rewriter, location, lhs, lhsFirst[index]),
+                                   vector::ExtractOp::create(rewriter, location, rhs, rhsFirst[index]), rewriter);
+                Value second =
+                    createMultiply(location, vector::ExtractOp::create(rewriter, location, lhs, lhsSecond[index]),
+                                   vector::ExtractOp::create(rewriter, location, rhs, rhsSecond[index]), rewriter);
+                elements.push_back(createSubtract(location, first, second, rewriter));
             }
             rewriter.replaceOpWithNewOp<vector::FromElementsOp>(op, vectorType, elements);
             return success();
@@ -282,11 +284,9 @@ struct IntrinsicPattern final : OpConversionPattern<IntrinsicOp> {
             if (failed(plan) || failed(resultCount))
                 return rewriter.notifyMatchFailure(op, "invalid matmul shape");
             Type elementType = leftType.getElementType();
-            if (!isa<FloatType>(elementType))
-                return rewriter.notifyMatchFailure(op, "matmul currently requires floating-point elements");
             SmallVector<Value> elements;
             for (int64_t resultIndex = 0; resultIndex < *resultCount; ++resultIndex) {
-                Value sum = arith::ConstantOp::create(rewriter, location, rewriter.getFloatAttr(elementType, 0.0));
+                Value sum = arith::ConstantOp::create(rewriter, location, rewriter.getZeroAttr(elementType));
                 for (int64_t reduction = 0; reduction < plan->reduction; ++reduction) {
                     FailureOr<int64_t> leftIndex = getStaticMatmulLeftLinearIndex(*plan, resultIndex, reduction);
                     FailureOr<int64_t> rightIndex = getStaticMatmulRightLinearIndex(*plan, resultIndex, reduction);
@@ -294,8 +294,7 @@ struct IntrinsicPattern final : OpConversionPattern<IntrinsicOp> {
                         return rewriter.notifyMatchFailure(op, "invalid matmul index plan");
                     Value lhs = vector::ExtractOp::create(rewriter, location, adaptor.getOperands()[0], *leftIndex);
                     Value rhs = vector::ExtractOp::create(rewriter, location, adaptor.getOperands()[1], *rightIndex);
-                    Value product = arith::MulFOp::create(rewriter, location, lhs, rhs);
-                    sum = arith::AddFOp::create(rewriter, location, sum, product);
+                    sum = createAdd(location, sum, createMultiply(location, lhs, rhs, rewriter), rewriter);
                 }
                 elements.push_back(sum);
             }
@@ -308,19 +307,23 @@ struct IntrinsicPattern final : OpConversionPattern<IntrinsicOp> {
             return success();
         }
         if (name == "min" || name == "max" || name == "pow" || name == "clamp") {
+            // min(a, b) is a < b ? a : b and max(a, b) is a > b ? a : b, as compiled host code computes them: a
+            // NaN or an equal operand selects b. x86 minsd/maxsd implement exactly this, while arith.minimumf
+            // needs NaN and signed-zero fixups around them.
+            auto pick = [&](arith::CmpFPredicate predicate, Value lhs, Value rhs) -> Value {
+                Value picked = arith::CmpFOp::create(rewriter, location, predicate, lhs, rhs);
+                return arith::SelectOp::create(rewriter, location, picked, lhs, rhs);
+            };
             Value result;
             if (name == "min")
-                result =
-                    arith::MinimumFOp::create(rewriter, location, adaptor.getOperands()[0], adaptor.getOperands()[1]);
+                result = pick(arith::CmpFPredicate::OLT, adaptor.getOperands()[0], adaptor.getOperands()[1]);
             else if (name == "max")
-                result =
-                    arith::MaximumFOp::create(rewriter, location, adaptor.getOperands()[0], adaptor.getOperands()[1]);
+                result = pick(arith::CmpFPredicate::OGT, adaptor.getOperands()[0], adaptor.getOperands()[1]);
             else if (name == "pow")
                 result = math::PowFOp::create(rewriter, location, adaptor.getOperands()[0], adaptor.getOperands()[1]);
             else {
-                Value maximum =
-                    arith::MaximumFOp::create(rewriter, location, adaptor.getOperands()[0], adaptor.getOperands()[1]);
-                result = arith::MinimumFOp::create(rewriter, location, maximum, adaptor.getOperands()[2]);
+                Value maximum = pick(arith::CmpFPredicate::OGT, adaptor.getOperands()[0], adaptor.getOperands()[1]);
+                result = pick(arith::CmpFPredicate::OLT, maximum, adaptor.getOperands()[2]);
             }
             rewriter.replaceOp(op, result);
             return success();
@@ -368,12 +371,9 @@ void addVernonSharedValueTypeConversions(TypeConverter &converter, std::optional
 
 void populateVernonSharedValuePatterns(TypeConverter &converter, RewritePatternSet &patterns) {
     MLIRContext *context = patterns.getContext();
-    patterns
-        .add<ConstantPattern, FromElementsPattern, SplatPattern, ExtractPattern, IntrinsicPattern, SwizzlePattern,
-             ElementwisePattern<arith::AddFOp>, ElementwisePattern<arith::SubFOp>, ElementwisePattern<arith::MulFOp>,
-             ElementwisePattern<arith::DivFOp>, ElementwisePattern<arith::AddIOp>, ElementwisePattern<arith::SubIOp>,
-             ElementwisePattern<arith::MulIOp>, UnaryElementwisePattern<arith::ExtFOp>,
-             UnaryElementwisePattern<arith::TruncFOp>>(converter, context);
+    patterns.add<ConstantPattern, FromElementsPattern, SplatPattern, ExtractPattern, IntrinsicPattern, SwizzlePattern>(
+        converter, context);
+    addVernonElementwisePatterns<ElementwisePattern>(patterns, converter, context);
 }
 
 void populateVernonSharedValueStructuralTypeConversions(TypeConverter &converter, RewritePatternSet &patterns,

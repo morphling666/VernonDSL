@@ -8,11 +8,10 @@
 #define VERNON_CPU_WORKGROUP_ADDRESS_SYMBOL "vernonCpuWorkgroupAddress"
 #define VERNON_CPU_LANE_ADDRESS_SYMBOL "vernonCpuLaneAddress"
 #define VERNON_CPU_WORKGROUP_BARRIER_SYMBOL "vernonCpuWorkgroupBarrier"
-#define VERNON_CPU_WORKGROUP_IS_LEADER_SYMBOL "vernonCpuWorkgroupIsLeader"
+#define VERNON_CPU_WORKGROUP_LANE_SYMBOL "vernonCpuWorkgroupLane"
 #define VERNON_CPU_RANGE_ARGUMENTS_SIZE SIZE_MAX
 #define VERNON_CPU_RANGE_COMPLETE 0
 #define VERNON_CPU_RANGE_YIELDED 1
-#define VERNON_CPU_LANE_COROUTINE_HANDLE_SITE UINT64_C(0xfffffffffffffffe)
 #define VERNON_CPU_LANE_COROUTINE_FRAME_SITE UINT64_C(0xfffffffffffffffd)
 
 #if defined(_WIN32) && defined(VERNON_CPU_WORKGROUP_ABI_BUILD)
@@ -52,6 +51,12 @@ typedef struct VernonCpuRange {
     const void *const *lane_arguments;
     void *const *lane_results;
     size_t lane_table_count;
+    /*
+     * One slot per workgroup-linear lane for a barrier entry's suspended
+     * coroutine, null before the lane's first phase. The scheduler owns it and
+     * zeroes it for every workgroup; entries without barriers ignore it.
+     */
+    void **lane_coroutines;
 } VernonCpuRange;
 
 #ifdef __cplusplus
@@ -63,7 +68,8 @@ VERNON_CPU_WORKGROUP_CAPI uint64_t vernonCpuWorkgroupAddress(uint64_t site, uint
 VERNON_CPU_WORKGROUP_CAPI uint64_t vernonCpuLaneAddress(uint64_t site, uint64_t size, uint64_t alignment,
                                                         uint64_t offset);
 VERNON_CPU_WORKGROUP_CAPI void vernonCpuWorkgroupBarrier(uint64_t site);
-VERNON_CPU_WORKGROUP_CAPI bool vernonCpuWorkgroupIsLeader(void);
+/* The workgroup-linear index of the lane that calls it. */
+VERNON_CPU_WORKGROUP_CAPI uint64_t vernonCpuWorkgroupLane(void);
 
 #ifdef __cplusplus
 }

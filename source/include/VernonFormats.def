@@ -1,0 +1,276 @@
+/* The image format table. Every per-format fact the HAL, Runtime, compiler and Python package use is a column
+ * here; tools/generate_formats.py writes python/vernon_dsl/_formats.py from it and a test fails when that file
+ * is stale.
+ *
+ * Define VERNON_FORMAT before including this file; it is undefined at the end.
+ *
+ * VERNON_FORMAT(name, NAME, texture, component_class, pixel_bytes, data_format, data_type, baseline,
+ *               gl_internal_format, gl_format, gl_type, vulkan, dxgi, metal, spirv_storage, block_width,
+ *               block_height)
+ *
+ *   name, NAME          Canonical manifest/Python name and the enumerator suffix of VernonTextureFormat.
+ *   texture             Fixed ABI value of VERNON_TEXTURE_<NAME>.
+ *   component_class     "float", "unorm", "snorm", "uint" or "sint"; the shader-visible result class.
+ *   pixel_bytes         Bytes per texel, or per block of a compressed format; depth-stencil uploads use the packed
+ *                       8-byte layout.
+ *   data_format,        VERNON_HAL_IMAGE_DATA_<data_format> and VERNON_HAL_IMAGE_DATA_<data_type> of a whole-texel
+ *   data_type           transfer. data_format DEPTH or DEPTH_STENCIL gives the depth and stencil aspects; any
+ *                       other gives the color aspect, and of a compressed format the components it decodes to.
+ *                       data_type BLOCK marks a compressed format, whose host data is its blocks.
+ *   baseline            Space-separated capabilities the format class allows: renderable, blendable, filterable,
+ *                       storage, resolvable, multisample and copyable. Devices only narrow this set.
+ *   gl_*                OpenGL internal format, and the format and type of a whole-texel transfer; that pair also
+ *                       allocates the image. A compressed format has no transfer pair, so both are 0.
+ *   vulkan, dxgi, metal Native formats; VK_FORMAT_UNDEFINED, DXGI_FORMAT_UNKNOWN and MTLPixelFormatInvalid mark a
+ *                       format the backend cannot create.
+ *   spirv_storage       spirv::ImageFormat of a storage image; Unknown exactly when baseline lacks storage.
+ *   block_width,        Texels per block; 1 by 1 exactly when data_type is not BLOCK.
+ *   block_height
+ *
+ * Rows are only appended: texture values are ABI. */
+
+VERNON_FORMAT(r8_unorm, R8_UNORM, 4, "unorm", 1, RED, UINT8,
+              "renderable blendable filterable storage resolvable multisample copyable", 0x8229, 0x1903, 0x1401,
+              VK_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UNORM, MTLPixelFormatR8Unorm, R8, 1, 1)
+VERNON_FORMAT(rg8_unorm, RG8_UNORM, 7, "unorm", 2, RG, UINT8,
+              "renderable blendable filterable storage resolvable multisample copyable", 0x822B, 0x8227, 0x1401,
+              VK_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8_UNORM, MTLPixelFormatRG8Unorm, Rg8, 1, 1)
+VERNON_FORMAT(rgba8_unorm, RGBA8_UNORM, 0, "unorm", 4, RGBA, UINT8,
+              "renderable blendable filterable storage resolvable multisample copyable", 0x8058, 0x1908, 0x1401,
+              VK_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, MTLPixelFormatRGBA8Unorm, Rgba8, 1, 1)
+VERNON_FORMAT(rgba8_srgb, RGBA8_SRGB, 1, "unorm", 4, RGBA, UINT8,
+              "renderable blendable filterable resolvable multisample copyable", 0x8C43, 0x1908, 0x1401,
+              VK_FORMAT_R8G8B8A8_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, MTLPixelFormatRGBA8Unorm_sRGB, Unknown, 1, 1)
+VERNON_FORMAT(r16_float, R16_FLOAT, 5, "float", 2, RED, FLOAT16,
+              "renderable blendable filterable storage resolvable multisample copyable", 0x822D, 0x1903, 0x140B,
+              VK_FORMAT_R16_SFLOAT, DXGI_FORMAT_R16_FLOAT, MTLPixelFormatR16Float, R16f, 1, 1)
+VERNON_FORMAT(rgba16_float, RGBA16_FLOAT, 2, "float", 8, RGBA, FLOAT16,
+              "renderable blendable filterable storage resolvable multisample copyable", 0x881A, 0x1908, 0x140B,
+              VK_FORMAT_R16G16B16A16_SFLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, MTLPixelFormatRGBA16Float, Rgba16f, 1, 1)
+VERNON_FORMAT(r32_float, R32_FLOAT, 6, "float", 4, RED, FLOAT32,
+              "renderable blendable filterable storage resolvable multisample copyable", 0x822E, 0x1903, 0x1406,
+              VK_FORMAT_R32_SFLOAT, DXGI_FORMAT_R32_FLOAT, MTLPixelFormatR32Float, R32f, 1, 1)
+VERNON_FORMAT(rgba32_float, RGBA32_FLOAT, 3, "float", 16, RGBA, FLOAT32,
+              "renderable blendable filterable storage resolvable multisample copyable", 0x8814, 0x1908, 0x1406,
+              VK_FORMAT_R32G32B32A32_SFLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT, MTLPixelFormatRGBA32Float, Rgba32f, 1, 1)
+VERNON_FORMAT(d32_float, D32_FLOAT, 10, "float", 4, DEPTH, FLOAT32, "renderable filterable multisample copyable",
+              0x8CAC, 0x1902, 0x1406, VK_FORMAT_D32_SFLOAT, DXGI_FORMAT_D32_FLOAT, MTLPixelFormatDepth32Float,
+              Unknown, 1, 1)
+VERNON_FORMAT(rgb8_unorm, RGB8_UNORM, 8, "unorm", 3, RGB, UINT8, "filterable copyable", 0x8051, 0x1907, 0x1401,
+              VK_FORMAT_R8G8B8_UNORM, DXGI_FORMAT_UNKNOWN, MTLPixelFormatInvalid, Unknown, 1, 1)
+VERNON_FORMAT(rg32_float, RG32_FLOAT, 12, "float", 8, RG, FLOAT32,
+              "renderable blendable filterable storage resolvable multisample copyable", 0x8230, 0x8227, 0x1406,
+              VK_FORMAT_R32G32_SFLOAT, DXGI_FORMAT_R32G32_FLOAT, MTLPixelFormatRG32Float, Rg32f, 1, 1)
+VERNON_FORMAT(rgb32_float, RGB32_FLOAT, 13, "float", 12, RGB, FLOAT32, "filterable copyable", 0x8815, 0x1907,
+              0x1406, VK_FORMAT_R32G32B32_SFLOAT, DXGI_FORMAT_R32G32B32_FLOAT, MTLPixelFormatInvalid, Unknown, 1, 1)
+VERNON_FORMAT(r11g11b10_float, R11G11B10_FLOAT, 9, "float", 4, RGB, UINT32,
+              "renderable blendable filterable storage resolvable multisample copyable", 0x8C3A, 0x1907, 0x8C3B,
+              VK_FORMAT_B10G11R11_UFLOAT_PACK32, DXGI_FORMAT_R11G11B10_FLOAT, MTLPixelFormatRG11B10Float,
+              R11fG11fB10f, 1, 1)
+VERNON_FORMAT(d32_float_s8_uint, D32_FLOAT_S8_UINT, 11, "float", 8, DEPTH_STENCIL, FLOAT32,
+              "renderable filterable multisample copyable", 0x8CAD, 0x84F9, 0x8DAD, VK_FORMAT_D32_SFLOAT_S8_UINT,
+              DXGI_FORMAT_D32_FLOAT_S8X24_UINT, MTLPixelFormatDepth32Float_Stencil8, Unknown, 1, 1)
+VERNON_FORMAT(r32_uint, R32_UINT, 14, "uint", 4, RED, UINT32, "renderable storage multisample copyable", 0x8236,
+              0x8D94, 0x1405, VK_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT, MTLPixelFormatR32Uint, R32ui, 1, 1)
+VERNON_FORMAT(rg32_uint, RG32_UINT, 15, "uint", 8, RG, UINT32, "renderable storage multisample copyable", 0x823C,
+              0x8228, 0x1405, VK_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32_UINT, MTLPixelFormatRG32Uint, Rg32ui, 1, 1)
+VERNON_FORMAT(rg16_float, RG16_FLOAT, 16, "float", 4, RG, FLOAT16,
+              "renderable blendable filterable storage resolvable multisample copyable", 0x822F, 0x8227, 0x140B,
+              VK_FORMAT_R16G16_SFLOAT, DXGI_FORMAT_R16G16_FLOAT, MTLPixelFormatRG16Float, Rg16f, 1, 1)
+VERNON_FORMAT(r8_uint, R8_UINT, 17, "uint", 1, RED, UINT8, "renderable storage multisample copyable", 0x8232, 0x8D94,
+              0x1401, VK_FORMAT_R8_UINT, DXGI_FORMAT_R8_UINT, MTLPixelFormatR8Uint, R8ui, 1, 1)
+VERNON_FORMAT(r8_sint, R8_SINT, 18, "sint", 1, RED, INT8, "renderable storage multisample copyable", 0x8231, 0x8D94,
+              0x1400, VK_FORMAT_R8_SINT, DXGI_FORMAT_R8_SINT, MTLPixelFormatR8Sint, R8i, 1, 1)
+VERNON_FORMAT(rg8_uint, RG8_UINT, 19, "uint", 2, RG, UINT8, "renderable storage multisample copyable", 0x8238, 0x8228,
+              0x1401, VK_FORMAT_R8G8_UINT, DXGI_FORMAT_R8G8_UINT, MTLPixelFormatRG8Uint, Rg8ui, 1, 1)
+VERNON_FORMAT(rg8_sint, RG8_SINT, 20, "sint", 2, RG, INT8, "renderable storage multisample copyable", 0x8237, 0x8228,
+              0x1400, VK_FORMAT_R8G8_SINT, DXGI_FORMAT_R8G8_SINT, MTLPixelFormatRG8Sint, Rg8i, 1, 1)
+VERNON_FORMAT(rgba8_uint, RGBA8_UINT, 21, "uint", 4, RGBA, UINT8, "renderable storage multisample copyable", 0x8D7C,
+              0x8D99, 0x1401, VK_FORMAT_R8G8B8A8_UINT, DXGI_FORMAT_R8G8B8A8_UINT, MTLPixelFormatRGBA8Uint, Rgba8ui, 1,
+              1)
+VERNON_FORMAT(rgba8_sint, RGBA8_SINT, 22, "sint", 4, RGBA, INT8, "renderable storage multisample copyable", 0x8D8E,
+              0x8D99, 0x1400, VK_FORMAT_R8G8B8A8_SINT, DXGI_FORMAT_R8G8B8A8_SINT, MTLPixelFormatRGBA8Sint, Rgba8i, 1,
+              1)
+VERNON_FORMAT(r16_uint, R16_UINT, 23, "uint", 2, RED, UINT16, "renderable storage multisample copyable", 0x8234,
+              0x8D94, 0x1403, VK_FORMAT_R16_UINT, DXGI_FORMAT_R16_UINT, MTLPixelFormatR16Uint, R16ui, 1, 1)
+VERNON_FORMAT(r16_sint, R16_SINT, 24, "sint", 2, RED, INT16, "renderable storage multisample copyable", 0x8233,
+              0x8D94, 0x1402, VK_FORMAT_R16_SINT, DXGI_FORMAT_R16_SINT, MTLPixelFormatR16Sint, R16i, 1, 1)
+VERNON_FORMAT(rg16_uint, RG16_UINT, 25, "uint", 4, RG, UINT16, "renderable storage multisample copyable", 0x823A,
+              0x8228, 0x1403, VK_FORMAT_R16G16_UINT, DXGI_FORMAT_R16G16_UINT, MTLPixelFormatRG16Uint, Rg16ui, 1, 1)
+VERNON_FORMAT(rg16_sint, RG16_SINT, 26, "sint", 4, RG, INT16, "renderable storage multisample copyable", 0x8239,
+              0x8228, 0x1402, VK_FORMAT_R16G16_SINT, DXGI_FORMAT_R16G16_SINT, MTLPixelFormatRG16Sint, Rg16i, 1, 1)
+VERNON_FORMAT(rgba16_uint, RGBA16_UINT, 27, "uint", 8, RGBA, UINT16, "renderable storage multisample copyable", 0x8D76,
+              0x8D99, 0x1403, VK_FORMAT_R16G16B16A16_UINT, DXGI_FORMAT_R16G16B16A16_UINT, MTLPixelFormatRGBA16Uint,
+              Rgba16ui, 1, 1)
+VERNON_FORMAT(rgba16_sint, RGBA16_SINT, 28, "sint", 8, RGBA, INT16, "renderable storage multisample copyable", 0x8D88,
+              0x8D99, 0x1402, VK_FORMAT_R16G16B16A16_SINT, DXGI_FORMAT_R16G16B16A16_SINT, MTLPixelFormatRGBA16Sint,
+              Rgba16i, 1, 1)
+VERNON_FORMAT(r32_sint, R32_SINT, 29, "sint", 4, RED, INT32, "renderable storage multisample copyable", 0x8235,
+              0x8D94, 0x1404, VK_FORMAT_R32_SINT, DXGI_FORMAT_R32_SINT, MTLPixelFormatR32Sint, R32i, 1, 1)
+VERNON_FORMAT(rg32_sint, RG32_SINT, 30, "sint", 8, RG, INT32, "renderable storage multisample copyable", 0x823B,
+              0x8228, 0x1404, VK_FORMAT_R32G32_SINT, DXGI_FORMAT_R32G32_SINT, MTLPixelFormatRG32Sint, Rg32i, 1, 1)
+VERNON_FORMAT(rgba32_uint, RGBA32_UINT, 31, "uint", 16, RGBA, UINT32, "renderable storage multisample copyable",
+              0x8D70, 0x8D99, 0x1405, VK_FORMAT_R32G32B32A32_UINT, DXGI_FORMAT_R32G32B32A32_UINT,
+              MTLPixelFormatRGBA32Uint, Rgba32ui, 1, 1)
+VERNON_FORMAT(rgba32_sint, RGBA32_SINT, 32, "sint", 16, RGBA, INT32, "renderable storage multisample copyable",
+              0x8D82, 0x8D99, 0x1404, VK_FORMAT_R32G32B32A32_SINT, DXGI_FORMAT_R32G32B32A32_SINT,
+              MTLPixelFormatRGBA32Sint, Rgba32i, 1, 1)
+VERNON_FORMAT(r8_snorm, R8_SNORM, 33, "snorm", 1, RED, INT8,
+              "renderable blendable filterable storage resolvable multisample copyable", 0x8F94, 0x1903, 0x1400,
+              VK_FORMAT_R8_SNORM, DXGI_FORMAT_R8_SNORM, MTLPixelFormatR8Snorm, R8Snorm, 1, 1)
+VERNON_FORMAT(rg8_snorm, RG8_SNORM, 34, "snorm", 2, RG, INT8,
+              "renderable blendable filterable storage resolvable multisample copyable", 0x8F95, 0x8227, 0x1400,
+              VK_FORMAT_R8G8_SNORM, DXGI_FORMAT_R8G8_SNORM, MTLPixelFormatRG8Snorm, Rg8Snorm, 1, 1)
+VERNON_FORMAT(rgba8_snorm, RGBA8_SNORM, 35, "snorm", 4, RGBA, INT8,
+              "renderable blendable filterable storage resolvable multisample copyable", 0x8F97, 0x1908, 0x1400,
+              VK_FORMAT_R8G8B8A8_SNORM, DXGI_FORMAT_R8G8B8A8_SNORM, MTLPixelFormatRGBA8Snorm, Rgba8Snorm, 1, 1)
+VERNON_FORMAT(r16_unorm, R16_UNORM, 36, "unorm", 2, RED, UINT16,
+              "renderable blendable filterable storage resolvable multisample copyable", 0x822A, 0x1903, 0x1403,
+              VK_FORMAT_R16_UNORM, DXGI_FORMAT_R16_UNORM, MTLPixelFormatR16Unorm, R16, 1, 1)
+VERNON_FORMAT(rg16_unorm, RG16_UNORM, 37, "unorm", 4, RG, UINT16,
+              "renderable blendable filterable storage resolvable multisample copyable", 0x822C, 0x8227, 0x1403,
+              VK_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16G16_UNORM, MTLPixelFormatRG16Unorm, Rg16, 1, 1)
+VERNON_FORMAT(rgba16_unorm, RGBA16_UNORM, 38, "unorm", 8, RGBA, UINT16,
+              "renderable blendable filterable storage resolvable multisample copyable", 0x805B, 0x1908, 0x1403,
+              VK_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R16G16B16A16_UNORM, MTLPixelFormatRGBA16Unorm, Rgba16, 1, 1)
+VERNON_FORMAT(r16_snorm, R16_SNORM, 39, "snorm", 2, RED, INT16,
+              "renderable blendable filterable storage resolvable multisample copyable", 0x8F98, 0x1903, 0x1402,
+              VK_FORMAT_R16_SNORM, DXGI_FORMAT_R16_SNORM, MTLPixelFormatR16Snorm, R16Snorm, 1, 1)
+VERNON_FORMAT(rg16_snorm, RG16_SNORM, 40, "snorm", 4, RG, INT16,
+              "renderable blendable filterable storage resolvable multisample copyable", 0x8F99, 0x8227, 0x1402,
+              VK_FORMAT_R16G16_SNORM, DXGI_FORMAT_R16G16_SNORM, MTLPixelFormatRG16Snorm, Rg16Snorm, 1, 1)
+VERNON_FORMAT(rgba16_snorm, RGBA16_SNORM, 41, "snorm", 8, RGBA, INT16,
+              "renderable blendable filterable storage resolvable multisample copyable", 0x8F9B, 0x1908, 0x1402,
+              VK_FORMAT_R16G16B16A16_SNORM, DXGI_FORMAT_R16G16B16A16_SNORM, MTLPixelFormatRGBA16Snorm, Rgba16Snorm, 1,
+              1)
+VERNON_FORMAT(bgra8_unorm, BGRA8_UNORM, 42, "unorm", 4, BGRA, UINT8,
+              "renderable blendable filterable resolvable multisample copyable", 0x8058, 0x80E1, 0x1401,
+              VK_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, MTLPixelFormatBGRA8Unorm, Unknown, 1, 1)
+VERNON_FORMAT(bgra8_srgb, BGRA8_SRGB, 43, "unorm", 4, BGRA, UINT8,
+              "renderable blendable filterable resolvable multisample copyable", 0x8C43, 0x80E1, 0x1401,
+              VK_FORMAT_B8G8R8A8_SRGB, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, MTLPixelFormatBGRA8Unorm_sRGB, Unknown, 1, 1)
+VERNON_FORMAT(rgb10a2_unorm, RGB10A2_UNORM, 44, "unorm", 4, RGBA, UINT32,
+              "renderable blendable filterable storage resolvable multisample copyable", 0x8059, 0x1908, 0x8368,
+              VK_FORMAT_A2B10G10R10_UNORM_PACK32, DXGI_FORMAT_R10G10B10A2_UNORM, MTLPixelFormatRGB10A2Unorm, Rgb10A2,
+              1, 1)
+VERNON_FORMAT(rgb10a2_uint, RGB10A2_UINT, 45, "uint", 4, RGBA, UINT32, "renderable storage multisample copyable",
+              0x906F, 0x8D99, 0x8368, VK_FORMAT_A2B10G10R10_UINT_PACK32, DXGI_FORMAT_R10G10B10A2_UINT,
+              MTLPixelFormatRGB10A2Uint, Rgb10a2ui, 1, 1)
+VERNON_FORMAT(rgb9e5_ufloat, RGB9E5_UFLOAT, 46, "float", 4, RGB, UINT32, "filterable copyable", 0x8C3D, 0x1907,
+              0x8C3E, VK_FORMAT_E5B9G9R9_UFLOAT_PACK32, DXGI_FORMAT_R9G9B9E5_SHAREDEXP, MTLPixelFormatRGB9E5Float,
+              Unknown, 1, 1)
+VERNON_FORMAT(d16_unorm, D16_UNORM, 47, "unorm", 2, DEPTH, UINT16, "renderable filterable multisample copyable",
+              0x81A5, 0x1902, 0x1403, VK_FORMAT_D16_UNORM, DXGI_FORMAT_D16_UNORM, MTLPixelFormatDepth16Unorm, Unknown,
+              1, 1)
+
+/* BC (S3TC, RGTC and BPTC): desktop GPUs. */
+VERNON_FORMAT(bc1_rgba_unorm, BC1_RGBA_UNORM, 48, "unorm", 8, RGBA, BLOCK, "filterable copyable", 0x83F1, 0, 0,
+              VK_FORMAT_BC1_RGBA_UNORM_BLOCK, DXGI_FORMAT_BC1_UNORM, MTLPixelFormatBC1_RGBA, Unknown, 4, 4)
+VERNON_FORMAT(bc1_rgba_srgb, BC1_RGBA_SRGB, 49, "unorm", 8, RGBA, BLOCK, "filterable copyable", 0x8C4D, 0, 0,
+              VK_FORMAT_BC1_RGBA_SRGB_BLOCK, DXGI_FORMAT_BC1_UNORM_SRGB, MTLPixelFormatBC1_RGBA_sRGB, Unknown, 4, 4)
+VERNON_FORMAT(bc2_rgba_unorm, BC2_RGBA_UNORM, 50, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x83F2, 0, 0,
+              VK_FORMAT_BC2_UNORM_BLOCK, DXGI_FORMAT_BC2_UNORM, MTLPixelFormatBC2_RGBA, Unknown, 4, 4)
+VERNON_FORMAT(bc2_rgba_srgb, BC2_RGBA_SRGB, 51, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x8C4E, 0, 0,
+              VK_FORMAT_BC2_SRGB_BLOCK, DXGI_FORMAT_BC2_UNORM_SRGB, MTLPixelFormatBC2_RGBA_sRGB, Unknown, 4, 4)
+VERNON_FORMAT(bc3_rgba_unorm, BC3_RGBA_UNORM, 52, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x83F3, 0, 0,
+              VK_FORMAT_BC3_UNORM_BLOCK, DXGI_FORMAT_BC3_UNORM, MTLPixelFormatBC3_RGBA, Unknown, 4, 4)
+VERNON_FORMAT(bc3_rgba_srgb, BC3_RGBA_SRGB, 53, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x8C4F, 0, 0,
+              VK_FORMAT_BC3_SRGB_BLOCK, DXGI_FORMAT_BC3_UNORM_SRGB, MTLPixelFormatBC3_RGBA_sRGB, Unknown, 4, 4)
+VERNON_FORMAT(bc4_r_unorm, BC4_R_UNORM, 54, "unorm", 8, RED, BLOCK, "filterable copyable", 0x8DBB, 0, 0,
+              VK_FORMAT_BC4_UNORM_BLOCK, DXGI_FORMAT_BC4_UNORM, MTLPixelFormatBC4_RUnorm, Unknown, 4, 4)
+VERNON_FORMAT(bc4_r_snorm, BC4_R_SNORM, 55, "snorm", 8, RED, BLOCK, "filterable copyable", 0x8DBC, 0, 0,
+              VK_FORMAT_BC4_SNORM_BLOCK, DXGI_FORMAT_BC4_SNORM, MTLPixelFormatBC4_RSnorm, Unknown, 4, 4)
+VERNON_FORMAT(bc5_rg_unorm, BC5_RG_UNORM, 56, "unorm", 16, RG, BLOCK, "filterable copyable", 0x8DBD, 0, 0,
+              VK_FORMAT_BC5_UNORM_BLOCK, DXGI_FORMAT_BC5_UNORM, MTLPixelFormatBC5_RGUnorm, Unknown, 4, 4)
+VERNON_FORMAT(bc5_rg_snorm, BC5_RG_SNORM, 57, "snorm", 16, RG, BLOCK, "filterable copyable", 0x8DBE, 0, 0,
+              VK_FORMAT_BC5_SNORM_BLOCK, DXGI_FORMAT_BC5_SNORM, MTLPixelFormatBC5_RGSnorm, Unknown, 4, 4)
+VERNON_FORMAT(bc6h_rgb_ufloat, BC6H_RGB_UFLOAT, 58, "float", 16, RGB, BLOCK, "filterable copyable", 0x8E8F, 0, 0,
+              VK_FORMAT_BC6H_UFLOAT_BLOCK, DXGI_FORMAT_BC6H_UF16, MTLPixelFormatBC6H_RGBUfloat, Unknown, 4, 4)
+VERNON_FORMAT(bc6h_rgb_float, BC6H_RGB_FLOAT, 59, "float", 16, RGB, BLOCK, "filterable copyable", 0x8E8E, 0, 0,
+              VK_FORMAT_BC6H_SFLOAT_BLOCK, DXGI_FORMAT_BC6H_SF16, MTLPixelFormatBC6H_RGBFloat, Unknown, 4, 4)
+VERNON_FORMAT(bc7_rgba_unorm, BC7_RGBA_UNORM, 60, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x8E8C, 0, 0,
+              VK_FORMAT_BC7_UNORM_BLOCK, DXGI_FORMAT_BC7_UNORM, MTLPixelFormatBC7_RGBAUnorm, Unknown, 4, 4)
+VERNON_FORMAT(bc7_rgba_srgb, BC7_RGBA_SRGB, 61, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x8E8D, 0, 0,
+              VK_FORMAT_BC7_SRGB_BLOCK, DXGI_FORMAT_BC7_UNORM_SRGB, MTLPixelFormatBC7_RGBAUnorm_sRGB, Unknown, 4, 4)
+
+/* ETC2 and EAC: OpenGL ES 3.0 and mobile GPUs. */
+VERNON_FORMAT(etc2_rgb8_unorm, ETC2_RGB8_UNORM, 62, "unorm", 8, RGB, BLOCK, "filterable copyable", 0x9274, 0, 0,
+              VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatETC2_RGB8, Unknown, 4, 4)
+VERNON_FORMAT(etc2_rgb8_srgb, ETC2_RGB8_SRGB, 63, "unorm", 8, RGB, BLOCK, "filterable copyable", 0x9275, 0, 0,
+              VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatETC2_RGB8_sRGB, Unknown, 4, 4)
+VERNON_FORMAT(etc2_rgb8a1_unorm, ETC2_RGB8A1_UNORM, 64, "unorm", 8, RGBA, BLOCK, "filterable copyable", 0x9276, 0, 0,
+              VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatETC2_RGB8A1, Unknown, 4, 4)
+VERNON_FORMAT(etc2_rgb8a1_srgb, ETC2_RGB8A1_SRGB, 65, "unorm", 8, RGBA, BLOCK, "filterable copyable", 0x9277, 0, 0,
+              VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatETC2_RGB8A1_sRGB, Unknown, 4, 4)
+VERNON_FORMAT(etc2_rgba8_unorm, ETC2_RGBA8_UNORM, 66, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x9278, 0, 0,
+              VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatEAC_RGBA8, Unknown, 4, 4)
+VERNON_FORMAT(etc2_rgba8_srgb, ETC2_RGBA8_SRGB, 67, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x9279, 0, 0,
+              VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatEAC_RGBA8_sRGB, Unknown, 4, 4)
+VERNON_FORMAT(eac_r11_unorm, EAC_R11_UNORM, 68, "unorm", 8, RED, BLOCK, "filterable copyable", 0x9270, 0, 0,
+              VK_FORMAT_EAC_R11_UNORM_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatEAC_R11Unorm, Unknown, 4, 4)
+VERNON_FORMAT(eac_r11_snorm, EAC_R11_SNORM, 69, "snorm", 8, RED, BLOCK, "filterable copyable", 0x9271, 0, 0,
+              VK_FORMAT_EAC_R11_SNORM_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatEAC_R11Snorm, Unknown, 4, 4)
+VERNON_FORMAT(eac_rg11_unorm, EAC_RG11_UNORM, 70, "unorm", 16, RG, BLOCK, "filterable copyable", 0x9272, 0, 0,
+              VK_FORMAT_EAC_R11G11_UNORM_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatEAC_RG11Unorm, Unknown, 4, 4)
+VERNON_FORMAT(eac_rg11_snorm, EAC_RG11_SNORM, 71, "snorm", 16, RG, BLOCK, "filterable copyable", 0x9273, 0, 0,
+              VK_FORMAT_EAC_R11G11_SNORM_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatEAC_RG11Snorm, Unknown, 4, 4)
+
+/* ASTC LDR: mobile and Apple GPUs. */
+VERNON_FORMAT(astc_4x4_unorm, ASTC_4X4_UNORM, 72, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x93B0, 0, 0,
+              VK_FORMAT_ASTC_4x4_UNORM_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatASTC_4x4_LDR, Unknown, 4, 4)
+VERNON_FORMAT(astc_4x4_srgb, ASTC_4X4_SRGB, 73, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x93D0, 0, 0,
+              VK_FORMAT_ASTC_4x4_SRGB_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatASTC_4x4_sRGB, Unknown, 4, 4)
+VERNON_FORMAT(astc_5x4_unorm, ASTC_5X4_UNORM, 74, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x93B1, 0, 0,
+              VK_FORMAT_ASTC_5x4_UNORM_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatASTC_5x4_LDR, Unknown, 5, 4)
+VERNON_FORMAT(astc_5x4_srgb, ASTC_5X4_SRGB, 75, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x93D1, 0, 0,
+              VK_FORMAT_ASTC_5x4_SRGB_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatASTC_5x4_sRGB, Unknown, 5, 4)
+VERNON_FORMAT(astc_5x5_unorm, ASTC_5X5_UNORM, 76, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x93B2, 0, 0,
+              VK_FORMAT_ASTC_5x5_UNORM_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatASTC_5x5_LDR, Unknown, 5, 5)
+VERNON_FORMAT(astc_5x5_srgb, ASTC_5X5_SRGB, 77, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x93D2, 0, 0,
+              VK_FORMAT_ASTC_5x5_SRGB_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatASTC_5x5_sRGB, Unknown, 5, 5)
+VERNON_FORMAT(astc_6x5_unorm, ASTC_6X5_UNORM, 78, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x93B3, 0, 0,
+              VK_FORMAT_ASTC_6x5_UNORM_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatASTC_6x5_LDR, Unknown, 6, 5)
+VERNON_FORMAT(astc_6x5_srgb, ASTC_6X5_SRGB, 79, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x93D3, 0, 0,
+              VK_FORMAT_ASTC_6x5_SRGB_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatASTC_6x5_sRGB, Unknown, 6, 5)
+VERNON_FORMAT(astc_6x6_unorm, ASTC_6X6_UNORM, 80, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x93B4, 0, 0,
+              VK_FORMAT_ASTC_6x6_UNORM_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatASTC_6x6_LDR, Unknown, 6, 6)
+VERNON_FORMAT(astc_6x6_srgb, ASTC_6X6_SRGB, 81, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x93D4, 0, 0,
+              VK_FORMAT_ASTC_6x6_SRGB_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatASTC_6x6_sRGB, Unknown, 6, 6)
+VERNON_FORMAT(astc_8x5_unorm, ASTC_8X5_UNORM, 82, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x93B5, 0, 0,
+              VK_FORMAT_ASTC_8x5_UNORM_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatASTC_8x5_LDR, Unknown, 8, 5)
+VERNON_FORMAT(astc_8x5_srgb, ASTC_8X5_SRGB, 83, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x93D5, 0, 0,
+              VK_FORMAT_ASTC_8x5_SRGB_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatASTC_8x5_sRGB, Unknown, 8, 5)
+VERNON_FORMAT(astc_8x6_unorm, ASTC_8X6_UNORM, 84, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x93B6, 0, 0,
+              VK_FORMAT_ASTC_8x6_UNORM_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatASTC_8x6_LDR, Unknown, 8, 6)
+VERNON_FORMAT(astc_8x6_srgb, ASTC_8X6_SRGB, 85, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x93D6, 0, 0,
+              VK_FORMAT_ASTC_8x6_SRGB_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatASTC_8x6_sRGB, Unknown, 8, 6)
+VERNON_FORMAT(astc_8x8_unorm, ASTC_8X8_UNORM, 86, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x93B7, 0, 0,
+              VK_FORMAT_ASTC_8x8_UNORM_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatASTC_8x8_LDR, Unknown, 8, 8)
+VERNON_FORMAT(astc_8x8_srgb, ASTC_8X8_SRGB, 87, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x93D7, 0, 0,
+              VK_FORMAT_ASTC_8x8_SRGB_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatASTC_8x8_sRGB, Unknown, 8, 8)
+VERNON_FORMAT(astc_10x5_unorm, ASTC_10X5_UNORM, 88, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x93B8, 0, 0,
+              VK_FORMAT_ASTC_10x5_UNORM_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatASTC_10x5_LDR, Unknown, 10, 5)
+VERNON_FORMAT(astc_10x5_srgb, ASTC_10X5_SRGB, 89, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x93D8, 0, 0,
+              VK_FORMAT_ASTC_10x5_SRGB_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatASTC_10x5_sRGB, Unknown, 10, 5)
+VERNON_FORMAT(astc_10x6_unorm, ASTC_10X6_UNORM, 90, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x93B9, 0, 0,
+              VK_FORMAT_ASTC_10x6_UNORM_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatASTC_10x6_LDR, Unknown, 10, 6)
+VERNON_FORMAT(astc_10x6_srgb, ASTC_10X6_SRGB, 91, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x93D9, 0, 0,
+              VK_FORMAT_ASTC_10x6_SRGB_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatASTC_10x6_sRGB, Unknown, 10, 6)
+VERNON_FORMAT(astc_10x8_unorm, ASTC_10X8_UNORM, 92, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x93BA, 0, 0,
+              VK_FORMAT_ASTC_10x8_UNORM_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatASTC_10x8_LDR, Unknown, 10, 8)
+VERNON_FORMAT(astc_10x8_srgb, ASTC_10X8_SRGB, 93, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x93DA, 0, 0,
+              VK_FORMAT_ASTC_10x8_SRGB_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatASTC_10x8_sRGB, Unknown, 10, 8)
+VERNON_FORMAT(astc_10x10_unorm, ASTC_10X10_UNORM, 94, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x93BB, 0, 0,
+              VK_FORMAT_ASTC_10x10_UNORM_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatASTC_10x10_LDR, Unknown, 10, 10)
+VERNON_FORMAT(astc_10x10_srgb, ASTC_10X10_SRGB, 95, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x93DB, 0, 0,
+              VK_FORMAT_ASTC_10x10_SRGB_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatASTC_10x10_sRGB, Unknown, 10, 10)
+VERNON_FORMAT(astc_12x10_unorm, ASTC_12X10_UNORM, 96, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x93BC, 0, 0,
+              VK_FORMAT_ASTC_12x10_UNORM_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatASTC_12x10_LDR, Unknown, 12, 10)
+VERNON_FORMAT(astc_12x10_srgb, ASTC_12X10_SRGB, 97, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x93DC, 0, 0,
+              VK_FORMAT_ASTC_12x10_SRGB_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatASTC_12x10_sRGB, Unknown, 12, 10)
+VERNON_FORMAT(astc_12x12_unorm, ASTC_12X12_UNORM, 98, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x93BD, 0, 0,
+              VK_FORMAT_ASTC_12x12_UNORM_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatASTC_12x12_LDR, Unknown, 12, 12)
+VERNON_FORMAT(astc_12x12_srgb, ASTC_12X12_SRGB, 99, "unorm", 16, RGBA, BLOCK, "filterable copyable", 0x93DD, 0, 0,
+              VK_FORMAT_ASTC_12x12_SRGB_BLOCK, DXGI_FORMAT_UNKNOWN, MTLPixelFormatASTC_12x12_sRGB, Unknown, 12, 12)
+
+#undef VERNON_FORMAT

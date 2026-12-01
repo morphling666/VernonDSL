@@ -3,12 +3,18 @@
 #include "compiler_json.h"
 #include "compiler_program_stage.h"
 
+#include "VernonFormats.hpp"
+#include "VernonProgramSemanticTypes.h"
+
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Twine.h"
 
 #include <algorithm>
 #include <map>
 #include <optional>
 #include <set>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace vernon::compiler {
@@ -38,10 +44,64 @@ bool appendProgramGraphicsLinkage(llvm::json::Array &rows, const llvm::json::Obj
     else
         return false;
     linkage["type"] = row.getString("type").value_or("").str();
-    if (linkage.get("location"))
-        linkage["interpolation"] = row.getString("vernon.interpolation").value_or("smooth").str();
+    if (linkage.get("location")) {
+        const std::optional<llvm::StringRef> interpolation = row.getString("vernon.interpolation");
+        if (!interpolation)
+            return false;
+        linkage["interpolation"] = interpolation->str();
+    }
     rows.emplace_back(std::move(linkage));
     return true;
+}
+
+/* Stages compile separately, so only the pipeline plan sees both sides of a varying. */
+bool validateProgramGraphicsLinkage(const llvm::json::Array &vertexOutputs, const llvm::json::Array &fragmentInputs,
+                                    std::string &error) {
+    for (const llvm::json::Value &inputValue : fragmentInputs) {
+        const llvm::json::Object *input = inputValue.getAsObject();
+        const std::optional<int64_t> location = input ? input->getInteger("location") : std::nullopt;
+        if (!location)
+            continue;
+        const auto output = llvm::find_if(vertexOutputs, [&](const llvm::json::Value &outputValue) {
+            const llvm::json::Object *candidate = outputValue.getAsObject();
+            return candidate && candidate->getInteger("location") == location;
+        });
+        const std::string varying = "fragment input at location " + std::to_string(*location);
+        if (output == vertexOutputs.end()) {
+            error = varying + " has no vertex output";
+            return false;
+        }
+        const llvm::json::Object &producer = *output->getAsObject();
+        const llvm::StringRef inputType = input->getString("type").value_or("");
+        const llvm::StringRef outputType = producer.getString("type").value_or("");
+        if (inputType != outputType) {
+            error = varying + " has type " + inputType.str() + ", but the vertex output has type " + outputType.str();
+            return false;
+        }
+        if (input->getString("interpolation") != producer.getString("interpolation")) {
+            error = varying + ": varying interpolation differs between stages";
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string programFragmentOutputType(const vernon::formats::Format &format) {
+    using vernon::formats::ComponentClass;
+    using vernon::program::ScalarSemanticId;
+    using vernon::program::SemanticType;
+    using vernon::program::SemanticTypeKind;
+    SemanticType scalar;
+    scalar.scalar = format.componentClass == ComponentClass::Uint   ? ScalarSemanticId::U32
+                    : format.componentClass == ComponentClass::Sint ? ScalarSemanticId::I32
+                                                                    : ScalarSemanticId::F32;
+    if (format.components() == 1)
+        return vernon::program::serializeSemanticType(scalar);
+    SemanticType vector;
+    vector.kind = SemanticTypeKind::Tensor;
+    vector.dimensions = {static_cast<int64_t>(format.components())};
+    vector.elements = {scalar};
+    return vernon::program::serializeSemanticType(vector);
 }
 
 std::string programGraphicsVertexFormat(llvm::StringRef dtype, int64_t components) {
@@ -82,11 +142,49 @@ bool buildCanonicalGraphicsInterfaces(const llvm::json::Object &compiledReflecti
 
     int64_t nextSlot = 0;
     std::set<std::string> coveredBindings;
+    /* Vertex and fragment modules are compiled separately, so only this check sees both binding tables. Two modules
+     * may share a descriptor only when both endpoints bind the same Program Value. */
+    struct DescriptorOwner {
+        std::string role;
+        std::string owner;
+        std::string endpoint;
+    };
+    std::map<std::pair<int64_t, int64_t>, DescriptorOwner> descriptorOwners;
+    const auto claimDescriptor = [&](llvm::StringRef role, int64_t set, int64_t binding, const std::string &owner,
+                                     const std::string &endpoint) -> bool {
+        auto [owned, inserted] =
+            descriptorOwners.try_emplace({set, binding}, DescriptorOwner{role.str(), owner, endpoint});
+        if (inserted || owned->second.role == role || owned->second.owner == owner)
+            return true;
+        error = "graphics endpoints " + owned->second.endpoint + " and " + endpoint + " both use descriptor (set " +
+                std::to_string(set) + ", binding " + std::to_string(binding) + ") for different Program Values";
+        return false;
+    };
+    const auto claimRowDescriptors = [&](llvm::StringRef role, const llvm::json::Object &row,
+                                         const std::string &owner) -> bool {
+        const int64_t set = row.getInteger("vernon.set").value_or(0);
+        const std::string endpoint =
+            role.str() + " '" +
+            row.getString("vernon.source_name").value_or(row.getString("vernon.implicit").value_or("<unnamed>")).str() +
+            "'";
+        if (const llvm::json::Array *leaves = row.getArray("storage_leaves")) {
+            for (const llvm::json::Value &leafValue : *leaves)
+                if (const llvm::json::Object *leaf = leafValue.getAsObject())
+                    if (std::optional<int64_t> binding = leaf->getInteger("binding"))
+                        if (!claimDescriptor(role, set, *binding, owner, endpoint))
+                            return false;
+            return true;
+        }
+        if (std::optional<int64_t> binding = row.getInteger("vernon.binding"))
+            return claimDescriptor(role, set, *binding, owner, endpoint);
+        return true;
+    };
     for (llvm::StringRef role : {llvm::StringRef("vertex"), llvm::StringRef("fragment")}) {
         auto moduleIt = modules.find(role.str());
         if (moduleIt == modules.end())
             continue;
         const llvm::json::Object &entry = *moduleIt->second;
+        std::set<int64_t> storageArguments;
         const auto appendRows = [&](const llvm::json::Array *rows, llvm::StringRef interfaceKind) -> bool {
             if (!rows)
                 return true;
@@ -103,7 +201,7 @@ bool buildCanonicalGraphicsInterfaces(const llvm::json::Object &compiledReflecti
                 if (moduleLinkage) {
                     if (!appendProgramGraphicsLinkage(
                             (role == "vertex" ? plan.vertexOutputs.json() : plan.fragmentInputs.json()), *row)) {
-                        error = "compiled graphics linkage has no location or builtin";
+                        error = "compiled graphics linkage needs a location with interpolation, or a builtin";
                         return false;
                     }
                     continue;
@@ -158,9 +256,13 @@ bool buildCanonicalGraphicsInterfaces(const llvm::json::Object &compiledReflecti
                     /* An implicit sampler carries no portable ABI binding, because a caller never supplies one.
                      * The target still has to bind it, so it needs the compiled row's descriptor set, binding, and
                      * the sampled images it pairs with. */
-                    if (implicit == "sampler")
+                    if (implicit == "sampler") {
+                        if (!claimRowDescriptors(role, *row,
+                                                 "implicit:" + role.str() + ":" + std::to_string(endpointIndex)))
+                            return false;
                         plan.implementationEndpoints.emplace_back(
                             compiledProgramEndpointAbi(*row, role, interfaceKind, endpointIndex));
+                    }
                     continue;
                 }
                 const std::optional<llvm::StringRef> source = row->getString("vernon.source_name");
@@ -175,7 +277,7 @@ bool buildCanonicalGraphicsInterfaces(const llvm::json::Object &compiledReflecti
                     return false;
                 }
                 const int64_t valueId = logicalBinding->second.front().value;
-                const llvm::json::Object *logicalValue = findJsonObjectByIntegerId(rawValues, valueId);
+                const llvm::json::Object *logicalValue = programValueById(rawValues, valueId);
                 if (!logicalValue) {
                     error = "compiled graphics endpoint references an unknown logical value";
                     return false;
@@ -194,19 +296,29 @@ bool buildCanonicalGraphicsInterfaces(const llvm::json::Object &compiledReflecti
                     nullptr,
                     logicalValue->getObject("value_layout"),
                     {},
-                    {},
                     vertexAttribute,
                     kind == "tensor_value",
                 };
                 if (!verifyProgramEndpointAbi(expectation, *row, error))
                     return false;
+                if (!claimRowDescriptors(role, *row, "value:" + std::to_string(valueId)))
+                    return false;
+                if (interfaceKind == "argument" && row->getArray("storage_leaves") && row->getString("address_space"))
+                    storageArguments.insert(endpointIndex);
                 const bool resourceEndpoint =
                     vertexAttribute || kind == "image" || kind == "sampler" || resources.count(valueId);
                 llvm::json::Array abiBindings;
                 if (resourceEndpoint) {
-                    abiBindings.emplace_back(llvm::json::Object{
-                        {"semantic", kind == "sampler" ? "sampler" : "resource"},
-                        {"carrier", llvm::json::Object{{"tag", "resource_slot"}, {"slot", nextSlot++}}}});
+                    if (storageArguments.count(endpointIndex) && interfaceKind == "argument") {
+                        for (size_t leaf = 0; leaf < row->getArray("storage_leaves")->size(); ++leaf)
+                            abiBindings.emplace_back(llvm::json::Object{
+                                {"semantic", llvm::json::Object{{"storage_leaf", static_cast<int64_t>(leaf)}}},
+                                {"carrier", llvm::json::Object{{"tag", "resource_slot"}, {"slot", nextSlot++}}}});
+                    } else {
+                        abiBindings.emplace_back(llvm::json::Object{
+                            {"semantic", kind == "sampler" ? "sampler" : "resource"},
+                            {"carrier", llvm::json::Object{{"tag", "resource_slot"}, {"slot", nextSlot++}}}});
+                    }
                     const std::optional<int64_t> accessIndex = ensureProgramResourceAccess(
                         valueId, false, resources, plan.accessByValue, plan.accesses.json());
                     const llvm::json::Object *layout = programEndpointLayout(*row, true);
@@ -216,25 +328,13 @@ bool buildCanonicalGraphicsInterfaces(const llvm::json::Object &compiledReflecti
                     }
                     llvm::json::Object resourceLayout;
                     if (kind == "image") {
-                        const ProgramLogicalResource &resource = resources.at(valueId);
-                        const llvm::json::Object *storage =
-                            resource.storage >= 0 && static_cast<size_t>(resource.storage) < storages.size()
-                                ? storages[static_cast<size_t>(resource.storage)].getAsObject()
-                                : nullptr;
-                        const llvm::json::Object *descriptor = storage ? storage->getObject("descriptor") : nullptr;
-                        const llvm::json::Array *aspects = descriptor ? descriptor->getArray("aspects") : nullptr;
-                        if (!descriptor || descriptor->getString("tag") != "image" || !descriptor->getArray("usage") ||
-                            !aspects) {
-                            error = "compiled graphics image endpoint has no canonical image Storage";
+                        if (row->getString("binding_role") != "sampled") {
+                            error = "graphics stages bind only sampled Textures";
                             return false;
                         }
-                        plan.storageUsageRequirements[resource.storage].insert("sampled");
-                        resourceLayout =
-                            llvm::json::Object{{"tag", "image"},
-                                               {"dimension", descriptor->getString("dimension").value_or("").str()},
-                                               {"format", descriptor->getString("format").value_or("any").str()},
-                                               {"sample_count", descriptor->getInteger("sample_count").value_or(0)},
-                                               {"aspects", copyJsonArray(*aspects)}};
+                        if (!planProgramImageEndpoint(*row, resources.at(valueId), storages,
+                                                      plan.storageUsageRequirements, resourceLayout, error))
+                            return false;
                     } else if (kind == "sampler")
                         resourceLayout = llvm::json::Object{{"tag", "sampler"}};
                     else if (vertexAttribute) {
@@ -248,7 +348,7 @@ bool buildCanonicalGraphicsInterfaces(const llvm::json::Object &compiledReflecti
                             error = "compiled vertex attribute has no canonical buffer Storage";
                             return false;
                         }
-                        plan.storageUsageRequirements[resource.storage].insert("vertex");
+                        plan.storageUsageRequirements[resource.storage].usage.insert("vertex");
                         llvm::json::Array cellShape = programGraphicsAttributeCellShape(*row);
                         const int64_t viewRank = static_cast<int64_t>(cellShape.size());
                         resourceLayout = llvm::json::Object{
@@ -357,7 +457,37 @@ bool buildCanonicalGraphicsInterfaces(const llvm::json::Object &compiledReflecti
         };
         if (!appendRows(entry.getArray("arguments"), "argument") || !appendRows(entry.getArray("results"), "result"))
             return false;
+        const llvm::json::Object *metadata = entry.getObject("metadata_carrier");
+        if (!metadata) {
+            if (!storageArguments.empty()) {
+                error = "compiled graphics " + role.str() + " module reads TensorViews without a metadata carrier";
+                return false;
+            }
+            continue;
+        }
+        const std::optional<int64_t> carrierSet = metadata->getInteger("set");
+        const std::optional<int64_t> carrierBinding = metadata->getInteger("binding");
+        if (metadata->getString("profile") != "portable_shader_metadata_i32" || !carrierSet || !carrierBinding) {
+            error = "compiled graphics " + role.str() + " metadata carrier is not a bound portable shader carrier";
+            return false;
+        }
+        ProgramModuleMetadataCarrier carrier;
+        if (!projectProgramMetadataCarrier(*metadata, role, carrier, error))
+            return false;
+        std::set<int64_t> fieldArguments;
+        for (const auto &[argument, rank] : carrier.argumentRanks)
+            fieldArguments.insert(argument);
+        if (fieldArguments != storageArguments) {
+            error = "compiled graphics " + role.str() + " metadata carrier does not cover its TensorView arguments";
+            return false;
+        }
+        if (!claimDescriptor(role, *carrierSet, *carrierBinding, "carrier:" + role.str(),
+                             role.str() + " TensorView metadata carrier"))
+            return false;
+        plan.metadataCarriers.emplace(role.str(), std::move(carrier));
     }
+    if (!validateProgramGraphicsLinkage(plan.vertexOutputs.json(), plan.fragmentInputs.json(), error))
+        return false;
     if (coveredBindings.size() != boundValues.size()) {
         error = "compiled graphics ABI does not exactly cover logical bindings";
         return false;
@@ -441,6 +571,17 @@ bool buildCanonicalGraphicsOperation(const llvm::json::Object &node, const llvm:
             return false;
         }
         const AttachmentImage &color = colorImages[static_cast<size_t>(location)];
+        const vernon::formats::Format *format = vernon::formats::find(std::string_view(color.format));
+        const llvm::StringRef written = output->getString("type").value_or("");
+        if (!format) {
+            error = "color attachment " + std::to_string(location) + " has unknown format " + color.format;
+            return false;
+        }
+        if (const std::string expected = programFragmentOutputType(*format); written != expected) {
+            error = "fragment output type does not match color target format: location " + std::to_string(location) +
+                    " writes " + written.str() + " to " + color.format + ", which takes " + expected;
+            return false;
+        }
         attachmentConstraints.emplace_back(llvm::json::Object{
             {"location", location},
             {"formats", llvm::json::Array{color.format}},
@@ -455,7 +596,7 @@ bool buildCanonicalGraphicsOperation(const llvm::json::Object &node, const llvm:
             {"aspects", llvm::json::Array{"depth"}}});
     const int64_t vertexCount = [&]() {
         if (vertexCountValue)
-            if (const llvm::json::Object *value = findJsonObjectByIntegerId(rawValues, *vertexCountValue))
+            if (const llvm::json::Object *value = programValueById(rawValues, *vertexCountValue))
                 if (const llvm::json::Array *shape = value->getArray("shape"); shape && !shape->empty()) {
                     const int64_t extent = (*shape)[0].getAsInteger().value_or(0);
                     return std::max(int64_t{0}, extent);
@@ -567,6 +708,8 @@ bool buildCanonicalGraphicsStageContract(const llvm::json::Object &node, llvm::j
     llvm::json::Object reflection{{"required_features", std::move(requiredFeatures)},
                                   {"endpoints", plan.endpoints.take()},
                                   {"graphics", std::move(graphics)}};
+    if (!plan.metadataCarriers.empty())
+        reflection["metadata_carriers"] = semanticProgramMetadataCarriers(plan.metadataCarriers);
     stageContract = llvm::json::Object{{"operation", "graphics"}, {"reflection", std::move(reflection)}};
     return true;
 }

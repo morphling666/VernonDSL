@@ -1,6 +1,5 @@
 #include "compiler_program_compute.h"
 
-#include "VernonProgramCapabilities.h"
 #include "compiler_json.h"
 #include "compiler_program_stage.h"
 #include "compiler_program_storage.h"
@@ -66,7 +65,7 @@ bool prepareCanonicalComputeInterface(const llvm::json::Object &compiledEntry, c
         if (projections.empty())
             continue;
         const int64_t value = projections.front().value;
-        const llvm::json::Object *logical = findJsonObjectByIntegerId(rawValues, value);
+        const llvm::json::Object *logical = programValueById(rawValues, value);
         const llvm::StringRef type = logical ? logical->getString("type").value_or("") : "";
         if (name == "tape" || isProgramAdTapeType(type))
             continue;
@@ -78,7 +77,7 @@ bool prepareCanonicalComputeInterface(const llvm::json::Object &compiledEntry, c
         return false;
     }
     for (const auto &[name, value] : namedBound)
-        if (!endpointNames.count(name) || !findJsonObjectByIntegerId(rawValues, value)) {
+        if (!endpointNames.count(name) || !programValueById(rawValues, value)) {
             error = "compiled compute ABI does not exactly cover logical endpoint '" + name + "'";
             return false;
         }
@@ -94,50 +93,16 @@ bool prepareCanonicalComputeInterface(const llvm::json::Object &compiledEntry, c
 }
 
 bool buildCanonicalComputeEndpoints(const llvm::json::Object &compiledEntry, const llvm::json::Array &rawValues,
-                                    const ProgramNodeBindingIndex &boundValues,
+                                    const llvm::json::Array &storages, const ProgramNodeBindingIndex &boundValues,
                                     std::map<int64_t, ProgramLogicalResource> &resources, int64_t nextPortableSlot,
                                     ProgramComputeEndpointPlan &plan, std::string &error) {
-    std::set<int64_t> metadataArguments;
     std::map<int64_t, int64_t> metadataRanks;
     if (const llvm::json::Object *metadata = compiledEntry.getObject("metadata_carrier")) {
-        const llvm::json::Array *fields = metadata->getArray("fields");
-        if (!fields || fields->empty()) {
-            error = "compiled compute metadata carrier has no semantic fields";
+        ProgramModuleMetadataCarrier carrier;
+        if (!projectProgramMetadataCarrier(*metadata, "compute", carrier, error))
             return false;
-        }
-        llvm::json::Array semanticFields;
-        for (const auto &[ordinal, fieldValue] : llvm::enumerate(*fields)) {
-            const llvm::json::Object *field = fieldValue.getAsObject();
-            const std::optional<int64_t> argument = field ? field->getInteger("argument") : std::nullopt;
-            const std::optional<llvm::StringRef> kind = field ? field->getString("kind") : std::nullopt;
-            if (!argument || *argument < 0 || !kind || (*kind != "offset" && *kind != "extent" && *kind != "stride") ||
-                field->getInteger("ordinal") != static_cast<int64_t>(ordinal) ||
-                field->getString("units") != "logical_elements") {
-                error = "compiled compute metadata carrier has an invalid semantic field";
-                return false;
-            }
-            metadataArguments.insert(*argument);
-            llvm::json::Object projected{{"ordinal", static_cast<int64_t>(ordinal)},
-                                         {"argument", *argument},
-                                         {"kind", kind->str()},
-                                         {"units", "logical_elements"}};
-            if (*kind == "extent" || *kind == "stride") {
-                const std::optional<int64_t> dimension = field->getInteger("dimension");
-                if (!dimension || *dimension < 0) {
-                    error = "compiled compute metadata carrier has an invalid field dimension";
-                    return false;
-                }
-                projected["dimension"] = *dimension;
-                metadataRanks[*argument] = std::max(metadataRanks[*argument], *dimension + 1);
-            } else if (field->get("dimension")) {
-                error = "compiled compute offset metadata cannot have a dimension";
-                return false;
-            }
-            semanticFields.emplace_back(std::move(projected));
-        }
-        plan.semanticMetadataCarrier = llvm::json::Object{{"fields", std::move(semanticFields)}};
-        plan.physicalMetadataCarrier = copyJsonObject(*metadata);
-        plan.physicalMetadataCarrier->erase("fields");
+        metadataRanks = carrier.argumentRanks;
+        plan.metadataCarriers.emplace("compute", std::move(carrier));
     }
     std::map<int64_t, int64_t> accessByValue;
     std::map<std::string, llvm::json::Object> footprints;
@@ -212,16 +177,10 @@ bool buildCanonicalComputeEndpoints(const llvm::json::Object &compiledEntry, con
             logicalBindings.resize(1);
         }
         const int64_t valueId = logicalBindings.front().value;
-        const llvm::json::Object *logicalValue = findJsonObjectByIntegerId(rawValues, valueId);
+        const llvm::json::Object *logicalValue = programValueById(rawValues, valueId);
         auto resourceIt = resources.find(valueId);
         const bool resource = resourceIt != resources.end();
         const llvm::StringRef endpointKind = row.getString("kind").value_or("");
-        if (endpointKind == "sampler") {
-            const program_capabilities::Entry &capability =
-                program_capabilities::get(program_capabilities::Id::ComputeSamplerBinding);
-            error = std::string(capability.diagnosticCode) + ": " + std::string(capability.diagnostic);
-            return false;
-        }
         const bool opaqueResourceEndpoint = endpointKind == "image" || endpointKind == "sampler";
         const std::optional<llvm::StringRef> autodiffRole = row.getString("vernon.autodiff_role");
         const bool tapeCarrier = logicalValue && isProgramAdTapeType(logicalValue->getString("type").value_or("")) &&
@@ -230,10 +189,22 @@ bool buildCanonicalComputeEndpoints(const llvm::json::Object &compiledEntry, con
         const llvm::json::Array *logicalShape = logicalValue ? logicalValue->getArray("shape") : nullptr;
         const llvm::json::Array *physicalShape =
             row.getArray("source_shape") ? row.getArray("source_shape") : row.getArray("shape");
-        const bool resourceBackedValue = !resource && endpointKind == "tensor" && autodiffRole == "gradient" &&
-                                         logicalShape && logicalShape->empty() && physicalShape &&
-                                         physicalShape->empty();
-        const llvm::json::Object *wholeLayout = programEndpointLayout(row, resource || resourceBackedValue);
+        // A kernel that returns a Value's gradient, rather than accumulating it in place, writes the gradient's
+        // Storage of one element: the dispatch adds its lanes' sum to the Storage's version before the node, so the
+        // result lands in the version after it.
+        const auto resultStorageVersion = [&](int64_t value) -> std::optional<int64_t> {
+            const auto found = resources.find(value);
+            const llvm::json::Object *logical = programValueById(rawValues, value);
+            const llvm::json::Array *shape = logical ? logical->getArray("shape") : nullptr;
+            if (found == resources.end() || !found->second.after || !shape || !shape->empty())
+                return std::nullopt;
+            if (!ensureProgramResourceAccess(value, false, resources, accessByValue, plan.accesses.json()))
+                return std::nullopt;
+            return *found->second.after;
+        };
+        const bool storageResult =
+            resource && interfaceKind == "result" && autodiffRole == "gradient" && !opaqueResourceEndpoint;
+        const llvm::json::Object *wholeLayout = programEndpointLayout(row, resource && !storageResult);
         if (logicalBindings.size() > 1) {
             const llvm::json::Array *physicalLeaves = wholeLayout ? wholeLayout->getArray("leaves") : nullptr;
             if (interfaceKind != "result" || !autodiffRole || *autodiffRole != "gradient" || !physicalLeaves ||
@@ -255,7 +226,7 @@ bool buildCanonicalComputeEndpoints(const llvm::json::Object &compiledEntry, con
                     error = "aggregate physical endpoint has an invalid or duplicate leaf projection";
                     return false;
                 }
-                const llvm::json::Object *value = findJsonObjectByIntegerId(rawValues, projection.value);
+                const llvm::json::Object *value = programValueById(rawValues, projection.value);
                 const llvm::json::Object *layout = value ? value->getObject("value_layout") : nullptr;
                 const llvm::json::Array *leaves = layout ? layout->getArray("leaves") : nullptr;
                 const size_t logicalLeaf = projection.leaf ? static_cast<size_t>(*projection.leaf) : 0;
@@ -268,8 +239,17 @@ bool buildCanonicalComputeEndpoints(const llvm::json::Object &compiledEntry, con
                     error = "aggregate physical endpoint leaf dtype does not match its canonical projection";
                     return false;
                 }
+                int64_t projected = projection.value;
+                if (resources.count(projection.value)) {
+                    const std::optional<int64_t> version = resultStorageVersion(projection.value);
+                    if (!version) {
+                        error = "aggregate gradient result projects into a Storage that is no gradient of one element";
+                        return false;
+                    }
+                    projected = *version;
+                }
                 llvm::json::Object item{
-                    {"value", projection.value}, {"physical_leaf", projection.physicalLeaf}, {"direction", "result"}};
+                    {"value", projected}, {"physical_leaf", projection.physicalLeaf}, {"direction", "result"}};
                 if (projection.leaf)
                     item["leaf"] = *projection.leaf;
                 projections.emplace_back(std::move(item));
@@ -299,8 +279,12 @@ bool buildCanonicalComputeEndpoints(const llvm::json::Object &compiledEntry, con
                 compiledProgramEndpointAbi(row, "compute", interfaceKind, endpointIndex));
             return true;
         }
-        const bool opaqueMatches = opaqueResourceEndpoint && resource && logicalValue &&
-                                   logicalValue->getString("type") == row.getString("type");
+        // One image Value may be a storage image in one kernel and sampled in a later one, so endpoint and Value
+        // types differ in role and format; planProgramImageEndpoint checks both against the image Storage.
+        const llvm::StringRef logicalType = logicalValue ? logicalValue->getString("type").value_or("") : "";
+        const bool opaqueMatches =
+            opaqueResourceEndpoint && resource &&
+            (endpointKind == "image" ? isProgramTextureType(logicalType) : isProgramSamplerType(logicalType));
         const bool byteValueMatches =
             !opaqueResourceEndpoint && logicalValue && wholeLayout && logicalLayout && logicalShape &&
             wholeLayout->getString("layout_hash") == logicalLayout->getString("layout_hash") &&
@@ -313,10 +297,7 @@ bool buildCanonicalComputeEndpoints(const llvm::json::Object &compiledEntry, con
         std::optional<size_t> projectedLeafIndex;
         const std::optional<llvm::StringRef> autodiffSource = row.getString("vernon.autodiff_source");
         if (!opaqueResourceEndpoint && source && autodiffSource && logicalLayout && logicalLeaves && physicalLeaf &&
-            logicalShape &&
-            compatibleProgramBindingShape(autodiffRole.value_or(""),
-                                          row.getString("vernon.autodiff_carrier").value_or(""), logicalShape,
-                                          physicalShape ? physicalShape : logicalShape)) {
+            logicalShape && programAbiShapesCompatible(logicalShape, physicalShape ? physicalShape : logicalShape)) {
             projectedLeafIndex = resolveProgramValueLeafIndex(*logicalLayout, *autodiffSource, *source);
             const llvm::json::Object *projectedLeaf = projectedLeafIndex && *projectedLeafIndex < logicalLeaves->size()
                                                           ? (*logicalLeaves)[*projectedLeafIndex].getAsObject()
@@ -342,75 +323,43 @@ bool buildCanonicalComputeEndpoints(const llvm::json::Object &compiledEntry, con
             return false;
         }
         if (std::optional<llvm::StringRef> logicalType = logicalValue->getString("type");
-            !resource && !resourceBackedValue && logicalType && row.getString("type") &&
-            *logicalType != *row.getString("type")) {
+            !resource && logicalType && row.getString("type") && *logicalType != *row.getString("type")) {
             error = "compiled compute endpoint type does not match logical value '" + source->str() + "'";
             return false;
         }
-        if (resourceBackedValue) {
-            const std::optional<int64_t> slot = row.getInteger("vernon.binding");
-            if (!slot || !metadataArguments.count(endpointIndex)) {
-                error = "compiled resource-backed value has an incomplete TensorView carrier";
-                return false;
+        if (!resource || storageResult) {
+            int64_t projected = valueId;
+            if (storageResult) {
+                const std::optional<int64_t> version = resultStorageVersion(valueId);
+                if (!version) {
+                    error = "gradient result '" + source->str() +
+                            "' projects into a Storage that is no gradient of one "
+                            "element";
+                    return false;
+                }
+                projected = *version;
             }
-            llvm::json::Array abi{llvm::json::Object{
-                {"semantic", "resource"},
-                {"carrier", llvm::json::Object{{"tag", "resource_slot"}, {"slot", *slot}}},
-            }};
-            llvm::json::Object endpoint{
-                {"tag", "resource"},
-                {"module", "compute"},
-                {"interface", interfaceKind.str()},
-                {"index", endpointIndex},
-                {"role", autodiffRole->str()},
-                {"type", row.getString("type").value_or("").str()},
-                {"layout",
-                 llvm::json::Object{{"tag", "buffer"},
-                                    {"view_rank", int64_t{0}},
-                                    {"shape", llvm::json::Array{}},
-                                    {"descriptor", true},
-                                    {"element_layout_hash", wholeLayout->getString("layout_hash").value_or("").str()},
-                                    {"minimum_alignment", wholeLayout->getInteger("alignment").value_or(0)}}},
-                {"address_space", row.getString("address_space").value_or("device").str()},
-                {"transport", "resource_handle"},
-                {"access", reflectedProgramResourceAccess(row).value_or("read_write")},
-                {"abi", llvm::json::Object{{"bindings", std::move(abi)}}},
-            };
-            plan.endpoints.emplace_back(std::move(endpoint));
-            llvm::json::Array projections;
-            projections.emplace_back(
-                llvm::json::Object{{"value", valueId}, {"physical_leaf", int64_t{0}}, {"direction", "result"}});
-            plan.endpointBindings.emplace_back(llvm::json::Object{{"module", "compute"},
-                                                                  {"interface", interfaceKind.str()},
-                                                                  {"index", endpointIndex},
-                                                                  {"tag", "value"},
-                                                                  {"projections", std::move(projections)}});
-            llvm::json::Object compiled = compiledProgramEndpointAbi(row, "compute", interfaceKind, endpointIndex);
-            compiled["value_transport"] = "storage_buffer";
-            plan.implementationEndpoints.emplace_back(std::move(compiled));
-            return true;
-        }
-        if (!resource) {
             const std::optional<int64_t> reflectedSlot = row.getInteger("vernon.binding");
             const int64_t slot = reflectedSlot ? *reflectedSlot : nextPortableSlot++;
             llvm::json::Array abi{llvm::json::Object{
                 {"semantic", "value"}, {"carrier", programValueCarrier("value_slot", slot, *wholeLayout)}}};
-            llvm::json::Object endpoint{{"tag", "value"},
-                                        {"module", "compute"},
-                                        {"interface", interfaceKind.str()},
-                                        {"index", endpointIndex},
-                                        {"type", logicalValue->getString("type").value_or("").str()},
-                                        {"layout_hash", wholeLayout->getString("layout_hash").value_or("").str()},
-                                        {"transport", "by_value"},
-                                        {"access", "read"},
-                                        {"abi", llvm::json::Object{{"bindings", std::move(abi)}}}};
+            llvm::json::Object endpoint{
+                {"tag", "value"},
+                {"module", "compute"},
+                {"interface", interfaceKind.str()},
+                {"index", endpointIndex},
+                {"type", (storageResult ? row.getString("type") : logicalValue->getString("type")).value_or("").str()},
+                {"layout_hash", wholeLayout->getString("layout_hash").value_or("").str()},
+                {"transport", "by_value"},
+                {"access", "read"},
+                {"abi", llvm::json::Object{{"bindings", std::move(abi)}}}};
             if (autodiffRole)
                 endpoint["role"] = autodiffRole->str();
             if (const llvm::json::Object *elementLayout = row.getObject("element_layout"))
                 endpoint["element_layout_hash"] = elementLayout->getString("layout_hash").value_or("").str();
             plan.endpoints.emplace_back(std::move(endpoint));
             llvm::json::Array projections;
-            llvm::json::Object projection{{"value", valueId},
+            llvm::json::Object projection{{"value", projected},
                                           {"physical_leaf", int64_t{0}},
                                           {"direction", interfaceKind == "result" ? "result" : "input"}};
             if (projectedLeafIndex)
@@ -432,13 +381,14 @@ bool buildCanonicalComputeEndpoints(const llvm::json::Object &compiledEntry, con
             error = "compiled compute resource access disagrees with logical access for '" + source->str() + "'";
             return false;
         }
-        const bool descriptor = metadataArguments.count(endpointIndex) != 0;
-        const int64_t descriptorRank = descriptor ? metadataRanks[endpointIndex] : 0;
+        const auto descriptorFields = metadataRanks.find(endpointIndex);
+        const bool descriptor = descriptorFields != metadataRanks.end();
+        const int64_t descriptorRank = descriptor ? descriptorFields->second : 0;
         llvm::json::Array abi;
         if (opaqueResourceEndpoint)
             if (std::optional<int64_t> slot = row.getInteger("vernon.binding"))
                 abi.emplace_back(
-                    llvm::json::Object{{"semantic", "resource"},
+                    llvm::json::Object{{"semantic", endpointKind == "sampler" ? "sampler" : "resource"},
                                        {"carrier", llvm::json::Object{{"tag", "resource_slot"}, {"slot", *slot}}}});
         if (const llvm::json::Array *leaves = row.getArray("storage_leaves"))
             for (size_t leafIndex = 0; leafIndex < leaves->size(); ++leafIndex)
@@ -454,13 +404,11 @@ bool buildCanonicalComputeEndpoints(const llvm::json::Object &compiledEntry, con
             return false;
         }
         llvm::json::Object resourceLayout;
-        if (endpointKind == "image")
-            resourceLayout = llvm::json::Object{{"tag", "image"},
-                                                {"dimension", row.getString("dimension").value_or("").str()},
-                                                {"format", row.getString("exact_storage_format").value_or("").str()},
-                                                {"sample_count", int64_t{1}},
-                                                {"aspects", llvm::json::Array{"color"}}};
-        else if (endpointKind == "sampler")
+        if (endpointKind == "image") {
+            if (!planProgramImageEndpoint(row, resourceIt->second, storages, plan.storageUsageRequirements,
+                                          resourceLayout, error))
+                return false;
+        } else if (endpointKind == "sampler")
             resourceLayout = llvm::json::Object{{"tag", "sampler"}};
         else {
             resourceLayout =
@@ -470,8 +418,6 @@ bool buildCanonicalComputeEndpoints(const llvm::json::Object &compiledEntry, con
                                    {"descriptor", descriptor},
                                    {"element_layout_hash", wholeLayout->getString("layout_hash").value_or("").str()},
                                    {"minimum_alignment", wholeLayout->getInteger("alignment").value_or(0)}};
-            if (const std::optional<llvm::StringRef> carrier = row.getString("vernon.autodiff_carrier"))
-                resourceLayout["autodiff_carrier"] = carrier->str();
         }
         llvm::json::Object endpoint{
             {"tag", "resource"},
@@ -530,7 +476,7 @@ bool buildCanonicalComputeEndpoints(const llvm::json::Object &compiledEntry, con
         }
     for (const auto &[valueId, resource] : resources) {
         (void)resource;
-        const llvm::json::Object *logical = findJsonObjectByIntegerId(rawValues, valueId);
+        const llvm::json::Object *logical = programValueById(rawValues, valueId);
         const llvm::StringRef type = logical ? logical->getString("type").value_or("") : "";
         if (isProgramAdTapeType(type))
             (void)ensureProgramResourceAccess(valueId, false, resources, accessByValue, plan.accesses.json());
@@ -560,7 +506,7 @@ bool validateCanonicalComputePortableSlots(const llvm::json::Array &endpoints, s
 
 bool buildCanonicalComputeStageContract(const llvm::json::Object &compiledEntry,
                                         const llvm::json::Object &compiledReflection, llvm::json::Array endpoints,
-                                        std::optional<llvm::json::Object> metadataCarrier,
+                                        const ProgramModuleMetadataCarriers &metadataCarriers,
                                         llvm::json::Object &stageContract, std::string &error) {
     llvm::json::Array features;
     std::set<std::string> uniqueFeatures;
@@ -588,8 +534,8 @@ bool buildCanonicalComputeStageContract(const llvm::json::Object &compiledEntry,
     llvm::json::Object reflection{{"required_features", std::move(features)},
                                   {"endpoints", std::move(endpoints)},
                                   {"compute", std::move(compute)}};
-    if (metadataCarrier)
-        reflection["metadata_carrier"] = std::move(*metadataCarrier);
+    if (!metadataCarriers.empty())
+        reflection["metadata_carriers"] = semanticProgramMetadataCarriers(metadataCarriers);
     stageContract = llvm::json::Object{{"operation", "compute"}, {"reflection", std::move(reflection)}};
     return true;
 }

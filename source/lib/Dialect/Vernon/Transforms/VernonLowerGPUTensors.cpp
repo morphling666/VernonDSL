@@ -1,6 +1,9 @@
 #include "mlir/Dialect/Vernon/Transforms/VernonLowerGPUTensors.h"
 
+#include "VernonTensorElementAccess.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Func/Transforms/FuncConversions.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/Math/IR/Math.h"
@@ -18,15 +21,12 @@
 #include "llvm/ADT/StringMap.h"
 #include "llvm/Support/MathExtras.h"
 
-#include <functional>
 #include <limits>
 
 namespace mlir::vernon {
 namespace {
 
 constexpr int64_t kRegisterTensorElementLimit = 16;
-constexpr int64_t kSpirvVectorElementLimit = 4;
-
 std::optional<unsigned> spirvCompositeElementCount(Type type) {
     if (auto vector = dyn_cast<VectorType>(type))
         return static_cast<unsigned>(vector.getNumElements());
@@ -86,66 +86,6 @@ struct SpirvTensorSplatPattern final : OpConversionPattern<tensor::SplatOp> {
     }
 };
 
-struct SpirvTensorExtractPattern final : OpConversionPattern<tensor::ExtractOp> {
-    SpirvTensorExtractPattern(TypeConverter &converter, MLIRContext *context)
-        : OpConversionPattern(converter, context, PatternBenefit(2)) {}
-
-    LogicalResult matchAndRewrite(tensor::ExtractOp op, OpAdaptor adaptor,
-                                  ConversionPatternRewriter &rewriter) const override {
-        auto sourceType = dyn_cast<RankedTensorType>(op.getTensor().getType());
-        std::optional<unsigned> elementCount = spirvCompositeElementCount(adaptor.getTensor().getType());
-        if (!sourceType || !elementCount || adaptor.getIndices().size() != static_cast<size_t>(sourceType.getRank()) ||
-            static_cast<int64_t>(*elementCount) != sourceType.getNumElements())
-            return failure();
-        Location location = op.getLoc();
-        Value linear;
-        if (sourceType.getRank() == 0) {
-            linear = arith::ConstantIndexOp::create(rewriter, location, 0);
-        } else {
-            linear = adaptor.getIndices().front();
-            for (auto [extent, index] :
-                 llvm::zip_equal(sourceType.getShape().drop_front(), adaptor.getIndices().drop_front())) {
-                Value extentValue = arith::ConstantIndexOp::create(rewriter, location, extent);
-                linear = arith::MulIOp::create(rewriter, location, linear, extentValue);
-                linear = arith::AddIOp::create(rewriter, location, linear, index);
-            }
-        }
-        Value selected =
-            spirv::CompositeExtractOp::create(rewriter, location, adaptor.getTensor(), ArrayRef<int32_t>{0});
-        for (int64_t index = 1; index < sourceType.getNumElements(); ++index) {
-            Value candidate = spirv::CompositeExtractOp::create(rewriter, location, adaptor.getTensor(),
-                                                                ArrayRef<int32_t>{static_cast<int32_t>(index)});
-            Value expected = arith::ConstantIndexOp::create(rewriter, location, index);
-            Value matches = arith::CmpIOp::create(rewriter, location, arith::CmpIPredicate::eq, linear, expected);
-            selected = arith::SelectOp::create(rewriter, location, matches, candidate, selected);
-        }
-        rewriter.replaceOp(op, selected);
-        return success();
-    }
-};
-
-template <typename Op> struct SpirvTensorElementwisePattern final : OpConversionPattern<Op> {
-    using OpConversionPattern<Op>::OpConversionPattern;
-    using OpAdaptor = typename Op::Adaptor;
-
-    LogicalResult matchAndRewrite(Op op, OpAdaptor adaptor, ConversionPatternRewriter &rewriter) const override {
-        auto arrayType =
-            dyn_cast_if_present<spirv::ArrayType>(this->getTypeConverter()->convertType(op.getResult().getType()));
-        if (!arrayType || adaptor.getOperands().size() != 2)
-            return failure();
-        SmallVector<Value> values;
-        for (unsigned index = 0; index < arrayType.getNumElements(); ++index) {
-            Value lhs = spirv::CompositeExtractOp::create(rewriter, op.getLoc(), adaptor.getOperands()[0],
-                                                          ArrayRef<int32_t>{static_cast<int32_t>(index)});
-            Value rhs = spirv::CompositeExtractOp::create(rewriter, op.getLoc(), adaptor.getOperands()[1],
-                                                          ArrayRef<int32_t>{static_cast<int32_t>(index)});
-            values.push_back(Op::create(rewriter, op.getLoc(), lhs, rhs));
-        }
-        rewriter.replaceOpWithNewOp<spirv::CompositeConstructOp>(op, arrayType, values);
-        return success();
-    }
-};
-
 Value extractFlatTensorElement(Location location, Value value, int64_t index, bool useSpirv,
                                ConversionPatternRewriter &rewriter) {
     if (isa<VectorType>(value.getType()))
@@ -154,6 +94,39 @@ Value extractFlatTensorElement(Location location, Value value, int64_t index, bo
         return spirv::CompositeExtractOp::create(rewriter, location, value,
                                                  ArrayRef<int32_t>{static_cast<int32_t>(index)});
     return LLVM::ExtractValueOp::create(rewriter, location, value, ArrayRef<int64_t>{index});
+}
+
+/// Reads one element of the flat register composite of a Tensor with `shape`. A runtime index reads a vector with a
+/// dynamic extract and an array through a function-local copy, because SPIR-V and LLVM index arrays dynamically only
+/// through a pointer.
+FailureOr<Value> extractTensorElement(Operation *op, ArrayRef<int64_t> shape, ValueRange sourceIndices,
+                                      ValueRange indices, Value composite, bool useSpirv,
+                                      ConversionPatternRewriter &rewriter) {
+    Location location = op->getLoc();
+    if (std::optional<int64_t> linear = constantLinearIndex(shape, sourceIndices))
+        return extractFlatTensorElement(location, composite, *linear, useSpirv, rewriter);
+    Value linear = linearTensorIndex(location, shape, indices, rewriter);
+    if (isa<VectorType>(composite.getType()))
+        return vector::ExtractOp::create(rewriter, location, composite, OpFoldResult(linear)).getResult();
+    auto array = dyn_cast<spirv::ArrayType>(composite.getType());
+    auto function = op->getParentOfType<gpu::GPUFuncOp>();
+    if (useSpirv && array && function) {
+        Value variable;
+        {
+            OpBuilder::InsertionGuard guard(rewriter);
+            rewriter.setInsertionPointToStart(&function.getBody().front());
+            variable = spirv::VariableOp::create(rewriter, location,
+                                                 spirv::PointerType::get(array, spirv::StorageClass::Function),
+                                                 spirv::StorageClass::Function, /*initializer=*/nullptr);
+        }
+        spirv::StoreOp::create(rewriter, location, variable, composite);
+        Value index = arith::IndexCastOp::create(rewriter, location, rewriter.getI32Type(), linear);
+        Value element = spirv::AccessChainOp::create(rewriter, location, variable, ValueRange{index});
+        return spirv::LoadOp::create(rewriter, location, element).getResult();
+    }
+    if (!useSpirv)
+        return extractLLVMArrayElement(op, composite, linear, rewriter);
+    return failure();
 }
 
 FailureOr<Value> constructFlatTensor(Location location, Type resultType, ArrayRef<Value> elements, bool useSpirv,
@@ -186,12 +159,36 @@ struct GpuTensorShapeIntrinsicPattern final : OpConversionPattern<IntrinsicOp> {
     LogicalResult matchAndRewrite(IntrinsicOp op, OpAdaptor adaptor,
                                   ConversionPatternRewriter &rewriter) const override {
         StringRef name = op.getName();
-        if (name != "broadcast" && name != "matmul")
+        if (name != "broadcast" && name != "matmul" && name != "dot")
             return failure();
         Type resultType = getTypeConverter()->convertType(op.getResult().getType());
         if (!resultType)
             return failure();
         Location location = op.getLoc();
+        if (name == "dot") {
+            // Vector operands take the shared value pattern; this one reduces Tensors lowered to arrays.
+            auto operandType = dyn_cast<RankedTensorType>(op.getOperand(0).getType());
+            if (!operandType || !operandType.hasStaticShape() || adaptor.getOperands().size() != 2 ||
+                isa<VectorType>(adaptor.getOperands()[0].getType()))
+                return failure();
+            Type elementType = operandType.getElementType();
+            const bool floating = isa<FloatType>(elementType);
+            Value sum =
+                arith::ConstantOp::create(rewriter, location, cast<TypedAttr>(rewriter.getZeroAttr(elementType)));
+            for (int64_t index = 0; index < operandType.getNumElements(); ++index) {
+                Value lhs = extractFlatTensorElement(location, adaptor.getOperands()[0], index, useSpirv, rewriter);
+                Value rhs = extractFlatTensorElement(location, adaptor.getOperands()[1], index, useSpirv, rewriter);
+                if (floating) {
+                    sum = arith::AddFOp::create(rewriter, location, sum,
+                                                arith::MulFOp::create(rewriter, location, lhs, rhs));
+                } else {
+                    sum = arith::AddIOp::create(rewriter, location, sum,
+                                                arith::MulIOp::create(rewriter, location, lhs, rhs));
+                }
+            }
+            rewriter.replaceOp(op, sum);
+            return success();
+        }
         SmallVector<Value> elements;
         if (name == "broadcast") {
             auto sourceType = dyn_cast<RankedTensorType>(op.getOperand(0).getType());
@@ -209,9 +206,9 @@ struct GpuTensorShapeIntrinsicPattern final : OpConversionPattern<IntrinsicOp> {
         } else {
             auto leftType = dyn_cast<RankedTensorType>(op.getOperand(0).getType());
             auto rightType = dyn_cast<RankedTensorType>(op.getOperand(1).getType());
-            if (!leftType || !rightType || adaptor.getOperands().size() != 2 ||
-                !isa<FloatType>(leftType.getElementType()))
+            if (!leftType || !rightType || adaptor.getOperands().size() != 2)
                 return failure();
+            const bool floating = isa<FloatType>(leftType.getElementType());
             FailureOr<StaticMatmulPlan> plan = getStaticMatmulPlan(leftType.getShape(), rightType.getShape());
             if (failed(plan))
                 return rewriter.notifyMatchFailure(op, "invalid matmul shape");
@@ -220,7 +217,7 @@ struct GpuTensorShapeIntrinsicPattern final : OpConversionPattern<IntrinsicOp> {
                 return failure();
             for (int64_t resultIndex = 0; resultIndex < *resultCount; ++resultIndex) {
                 Value sum = arith::ConstantOp::create(rewriter, location,
-                                                      rewriter.getFloatAttr(leftType.getElementType(), 0.0));
+                                                      cast<TypedAttr>(rewriter.getZeroAttr(leftType.getElementType())));
                 for (int64_t reduction = 0; reduction < plan->reduction; ++reduction) {
                     FailureOr<int64_t> leftIndex = getStaticMatmulLeftLinearIndex(*plan, resultIndex, reduction);
                     FailureOr<int64_t> rightIndex = getStaticMatmulRightLinearIndex(*plan, resultIndex, reduction);
@@ -230,8 +227,13 @@ struct GpuTensorShapeIntrinsicPattern final : OpConversionPattern<IntrinsicOp> {
                         extractFlatTensorElement(location, adaptor.getOperands()[0], *leftIndex, useSpirv, rewriter);
                     Value rhs =
                         extractFlatTensorElement(location, adaptor.getOperands()[1], *rightIndex, useSpirv, rewriter);
-                    Value product = arith::MulFOp::create(rewriter, location, lhs, rhs);
-                    sum = arith::AddFOp::create(rewriter, location, sum, product);
+                    if (floating) {
+                        sum = arith::AddFOp::create(rewriter, location, sum,
+                                                    arith::MulFOp::create(rewriter, location, lhs, rhs));
+                    } else {
+                        sum = arith::AddIOp::create(rewriter, location, sum,
+                                                    arith::MulIOp::create(rewriter, location, lhs, rhs));
+                    }
                 }
                 elements.push_back(sum);
             }
@@ -246,12 +248,18 @@ struct GpuTensorShapeIntrinsicPattern final : OpConversionPattern<IntrinsicOp> {
     bool useSpirv;
 };
 
+// Texture intrinsics stay intrinsics until SPIR-V conversion; this pass only converts their value types.
+bool isGpuTextureIntrinsic(IntrinsicOp op) {
+    return op.getName() == "texture_load" || op.getName() == "texture_store" || op.getName() == "texture_sample" ||
+           op.getName() == "texture_sample_bias";
+}
+
 struct GpuTextureIntrinsicTypePattern final : OpConversionPattern<IntrinsicOp> {
     using OpConversionPattern::OpConversionPattern;
 
     LogicalResult matchAndRewrite(IntrinsicOp op, OpAdaptor adaptor,
                                   ConversionPatternRewriter &rewriter) const override {
-        if (op.getName() != "texture_load" && op.getName() != "texture_store")
+        if (!isGpuTextureIntrinsic(op))
             return failure();
         SmallVector<Type> resultTypes;
         if (failed(getTypeConverter()->convertTypes(op->getResultTypes(), resultTypes)))
@@ -347,22 +355,11 @@ struct GpuFlatTensorExtractPattern final : OpConversionPattern<tensor::ExtractOp
         if (!sourceType || isa<VectorType>(adaptor.getTensor().getType()) ||
             adaptor.getIndices().size() != static_cast<size_t>(sourceType.getRank()))
             return failure();
-        Location location = op.getLoc();
-        Value linear = adaptor.getIndices().front();
-        for (auto [extent, index] :
-             llvm::zip_equal(sourceType.getShape().drop_front(), adaptor.getIndices().drop_front())) {
-            linear = arith::MulIOp::create(rewriter, location, linear,
-                                           arith::ConstantIndexOp::create(rewriter, location, extent));
-            linear = arith::AddIOp::create(rewriter, location, linear, index);
-        }
-        Value selected = extractFlatTensorElement(location, adaptor.getTensor(), 0, useSpirv, rewriter);
-        for (int64_t index = 1; index < sourceType.getNumElements(); ++index) {
-            Value candidate = extractFlatTensorElement(location, adaptor.getTensor(), index, useSpirv, rewriter);
-            Value expected = arith::ConstantIndexOp::create(rewriter, location, index);
-            Value matches = arith::CmpIOp::create(rewriter, location, arith::CmpIPredicate::eq, linear, expected);
-            selected = arith::SelectOp::create(rewriter, location, matches, candidate, selected);
-        }
-        rewriter.replaceOp(op, selected);
+        FailureOr<Value> element = extractTensorElement(op, sourceType.getShape(), op.getIndices(),
+                                                        adaptor.getIndices(), adaptor.getTensor(), useSpirv, rewriter);
+        if (failed(element))
+            return failure();
+        rewriter.replaceOp(op, *element);
         return success();
     }
 
@@ -377,13 +374,17 @@ template <typename Op> struct GpuFlatTensorElementwisePattern final : OpConversi
     LogicalResult matchAndRewrite(Op op, OpAdaptor adaptor, ConversionPatternRewriter &rewriter) const override {
         auto sourceType = dyn_cast<RankedTensorType>(op.getResult().getType());
         Type resultType = this->getTypeConverter()->convertType(op.getResult().getType());
-        if (!sourceType || isa<VectorType>(resultType) || adaptor.getOperands().size() != 2)
+        if (!sourceType || !resultType || isa<VectorType>(resultType))
             return failure();
         SmallVector<Value> elements;
+        SmallVector<Value> operands;
         for (int64_t index = 0; index < sourceType.getNumElements(); ++index) {
-            Value lhs = extractFlatTensorElement(op.getLoc(), adaptor.getOperands()[0], index, useSpirv, rewriter);
-            Value rhs = extractFlatTensorElement(op.getLoc(), adaptor.getOperands()[1], index, useSpirv, rewriter);
-            elements.push_back(Op::create(rewriter, op.getLoc(), lhs, rhs));
+            operands.clear();
+            for (Value operand : adaptor.getOperands())
+                operands.push_back(extractFlatTensorElement(op.getLoc(), operand, index, useSpirv, rewriter));
+            elements.push_back(
+                Op::create(rewriter, op.getLoc(), TypeRange{sourceType.getElementType()}, operands, op->getAttrs())
+                    ->getResult(0));
         }
         FailureOr<Value> result = constructFlatTensor(op.getLoc(), resultType, elements, useSpirv, rewriter);
         if (failed(result))
@@ -526,78 +527,11 @@ struct GpuAggregateTensorGetPattern final : OpConversionPattern<TensorGetOp> {
         auto sourceType = dyn_cast<TensorType>(op.getInput().getType());
         if (!sourceType || adaptor.getIndices().size() != sourceType.getShape().size())
             return failure();
-        Location location = op.getLoc();
-        Value linear = adaptor.getIndices().front();
-        for (auto [dimension, index] :
-             llvm::zip_equal(sourceType.getShape().drop_front(), adaptor.getIndices().drop_front())) {
-            Value extent = arith::ConstantIndexOp::create(rewriter, location, dimension);
-            linear = arith::MulIOp::create(rewriter, location, linear, extent);
-            linear = arith::AddIOp::create(rewriter, location, linear, index);
-        }
-        int64_t elementCount = 1;
-        for (int64_t dimension : sourceType.getShape())
-            elementCount *= dimension;
-        auto extract = [&](int64_t index) -> Value {
-            if (useSpirv)
-                return spirv::CompositeExtractOp::create(rewriter, location, adaptor.getInput(),
-                                                         ArrayRef<int32_t>{static_cast<int32_t>(index)});
-            return LLVM::ExtractValueOp::create(rewriter, location, adaptor.getInput(), ArrayRef<int64_t>{index});
-        };
-        int64_t constantLinear = 0;
-        bool hasConstantIndices = true;
-        for (auto [dimension, index] : llvm::zip_equal(sourceType.getShape(), adaptor.getIndices())) {
-            if (auto cast = index.getDefiningOp<arith::IndexCastOp>())
-                index = cast.getIn();
-            auto constant = index.getDefiningOp<arith::ConstantOp>();
-            auto value = constant ? dyn_cast<IntegerAttr>(constant.getValue()) : IntegerAttr{};
-            if (!value || value.getInt() < 0 || value.getInt() >= dimension) {
-                hasConstantIndices = false;
-                break;
-            }
-            constantLinear = constantLinear * dimension + value.getInt();
-        }
-        if (hasConstantIndices) {
-            rewriter.replaceOp(op, extract(constantLinear));
-            return success();
-        }
-        Value selected = extract(0);
-        for (int64_t index = 1; index < elementCount; ++index) {
-            Value candidate = extract(index);
-            Value expected = arith::ConstantIndexOp::create(rewriter, location, index);
-            Value matches = arith::CmpIOp::create(rewriter, location, arith::CmpIPredicate::eq, linear, expected);
-            if (useSpirv) {
-                std::function<Value(Type, Value, Value)> selectValue = [&](Type type, Value whenTrue,
-                                                                           Value whenFalse) -> Value {
-                    if (auto structType = dyn_cast<spirv::StructType>(type)) {
-                        SmallVector<Value> fields;
-                        for (unsigned field = 0; field < structType.getNumElements(); ++field) {
-                            Value trueField = spirv::CompositeExtractOp::create(
-                                rewriter, location, whenTrue, ArrayRef<int32_t>{static_cast<int32_t>(field)});
-                            Value falseField = spirv::CompositeExtractOp::create(
-                                rewriter, location, whenFalse, ArrayRef<int32_t>{static_cast<int32_t>(field)});
-                            fields.push_back(selectValue(structType.getElementType(field), trueField, falseField));
-                        }
-                        return spirv::CompositeConstructOp::create(rewriter, location, structType, fields);
-                    }
-                    if (auto arrayType = dyn_cast<spirv::ArrayType>(type)) {
-                        SmallVector<Value> elements;
-                        for (unsigned element = 0; element < arrayType.getNumElements(); ++element) {
-                            Value trueElement = spirv::CompositeExtractOp::create(
-                                rewriter, location, whenTrue, ArrayRef<int32_t>{static_cast<int32_t>(element)});
-                            Value falseElement = spirv::CompositeExtractOp::create(
-                                rewriter, location, whenFalse, ArrayRef<int32_t>{static_cast<int32_t>(element)});
-                            elements.push_back(selectValue(arrayType.getElementType(), trueElement, falseElement));
-                        }
-                        return spirv::CompositeConstructOp::create(rewriter, location, arrayType, elements);
-                    }
-                    return spirv::SelectOp::create(rewriter, location, type, matches, whenTrue, whenFalse);
-                };
-                selected = selectValue(candidate.getType(), candidate, selected);
-            } else {
-                selected = arith::SelectOp::create(rewriter, location, matches, candidate, selected);
-            }
-        }
-        rewriter.replaceOp(op, selected);
+        FailureOr<Value> element = extractTensorElement(op, sourceType.getShape(), op.getIndices(),
+                                                        adaptor.getIndices(), adaptor.getInput(), useSpirv, rewriter);
+        if (failed(element))
+            return failure();
+        rewriter.replaceOp(op, *element);
         return success();
     }
 
@@ -726,7 +660,7 @@ struct VernonLowerGPUTensorsPass final : PassWrapper<VernonLowerGPUTensorsPass, 
                 // register tensors must remain composites even when another
                 // GPU backend could represent them as one register vector.
                 if (tensor.getRank() != 0 && tensor.getNumElements() >= 2 &&
-                    tensor.getNumElements() <= kSpirvVectorElementLimit)
+                    tensor.getNumElements() <= kNativeVectorElementLimit)
                     return VectorType::get({tensor.getNumElements()}, tensor.getElementType());
                 const unsigned stride = std::max<unsigned>(tensor.getElementType().getIntOrFloatBitWidth() / 8, 1);
                 return spirv::ArrayType::get(tensor.getElementType(), static_cast<unsigned>(tensor.getNumElements()),
@@ -794,23 +728,19 @@ struct VernonLowerGPUTensorsPass final : PassWrapper<VernonLowerGPUTensorsPass, 
         RewritePatternSet patterns(context);
         populateVernonSharedValuePatterns(converter, patterns);
         if (useSpirvTupleAbi)
-            patterns.add<SpirvTensorConstantPattern, SpirvTensorExtractPattern, SpirvTensorFromElementsPattern,
-                         SpirvTensorSplatPattern, SpirvTensorElementwisePattern<arith::AddFOp>,
-                         SpirvTensorElementwisePattern<arith::SubFOp>, SpirvTensorElementwisePattern<arith::MulFOp>,
-                         SpirvTensorElementwisePattern<arith::DivFOp>, SpirvTensorElementwisePattern<arith::AddIOp>,
-                         SpirvTensorElementwisePattern<arith::SubIOp>, SpirvTensorElementwisePattern<arith::MulIOp>>(
-                converter, context);
+            patterns.add<SpirvTensorConstantPattern, SpirvTensorFromElementsPattern, SpirvTensorSplatPattern>(converter,
+                                                                                                              context);
         patterns.add<GpuAggregateTensorConstructPattern, GpuAggregateTensorGetPattern, GpuStructCreatePattern,
                      GpuStructGetPattern, GpuTupleCreatePattern, GpuTupleGetPattern>(converter, context,
                                                                                      useSpirvTupleAbi);
         patterns.add<GpuTensorShapeIntrinsicPattern, GpuFlatTensorConstructPattern, GpuFlatTensorFromElementsPattern,
                      GpuFlatTensorSplatPattern, GpuFlatTensorExtractPattern>(converter, context, useSpirvTupleAbi);
         patterns.add<GpuTextureIntrinsicTypePattern>(converter, context);
-        patterns.add<GpuFlatTensorElementwisePattern<arith::AddFOp>, GpuFlatTensorElementwisePattern<arith::SubFOp>,
-                     GpuFlatTensorElementwisePattern<arith::MulFOp>, GpuFlatTensorElementwisePattern<arith::DivFOp>,
-                     GpuFlatTensorElementwisePattern<arith::AddIOp>, GpuFlatTensorElementwisePattern<arith::SubIOp>,
-                     GpuFlatTensorElementwisePattern<arith::MulIOp>>(converter, context, useSpirvTupleAbi);
+        addVernonElementwisePatterns<GpuFlatTensorElementwisePattern>(patterns, converter, context, useSpirvTupleAbi);
         patterns.add<GpuFuncSignatureConversionPattern>(converter, context);
+        populateFunctionOpInterfaceTypeConversionPattern<func::FuncOp>(patterns, converter);
+        populateCallOpTypeConversionPattern(patterns, converter);
+        populateReturnOpTypeConversionPattern(patterns, converter);
 
         ConversionTarget target(*context);
         target.addLegalDialect<vector::VectorDialect>();
@@ -833,9 +763,12 @@ struct VernonLowerGPUTensorsPass final : PassWrapper<VernonLowerGPUTensorsPass, 
             [&](Operation *operation) { return converter.isLegal(operation); });
         target.addDynamicallyLegalOp<gpu::GPUFuncOp>(
             [&](gpu::GPUFuncOp op) { return converter.isSignatureLegal(op.getFunctionType()); });
-        target.addDynamicallyLegalOp<IntrinsicOp>([&](IntrinsicOp op) {
-            return (op.getName() == "texture_load" || op.getName() == "texture_store") && converter.isLegal(op);
-        });
+        target.addDynamicallyLegalOp<func::FuncOp>(
+            [&](func::FuncOp op) { return converter.isSignatureLegal(op.getFunctionType()); });
+        target.addDynamicallyLegalOp<func::CallOp, func::ReturnOp>(
+            [&](Operation *op) { return converter.isLegal(op); });
+        target.addDynamicallyLegalOp<IntrinsicOp>(
+            [&](IntrinsicOp op) { return isGpuTextureIntrinsic(op) && converter.isLegal(op); });
         target.markUnknownOpDynamicallyLegal([&](Operation *operation) { return converter.isLegal(operation); });
         populateVernonSharedValueStructuralTypeConversions(converter, patterns, target);
 

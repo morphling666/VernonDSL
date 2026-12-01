@@ -1,5 +1,6 @@
 #include "mlir/Dialect/VernonProgram/Transforms/VernonProgramVjp.h"
 
+#include "VernonProgramCapabilities.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -10,6 +11,7 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Verifier.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
@@ -39,11 +41,19 @@ FailureOr<Type> cotangentType(Type type, Operation *scope) {
     return getAutodiffDerivativeType(type, module, "read");
 }
 
+// A gradient lives in Storage: a Storage operand's in a Storage of its shape, a Value's in a Storage of one element of
+// its derivative type, so that every gradient a node writes is accumulated the same way, wherever the node runs.
+FailureOr<Type> gradientStorageType(FailureOr<Type> derivative, Operation *scope, StringRef access) {
+    if (failed(derivative) || isa<TensorViewType>(*derivative))
+        return derivative;
+    return Type(TensorViewType::get(scope->getContext(), *derivative, {}, access, "device"));
+}
+
 FailureOr<Type> gradientDestType(Type type, Operation *scope) {
     ModuleOp module = scope->getParentOfType<ModuleOp>();
     if (!module)
         return failure();
-    return getAutodiffDerivativeType(type, module, "write");
+    return gradientStorageType(getAutodiffDerivativeType(type, module, "write"), scope, "write");
 }
 
 ProgramLanguageAbi derivativeLanguageAbi(Type primalType, ProgramLanguageAbi primalAbi, Type derivativeType,
@@ -51,6 +61,8 @@ ProgramLanguageAbi derivativeLanguageAbi(Type primalType, ProgramLanguageAbi pri
     ModuleOp module = scope->getParentOfType<ModuleOp>();
     if (!module)
         return {};
+    if (auto view = dyn_cast<TensorViewType>(derivativeType); view && !isa<TensorViewType>(primalType))
+        derivativeType = view.getElementType();
     FailureOr<SmallVector<StringRef>> leaves =
         getAutodiffDerivativeLogicalLeafDtypes(primalType, module, primalAbi.leaves);
     if (failed(leaves))
@@ -169,11 +181,53 @@ Value createDestinationPassingCompute(OpBuilder &builder, Location location, Str
     return result;
 }
 
+// The values from `value` back to a zeroed allocation of the backward graph that is its Storage, following each
+// compute result to the operand it writes, when every earlier value is used only as the next one's write dest; empty
+// when the Storage may be one the caller holds, such as a public cotangent, or is read along the way.
+SmallVector<Value> ownedZeroChain(Value value) {
+    SmallVector<Value> chain;
+    while (value) {
+        if (!chain.empty() && !value.hasOneUse())
+            return {};
+        chain.push_back(value);
+        Operation *defining = value.getDefiningOp();
+        if (!defining)
+            return {};
+        if (auto intrinsic = dyn_cast<IntrinsicOp>(defining))
+            return intrinsic.getName() == "zeros" || intrinsic.getName() == "zeros_like" ? chain : SmallVector<Value>{};
+        auto compute = dyn_cast<ComputeOp>(defining);
+        auto sources =
+            compute ? compute->getAttrOfType<DenseI64ArrayAttr>("vernon_program.result_resource_sources") : nullptr;
+        const unsigned result = cast<OpResult>(value).getResultNumber();
+        if (!sources || result >= sources.size() || sources[result] < 0 ||
+            sources[result] >= static_cast<int64_t>(compute->getNumOperands()))
+            return {};
+        value = compute->getOperand(static_cast<unsigned>(sources[result]));
+    }
+    return {};
+}
+
+bool sameStorageType(Type left, Type right) {
+    auto leftView = dyn_cast<TensorViewType>(left);
+    auto rightView = dyn_cast<TensorViewType>(right);
+    return leftView && rightView && leftView.getElementType() == rightView.getElementType() &&
+           leftView.getShape() == rightView.getShape() && leftView.getAddressSpace() == rightView.getAddressSpace();
+}
+
+// Whether `storage` is the gradient Storage of a Value of type `value`: one element of it.
+bool isValueStorageOf(Type storage, Type value) {
+    auto view = dyn_cast<TensorViewType>(storage);
+    return view && !isa<TensorViewType>(value) && view.getShape().empty() && view.getElementType() == value;
+}
+
+// A Value adjoint of Program Value operations moves into its gradient Storage by the Storage copy, whose source binds
+// a Value by value.
 Value copyValue(OpBuilder &builder, Location location, Value source, Type destType, Value like = {},
                 bool forceBoundaryCopy = false) {
     if (source.getType() == destType && !forceBoundaryCopy)
         return source;
-    if (!isa<TensorViewType>(source.getType()) || !isa<TensorViewType>(destType))
+    if (!isa<TensorViewType>(destType) ||
+        (!isa<TensorViewType>(source.getType()) && !isValueStorageOf(destType, source.getType())))
         return {};
     Value dest = createZero(builder, location, destType, like ? like : source);
     if (!dest)
@@ -183,7 +237,11 @@ Value copyValue(OpBuilder &builder, Location location, Value source, Type destTy
 }
 
 Value addValues(OpBuilder &builder, Location location, Value left, Value right) {
-    if (left.getType() != right.getType())
+    if (isValueStorageOf(left.getType(), right.getType()))
+        right = copyValue(builder, location, right, left.getType());
+    else if (isValueStorageOf(right.getType(), left.getType()))
+        left = copyValue(builder, location, left, right.getType());
+    if (!left || !right || left.getType() != right.getType())
         return {};
     if (isa<TensorViewType>(left.getType())) {
         Value dest = createZero(builder, location, left.getType(), left);
@@ -350,6 +408,8 @@ FailureOr<SmallVector<Value>> buildComputeVjp(ComputeOp operation, const Autodif
     }
     if (context.resultCotangents.size() != cotangentResults.size())
         return operation.emitOpError("Program VJP cotangent count does not match active results");
+    if (operation.getCounts())
+        return operation.emitOpError("Program VJP cannot differentiate a dispatch sized by device workgroup counts");
     SmallVector<Attribute> operandNames;
     SmallVector<Attribute> operandRoles;
     SmallVector<Attribute> operandSources;
@@ -372,14 +432,26 @@ FailureOr<SmallVector<Value>> buildComputeVjp(ComputeOp operation, const Autodif
         operandSources.push_back(name);
         operandAccesses.push_back(builder.getStringAttr("read"));
     }
-    for (unsigned index : cotangentResults) {
+    auto overwritten = operation->getAttrOfType<ArrayAttr>("vernon_program.overwritten_results");
+    const unsigned firstCotangent = operands.size() - context.resultCotangents.size();
+    SmallVector<unsigned> consumedOperands;
+    for (auto [position, index] : llvm::enumerate(cotangentResults)) {
         if (index >= operation.getResultNames().size())
             return operation.emitOpError("Program VJP cotangent does not name an active result");
         Attribute name = operation.getResultNames()[index];
         operandNames.push_back(builder.getStringAttr(("cotangent." + cast<StringAttr>(name).getValue()).str()));
         operandRoles.push_back(builder.getStringAttr("cotangent"));
         operandSources.push_back(name);
-        operandAccesses.push_back(builder.getStringAttr("read"));
+        // The kernel's last store of an element it may write twice consumes that element's cotangent, on a copy.
+        const bool consumed = overwritten && llvm::is_contained(overwritten.getValue(), name);
+        if (consumed) {
+            Value &operand = operands[firstCotangent + position];
+            operand = copyValue(builder, context.location, operand, operand.getType(), {}, true);
+            if (!operand)
+                return operation.emitOpError("Program VJP cannot copy an overwritten result's cotangent");
+            consumedOperands.push_back(firstCotangent + position);
+        }
+        operandAccesses.push_back(builder.getStringAttr(consumed ? "read_write" : "read"));
     }
 
     SmallVector<Type> resultTypes;
@@ -391,34 +463,37 @@ FailureOr<SmallVector<Value>> buildComputeVjp(ComputeOp operation, const Autodif
     for (unsigned index : context.activeOperandIndices) {
         if (isWriteOnlyProgramOperand(operation, index))
             continue;
-        FailureOr<Type> type = derivativeType(operation.getOperand(index).getType(), operation);
+        FailureOr<Type> type =
+            gradientStorageType(derivativeType(operation.getOperand(index).getType(), operation), operation, "write");
         if (failed(type))
             continue;
         Attribute name = index < operation.getOperandNames().size() ? operation.getOperandNames()[index]
                                                                     : builder.getStringAttr(std::to_string(index));
-        ProgramLanguageAbi abi;
-        if (isa<TensorViewType>(*type)) {
-            Value dest = createZero(builder, context.location, *type, context.getPrimalOperand(index));
-            if (!dest)
-                return operation.emitOpError("Program VJP cannot allocate a nested gradient dest");
-            resultResourceSources.push_back(static_cast<int64_t>(operands.size()));
-            operands.push_back(dest);
-            operandNames.push_back(builder.getStringAttr(nestedVjpGradientDestName(cast<StringAttr>(name).getValue())));
-            operandRoles.push_back(builder.getStringAttr("gradient"));
-            operandSources.push_back(name);
-            operandAccesses.push_back(builder.getStringAttr("write"));
-            abi = getProgramValueLanguageAbi(dest);
-        } else {
-            resultResourceSources.push_back(-1);
-            abi = derivativeLanguageAbi(context.getPrimalOperand(index), *type);
-        }
+        Value dest = createZero(builder, context.location, *type, context.getPrimalOperand(index));
+        if (!dest)
+            return operation.emitOpError("Program VJP cannot allocate a nested gradient dest");
+        resultResourceSources.push_back(static_cast<int64_t>(operands.size()));
+        operands.push_back(dest);
+        operandNames.push_back(builder.getStringAttr(nestedVjpGradientDestName(cast<StringAttr>(name).getValue())));
+        operandRoles.push_back(builder.getStringAttr("gradient"));
+        operandSources.push_back(name);
+        operandAccesses.push_back(builder.getStringAttr("write"));
         resultTypes.push_back(*type);
         resultNames.push_back(name);
         resultRoles.push_back(builder.getStringAttr("gradient"));
-        resultDtypeRows.push_back(programLanguageAbiLeafArray(builder.getContext(), abi));
+        resultDtypeRows.push_back(programLanguageAbiLeafArray(builder.getContext(), getProgramValueLanguageAbi(dest)));
     }
     if (resultTypes.empty())
         return contributions;
+    // Every write produces a Storage version, so a consumed cotangent copy is an in-place result after the gradients.
+    for (unsigned operand : consumedOperands) {
+        resultResourceSources.push_back(static_cast<int64_t>(operand));
+        resultTypes.push_back(operands[operand].getType());
+        resultNames.push_back(operandNames[operand]);
+        resultRoles.push_back(builder.getStringAttr("cotangent"));
+        resultDtypeRows.push_back(
+            programLanguageAbiLeafArray(builder.getContext(), getProgramValueLanguageAbi(operands[operand])));
+    }
 
     OperationState state(context.location, ComputeOp::getOperationName());
     state.addOperands(operands);
@@ -463,8 +538,26 @@ FailureOr<SmallVector<Value>> buildComputeVjp(ComputeOp operation, const Autodif
     for (unsigned index : context.activeOperandIndices) {
         if (isWriteOnlyProgramOperand(operation, index))
             continue;
-        if (succeeded(derivativeType(operation.getOperand(index).getType(), operation)))
-            contributions[index] = vjp->getResult(result++);
+        if (failed(derivativeType(operation.getOperand(index).getType(), operation)))
+            continue;
+        Value contribution = vjp->getResult(result++);
+        // An in-place operand's kernel gradient holds only what the kernel changed (VernonStructuredVjp's buffer
+        // seeds); the elements it leaves alone pass the result's cotangent through, which is added here once.
+        const StringRef name = index < operation.getOperandNames().size()
+                                   ? cast<StringAttr>(operation.getOperandNames()[index]).getValue()
+                                   : StringRef();
+        for (auto [cotangent, resultIndex] : llvm::enumerate(cotangentResults)) {
+            if (name.empty() || cast<StringAttr>(operation.getResultNames()[resultIndex]).getValue() != name ||
+                !isa<TensorViewType>(contribution.getType()))
+                continue;
+            Value passed = copyValue(builder, context.location, context.resultCotangents[cotangent],
+                                     contribution.getType(), context.getPrimalOperand(index));
+            Value sum = passed ? addValues(builder, context.location, passed, contribution) : Value{};
+            if (!sum)
+                return operation.emitOpError("Program VJP cannot pass an in-place operand's cotangent through");
+            contribution = sum;
+        }
+        contributions[index] = contribution;
     }
     return contributions;
 }
@@ -543,6 +636,34 @@ FailureOr<SmallVector<Value>> buildProgramMatmulVjp(IntrinsicOp operation, const
                               reduceSumToType(context.builder, context.location, rightGradient, rightType)};
 }
 
+// Returns the boundary owning `path` and the projection into it.
+std::optional<std::pair<unsigned, StringRef>> findBoundaryPrefix(const llvm::StringMap<unsigned> &boundaries,
+                                                                 StringRef path) {
+    std::optional<std::pair<unsigned, StringRef>> found;
+    size_t foundSize = 0;
+    for (const auto &candidate : boundaries) {
+        StringRef name = candidate.getKey();
+        if (!isDottedPathPrefix(name, path))
+            continue;
+        if (!found || name.size() > foundSize) {
+            found = {candidate.getValue(), path.size() == name.size() ? StringRef{} : path.drop_front(name.size() + 1)};
+            foundSize = name.size();
+        }
+    }
+    return found;
+}
+
+// Checked before wrt resolution and per-kernel autodiff analysis, which would otherwise fail on texture operations
+// with a less specific diagnostic.
+LogicalResult rejectOpaqueBoundaries(func::FuncOp primal) {
+    const auto opaque = [](Type type) { return isa<vernon::TextureType, vernon::SamplerType>(type); };
+    if (llvm::none_of(primal.getArgumentTypes(), opaque) && llvm::none_of(primal.getResultTypes(), opaque))
+        return success();
+    namespace capabilities = ::vernon::program_capabilities;
+    const capabilities::Entry &capability = capabilities::get(capabilities::Id::OpaqueResourceVjp);
+    return primal.emitError() << StringRef(capability.diagnostic.data(), capability.diagnostic.size());
+}
+
 } // namespace
 
 FailureOr<SmallVector<unsigned>> resolveProgramWrtBoundaryIndices(func::FuncOp primal,
@@ -558,18 +679,23 @@ FailureOr<SmallVector<unsigned>> resolveProgramWrtBoundaryIndices(func::FuncOp p
     llvm::BitVector selected(primal.getNumArguments());
     SmallVector<unsigned> indices;
     for (StringRef path : publicPaths) {
-        auto [root, suffix] = path.split('.');
-        auto boundary = boundaries.find(root);
-        if (path.empty() || root.empty() || boundary == boundaries.end() ||
-            !selectsDifferentiableBoundaryLeaf(primal.getArgument(boundary->second).getType(),
-                                               primal->getParentOfType<ModuleOp>(), suffix)) {
+        std::optional<std::pair<unsigned, StringRef>> boundary = findBoundaryPrefix(boundaries, path);
+        if (!path.empty() && !boundary &&
+            llvm::any_of(boundaries.keys(), [&](StringRef name) { return isDottedPathPrefix(path, name); })) {
+            primal.emitError() << "Program VJP wrt path '" << path
+                               << "' names params; select its leaves by dotted name";
+            return failure();
+        }
+        if (path.empty() || !boundary ||
+            !selectsDifferentiableBoundaryLeaf(primal.getArgument(boundary->first).getType(),
+                                               primal->getParentOfType<ModuleOp>(), boundary->second)) {
             primal.emitError("Program VJP wrt path does not identify a unique primal boundary");
             return failure();
         }
-        if (selected.test(boundary->second))
+        if (selected.test(boundary->first))
             continue;
-        selected.set(boundary->second);
-        indices.push_back(boundary->second);
+        selected.set(boundary->first);
+        indices.push_back(boundary->first);
     }
     return indices;
 }
@@ -587,32 +713,24 @@ FailureOr<SmallVector<unsigned>> resolveProgramCotangentBoundaryIndices(func::Fu
     llvm::BitVector selected(primal.getNumResults());
     SmallVector<unsigned> indices;
     for (StringRef path : publicPaths) {
-        auto boundary = boundaries.end();
-        StringRef suffix;
-        for (auto candidate = boundaries.begin(); candidate != boundaries.end(); ++candidate) {
-            StringRef name = candidate->getKey();
-            if (path != name && !(path.starts_with(name) && path.size() > name.size() && path[name.size()] == '.'))
-                continue;
-            if (boundary == boundaries.end() || name.size() > boundary->getKey().size()) {
-                boundary = candidate;
-                suffix = path.size() == name.size() ? StringRef{} : path.drop_front(name.size() + 1);
-            }
-        }
-        if (path.empty() || boundary == boundaries.end() ||
-            !selectsDifferentiableBoundaryLeaf(primal.getResultTypes()[boundary->second],
-                                               primal->getParentOfType<ModuleOp>(), suffix)) {
+        std::optional<std::pair<unsigned, StringRef>> boundary = findBoundaryPrefix(boundaries, path);
+        if (path.empty() || !boundary ||
+            !selectsDifferentiableBoundaryLeaf(primal.getResultTypes()[boundary->first],
+                                               primal->getParentOfType<ModuleOp>(), boundary->second)) {
             primal.emitError("Program VJP output path does not identify a unique primal boundary");
             return failure();
         }
-        if (selected.test(boundary->second))
+        if (selected.test(boundary->first))
             continue;
-        selected.set(boundary->second);
-        indices.push_back(boundary->second);
+        selected.set(boundary->first);
+        indices.push_back(boundary->first);
     }
     return indices;
 }
 
 LogicalResult buildProgramVjp(func::FuncOp primal, const ProgramVjpOptions &options) {
+    if (failed(rejectOpaqueBoundaries(primal)))
+        return failure();
     if (!llvm::hasSingleElement(primal.getBody()))
         return primal.emitError("Program VJP requires one straight-line entry block");
     auto returnOp = dyn_cast<func::ReturnOp>(primal.getBody().front().getTerminator());
@@ -677,6 +795,15 @@ LogicalResult buildProgramVjp(func::FuncOp primal, const ProgramVjpOptions &opti
     forward->removeAttr("vernon.stage");
     moduleBuilder.insert(forward);
 
+    // An operand needs a gradient only when it depends on a wrt input; a kernel asked for the gradient of a constant
+    // operand (a scalar factor) computes it anyway, often with a workgroup reduction.
+    DenseSet<Value> varied;
+    for (unsigned index : wrtIndices)
+        varied.insert(primal.getArgument(index));
+    for (Operation *operation : primalOperations)
+        if (llvm::any_of(operation->getOperands(), [&](Value operand) { return varied.contains(operand); }))
+            varied.insert(operation->getResults().begin(), operation->getResults().end());
+
     llvm::DenseSet<Operation *> activeNestedComputes;
     {
         DenseMap<Value, char> live;
@@ -690,7 +817,7 @@ LogicalResult buildProgramVjp(func::FuncOp primal, const ProgramVjpOptions &opti
                 if (isWriteOnlyProgramOperand(operation, index))
                     continue;
                 live[operand] = 1;
-                if (succeeded(derivativeType(operand.getType(), operation)))
+                if (varied.contains(operand) && succeeded(derivativeType(operand.getType(), operation)))
                     activeOperands.push_back(static_cast<unsigned>(index));
             }
             if (auto compute = dyn_cast<ComputeOp>(operation);
@@ -819,7 +946,7 @@ LogicalResult buildProgramVjp(func::FuncOp primal, const ProgramVjpOptions &opti
             // buffer. Write-only dests are kernel outputs / cotangents.
             if (isWriteOnlyProgramOperand(operation, index))
                 continue;
-            if (succeeded(derivativeType(operand.getType(), operation)))
+            if (varied.contains(operand) && succeeded(derivativeType(operand.getType(), operation)))
                 activeOperands.push_back(index);
         }
         for (auto [index, result] : llvm::enumerate(operation->getResults())) {
@@ -834,6 +961,9 @@ LogicalResult buildProgramVjp(func::FuncOp primal, const ProgramVjpOptions &opti
         }
         if (resultCotangents.empty())
             return operation->emitError("Program VJP active operation has no result cotangents");
+        // An empty operand list means every operand to the rules; a node independent of wrt contributes nothing.
+        if (activeOperands.empty())
+            continue;
         AutodiffVjpBuildContext context{builder,          operation->getLoc(), primalOperands, primalResults,
                                         resultCotangents, activeOperands,      activeResults};
         FailureOr<SmallVector<Value>> contributions = failure();
@@ -871,13 +1001,24 @@ LogicalResult buildProgramVjp(func::FuncOp primal, const ProgramVjpOptions &opti
     }
 
     SmallVector<Value> gradients;
+    // A public gradient is newly owned, write-only Storage. An adjoint already in a zeroed allocation of this graph
+    // that is only ever written, and that no other gradient is in, becomes the gradient as it is, retyped to the
+    // write-only public type; any other is copied, since it may be the caller's cotangent or be read.
+    llvm::DenseSet<Value> published;
     for (unsigned index : wrtIndices) {
         Value primalArgument = primal.getArgument(index);
         Value gradient = adjoints.lookup(primalArgument);
         Type publicType = backwardResults[gradients.size()];
+        SmallVector<Value> chain = gradient && gradient.use_empty() && sameStorageType(gradient.getType(), publicType)
+                                       ? ownedZeroChain(gradient)
+                                       : SmallVector<Value>{};
+        const bool inPlace = !chain.empty() && published.insert(chain.back()).second;
+        if (inPlace)
+            for (Value link : chain)
+                link.setType(publicType);
         if (!gradient)
             gradient = createZero(builder, primal.getLoc(), publicType, lookupPrimal(primalArgument));
-        else if (isa<TensorViewType>(publicType))
+        else if (isa<TensorViewType>(publicType) && !inPlace)
             gradient = copyValue(builder, primal.getLoc(), gradient, publicType, lookupPrimal(primalArgument), true);
         else if (gradient.getType() != publicType)
             gradient = copyValue(builder, primal.getLoc(), gradient, publicType, lookupPrimal(primalArgument));
@@ -886,6 +1027,18 @@ LogicalResult buildProgramVjp(func::FuncOp primal, const ProgramVjpOptions &opti
         gradients.push_back(gradient);
     }
     func::ReturnOp::create(builder, primal.getLoc(), gradients);
+    // Kernel VJPs return a gradient for every differentiable operand, so contributions to inputs outside wrt are
+    // dead. Erasing them precedes the capture sweep so residuals only they read are dropped too.
+    SmallVector<Operation *> dead;
+    do {
+        dead.clear();
+        backward.walk([&](Operation *operation) {
+            if (operation != backward && isOpTriviallyDead(operation))
+                dead.push_back(operation);
+        });
+        for (Operation *operation : dead)
+            operation->erase();
+    } while (!dead.empty());
     llvm::BitVector unusedCaptures(backward.getNumArguments());
     for (unsigned index = 0; index < retainedValues.size(); ++index)
         if (backward.getArgument(index).use_empty())
@@ -939,6 +1092,8 @@ struct VernonProgramVjpPass final : PassWrapper<VernonProgramVjpPass, OperationP
                 "Program VJP requires exactly one function marked vernon_program.graph = \"primal\"");
             return signalPassFailure();
         }
+        if (failed(rejectOpaqueBoundaries(primals.front())))
+            return signalPassFailure();
         if (selected.wrtBoundaryIndices.empty()) {
             SmallVector<StringRef> publicPaths;
             publicPaths.reserve(wrt.size());

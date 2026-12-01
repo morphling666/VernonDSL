@@ -1,3 +1,5 @@
 CMakeLists.txt text eol=lf
 *.cmake text eol=lf
 .cmake-format text eol=lf
+source/tests/fuzz/** -text
+*.sh text eol=lf

@@ -181,6 +181,7 @@ const char *physicalValueProfileName(VernonRuntimeBackend backend, const std::st
     case VERNON_RUNTIME_CUDA:
         return "cuda_kernel_parameter";
     case VERNON_RUNTIME_VULKAN:
+    case VERNON_RUNTIME_DIRECTX12:
         if (transport == "push_constant")
             return "vulkan_push_constant";
         if (transport == "uniform_buffer")
@@ -192,10 +193,6 @@ const char *physicalValueProfileName(VernonRuntimeBackend backend, const std::st
             return "opengl_native_uniform";
         if (transport == "uniform_buffer")
             return "vulkan_std140_uniform_buffer";
-        return "vulkan_std430_storage_buffer";
-    case VERNON_RUNTIME_DIRECTX12:
-        if (transport == "uniform_buffer" || transport == "push_constant")
-            return "directx_constant_buffer";
         return "vulkan_std430_storage_buffer";
     case VERNON_RUNTIME_METAL:
         return "metal_constant_buffer";
@@ -264,6 +261,11 @@ bool parseReflection(const nlohmann::json &root, const std::string &selected, Re
             argument.sourceName = value.value("vernon.source_name", "");
             argument.kind = value["kind"].get<std::string>();
             argument.autodiffRole = value.value("vernon.autodiff_role", value.value("role", ""));
+            argument.access = value.value("access", "");
+            if (const auto layout = value.find("value_layout"); layout != value.end() && layout->is_object())
+                if (const auto leaves = layout->find("leaves"); leaves != layout->end() && leaves->is_array())
+                    argument.canonicalBytes =
+                        leaves->size() == 1 && (*leaves)[0].value("scalar_count", uint64_t{0}) == 1;
             argument.dtype =
                 pipelineDataType(value.value("vernon.dtype", value.value("dtype", value.value("type", ""))));
             if (value.contains("index")) {
@@ -627,9 +629,9 @@ std::optional<VernonProgramArgumentKind> pipelineArgumentKind(const std::string 
 std::optional<VernonDataType> pipelineDataType(const std::string &dtype) {
     if (dtype == "bool")
         return VERNON_DATA_BOOL;
-    if (dtype == "i32")
+    if (dtype == "i32" || dtype == "si32")
         return VERNON_DATA_I32;
-    if (dtype == "u32")
+    if (dtype == "u32" || dtype == "ui32")
         return VERNON_DATA_U32;
     if (dtype == "f16")
         return VERNON_DATA_F16;
@@ -637,8 +639,20 @@ std::optional<VernonDataType> pipelineDataType(const std::string &dtype) {
         return VERNON_DATA_F32;
     if (dtype == "f64")
         return VERNON_DATA_F64;
-    if (dtype == "u8")
+    if (dtype == "u8" || dtype == "ui8")
         return VERNON_DATA_U8;
+    return std::nullopt;
+}
+
+std::optional<IntegerScalarType> integerScalarType(const std::string &dtype) {
+    if (dtype == "u32" || dtype == "ui32")
+        return IntegerScalarType{4, false};
+    if (dtype == "i32" || dtype == "si32")
+        return IntegerScalarType{4, true};
+    if (dtype == "u64" || dtype == "ui64" || dtype == "index")
+        return IntegerScalarType{8, false};
+    if (dtype == "i64" || dtype == "si64")
+        return IntegerScalarType{8, true};
     return std::nullopt;
 }
 
@@ -683,14 +697,14 @@ bool configureImageBindingLayout(const Parameter &parameter, VernonRuntimeProvid
         return false;
     layout.image_dimension = *dimension;
     if (parameter.bindingRole == "sampled") {
-        if (parameter.sampleResultClass != "float")
+        if (parameter.sampleResultClass == VERNON_IMAGE_SAMPLE_NONE)
             return false;
-        layout.sample_result_class = VERNON_IMAGE_SAMPLE_FLOAT;
+        layout.sample_result_class = parameter.sampleResultClass;
         return true;
     }
     if (parameter.bindingRole != "storage")
         return false;
-    const auto format = artifactTextureFormat(parameter.exactStorageFormat);
+    const auto format = artifactStorageFormat(parameter.exactStorageFormat);
     if (!format)
         return false;
     layout.storage_image_format = *format;

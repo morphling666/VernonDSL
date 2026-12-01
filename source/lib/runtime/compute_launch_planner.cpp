@@ -1,7 +1,7 @@
 #include "compute_launch_planner.h"
 
 #include "pipeline_metadata.h"
-#include "program_execution/program_boundary_contract.h"
+#include "program_boundary_contract.h"
 #include "tensor_bridge.h"
 
 #include <algorithm>
@@ -55,9 +55,8 @@ bool metadataTensorValid(const VernonTensorView &tensor, uint32_t rank, int64_t 
     if (!valueLayoutValid(tensor.element_layout) || !tensor.element_layout.byte_size || tensor.rank != rank ||
         (rank && (!tensor.shape || !tensor.byte_strides)) || tensor.byte_offset % tensor.element_layout.byte_size ||
         tensor.byte_offset > tensor.byte_size || (tensor.storage == VERNON_TENSOR_HOST && !tensor.host_data) ||
-        (tensor.storage == VERNON_TENSOR_RHI_RESOURCE &&
-         (tensor.resource.offset >= tensor.resource.size ||
-          tensor.byte_size > tensor.resource.size - tensor.resource.offset))) {
+        (tensor.storage == VERNON_TENSOR_DEVICE_RESOURCE &&
+         (tensor.resource.size == 0 || tensor.byte_size > tensor.resource.size))) {
         error = "TensorView metadata source has an invalid rank or element layout";
         return false;
     }
@@ -144,6 +143,12 @@ bool metadataTensorValid(const VernonTensorView &tensor, uint32_t rank, int64_t 
     return true;
 }
 
+bool metadataArgument(const StageBindingPlan &stagePlan, const ParameterUse &use) {
+    const MetadataCarrier *carrier = stageMetadataCarrier(stagePlan, "compute");
+    return carrier && std::any_of(carrier->fields.begin(), carrier->fields.end(),
+                                  [&](const MetadataFieldIdentity &field) { return field.argument == use.index; });
+}
+
 const VernonProgramArgument *findArgument(const VernonStageInvocationDescriptor &invocation, uint32_t slot) {
     for (size_t index = 0; index < invocation.argument_count; ++index)
         if (invocation.arguments[index].slot == slot)
@@ -191,14 +196,20 @@ bool planComputeArguments(const StageBindingPlan &stagePlan, const VernonStageIn
                 plan.assignedArguments[use.index] = 1;
                 continue;
             }
+            if (supplied.kind == VERNON_PROGRAM_SAMPLER) {
+                if (parameter.kind != "sampler" || !supplied.resource.resource.value)
+                    return fail(error, "compute sampler argument is invalid");
+                argument = ComputeSamplerArgument{supplied.resource};
+                plan.assignedArguments[use.index] = 1;
+                continue;
+            }
             if (supplied.kind != VERNON_PROGRAM_TENSOR)
                 return fail(error, "compute argument kind is unsupported");
-            if (supplied.tensor.storage == VERNON_TENSOR_RHI_RESOURCE) {
+            if (supplied.tensor.storage == VERNON_TENSOR_DEVICE_RESOURCE) {
                 if (!supplied.tensor.resource.identity || !supplied.tensor.resource.resource.value ||
-                    supplied.tensor.resource.offset >= supplied.tensor.resource.size ||
-                    supplied.tensor.byte_offset > supplied.tensor.resource.size ||
+                    supplied.tensor.resource.size == 0 || supplied.tensor.byte_offset > supplied.tensor.resource.size ||
                     supplied.tensor.byte_size > supplied.tensor.resource.size || !tensorFitsAllocation(supplied.tensor))
-                    return fail(error, "compute RHI Tensor view is invalid");
+                    return fail(error, "compute device Tensor view is invalid");
                 argument = ComputeTensorArgument{supplied.tensor.resource};
             } else {
                 if (use.interfaceKind == "storage") {
@@ -244,11 +255,7 @@ bool planComputeArguments(const StageBindingPlan &stagePlan, const VernonStageIn
                             {plan.hostTensorStorageCount - 1, supplied.tensor, std::move(layout).value()});
                 }
             }
-            const bool metadataArgument =
-                stagePlan.metadataCarrier &&
-                std::any_of(stagePlan.metadataCarrier->fields.begin(), stagePlan.metadataCarrier->fields.end(),
-                            [&](const MetadataFieldIdentity &field) { return field.argument == use.index; });
-            if (metadataArgument) {
+            if (metadataArgument(stagePlan, use)) {
                 auto *tensor = std::get_if<ComputeTensorArgument>(&argument);
                 if (!tensor)
                     return fail(error, "metadata carrier field is attached to a non-storage Tensor argument");
@@ -293,6 +300,15 @@ std::vector<uint8_t> &PlannedComputeLaunch::appendHostTensorStorage() {
 
 bool materializeMetadataCarrier(const MetadataCarrier &carrier, const std::vector<ComputeLaunchArgument> &arguments,
                                 std::vector<uint8_t> &payload, std::string &error) {
+    std::vector<const VernonTensorView *> views(arguments.size());
+    for (size_t index = 0; index < arguments.size(); ++index)
+        if (const auto *tensor = std::get_if<ComputeTensorArgument>(&arguments[index]))
+            views[index] = tensor->tensorView;
+    return materializeTensorViewMetadata(carrier, views, payload, error);
+}
+
+bool materializeTensorViewMetadata(const MetadataCarrier &carrier, const std::vector<const VernonTensorView *> &views,
+                                   std::vector<uint8_t> &payload, std::string &error) {
     payload.clear();
     const bool i32 = carrier.representation == "i32";
     const bool i64 = carrier.representation == "i64";
@@ -316,7 +332,7 @@ bool materializeMetadataCarrier(const MetadataCarrier &carrier, const std::vecto
                 return false;
             }
     }
-    std::vector<uint8_t> validated(arguments.size());
+    std::vector<uint8_t> validated(views.size());
     std::vector<uint8_t> initialized(carrier.members.size());
     payload.assign(static_cast<size_t>(carrier.size), 0);
     for (size_t memberIndex = 0; memberIndex < carrier.members.size(); ++memberIndex) {
@@ -340,13 +356,12 @@ bool materializeMetadataCarrier(const MetadataCarrier &carrier, const std::vecto
             }
         }
         const MetadataFieldIdentity &field = carrier.fields[member.semanticOrdinal];
-        if (field.argument >= arguments.size()) {
+        if (field.argument >= views.size()) {
             error = "metadata field references an unknown argument";
             payload.clear();
             return false;
         }
-        const auto *tensorArgument = std::get_if<ComputeTensorArgument>(&arguments[field.argument]);
-        const VernonTensorView *tensor = tensorArgument ? tensorArgument->tensorView : nullptr;
+        const VernonTensorView *tensor = views[field.argument];
         if (!tensor) {
             error = "metadata field source is not a TensorView";
             payload.clear();
@@ -420,8 +435,8 @@ bool planComputeInvocation(const StageBindingPlan &stagePlan, const VernonStageI
         const VernonProgramArgument *argument = findArgument(invocation, parameter.slot);
         if (!argument)
             return fail(error, "pipeline argument kind does not match layout");
-        if (parameter.kind == "image") {
-            if (argument->kind != VERNON_PROGRAM_IMAGE)
+        if (parameter.kind == "image" || parameter.kind == "sampler") {
+            if (argument->kind != (parameter.kind == "image" ? VERNON_PROGRAM_IMAGE : VERNON_PROGRAM_SAMPLER))
                 return fail(error, "pipeline argument kind does not match layout");
             continue;
         }
@@ -435,8 +450,7 @@ bool planComputeInvocation(const StageBindingPlan &stagePlan, const VernonStageI
         const VernonValueAccess requiredAccess = parameter.access == "read"    ? VERNON_ACCESS_READ
                                                  : parameter.access == "write" ? VERNON_ACCESS_WRITE
                                                                                : VERNON_ACCESS_READ_WRITE;
-        const bool accessCompatible =
-            parameter.access.empty() || program_execution::valueAccessSatisfies(requiredAccess, tensor.access);
+        const bool accessCompatible = parameter.access.empty() || valueAccessSatisfies(requiredAccess, tensor.access);
         if (tensor.struct_size < sizeof(VernonTensorView)) {
             error = "pipeline Tensor argument '" + parameter.name + "' structure is incomplete";
             return false;
@@ -452,7 +466,7 @@ bool planComputeInvocation(const StageBindingPlan &stagePlan, const VernonStageI
         }
         if (tensor.access > VERNON_ACCESS_READ_WRITE || !accessCompatible)
             return fail(error, "pipeline Tensor argument access does not match reflection");
-        if (tensor.storage != VERNON_TENSOR_HOST && tensor.storage != VERNON_TENSOR_RHI_RESOURCE)
+        if (tensor.storage != VERNON_TENSOR_HOST && tensor.storage != VERNON_TENSOR_DEVICE_RESOURCE)
             return fail(error, "pipeline Tensor argument storage kind is invalid");
         if (!tensorFitsAllocation(tensor)) {
             auto requiredSpan = tensorRequiredSpan(tensor);
@@ -466,13 +480,7 @@ bool planComputeInvocation(const StageBindingPlan &stagePlan, const VernonStageI
         if (tensor.access != VERNON_ACCESS_READ && !tensorByteLayoutInjective(tensor))
             return fail(error, "writable pipeline Tensor argument must have an injective byte layout");
         for (const ParameterUse &use : parameter.uses) {
-            if (use.stage != "compute" && use.stage != stagePlan.compute)
-                continue;
-            const bool metadataArgument =
-                stagePlan.metadataCarrier &&
-                std::any_of(stagePlan.metadataCarrier->fields.begin(), stagePlan.metadataCarrier->fields.end(),
-                            [&](const MetadataFieldIdentity &field) { return field.argument == use.index; });
-            if (!metadataArgument)
+            if ((use.stage != "compute" && use.stage != stagePlan.compute) || !metadataArgument(stagePlan, use))
                 continue;
             if (tensor.rank != use.shape.size() || (tensor.rank && (!tensor.shape || !tensor.byte_strides)) ||
                 !tensor.element_layout.byte_size || tensor.byte_offset % tensor.element_layout.byte_size)
@@ -527,10 +535,10 @@ bool planComputeInvocation(const StageBindingPlan &stagePlan, const VernonStageI
                        false;
     if (!planComputeArguments(stagePlan, invocation, plan, error))
         return false;
-    if (stagePlan.metadataCarrier) {
-        if (!materializeMetadataCarrier(*stagePlan.metadataCarrier, plan.arguments, plan.metadataPayload, error))
+    if (const MetadataCarrier *carrier = stageMetadataCarrier(stagePlan, "compute")) {
+        if (!materializeMetadataCarrier(*carrier, plan.arguments, plan.metadataPayload, error))
             return false;
-        plan.metadataAlignment = static_cast<size_t>(stagePlan.metadataCarrier->alignment);
+        plan.metadataAlignment = static_cast<size_t>(carrier->alignment);
     }
     return true;
 }

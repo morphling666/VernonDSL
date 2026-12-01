@@ -7,16 +7,23 @@
 #include "compiler_target_test_utils.h"
 
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/BinaryFormat/COFF.h"
+#include "llvm/Object/COFF.h"
+#include "llvm/Object/ObjectFile.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/SHA256.h"
+#include "llvm/Support/thread.h"
 
 #include <cstdint>
 #include <cstring>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <stdio.h>
 #include <string.h>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 TEST(CompilerBackendTestMatrix, EnumeratesCanonicalCompilerRuntimePairs) {
@@ -44,10 +51,70 @@ TEST(CompilerProgramAbi, RejectsGraphicsDtypeMismatchBeforeRuntime) {
     llvm::json::Array shape{int64_t{2}};
     llvm::json::Object compiled{{"kind", "value"}, {"dtype", "i32"}, {"shape", llvm::json::Array{int64_t{2}}}};
     const vernon::compiler::ProgramEndpointExpectation expected{
-        llvm::StringRef("f32"), &shape, nullptr, nullptr, {}, {}, false, false};
+        llvm::StringRef("f32"), &shape, nullptr, nullptr, {}, false, false};
     std::string error;
     EXPECT_FALSE(vernon::compiler::verifyProgramEndpointAbi(expected, compiled, error));
     EXPECT_NE(error.find("dtype"), std::string::npos);
+}
+
+// COFF folds duplicate definitions through COMDAT sections rather than weak
+// symbols; every other object format marks the definition weak.
+static bool isFoldableDefinition(const llvm::object::SymbolRef &symbol) {
+    llvm::Expected<uint32_t> flags = symbol.getFlags();
+    if (!flags) {
+        llvm::consumeError(flags.takeError());
+        return false;
+    }
+    if ((*flags & llvm::object::SymbolRef::SF_Weak) != 0)
+        return true;
+    const auto *coff = llvm::dyn_cast<llvm::object::COFFObjectFile>(symbol.getObject());
+    if (coff == nullptr)
+        return false;
+    llvm::Expected<llvm::object::section_iterator> section = symbol.getSection();
+    if (!section) {
+        llvm::consumeError(section.takeError());
+        return false;
+    }
+    return *section != coff->section_end() &&
+           (coff->getCOFFSection(**section)->Characteristics & llvm::COFF::IMAGE_SCN_LNK_COMDAT) != 0;
+}
+
+static void expectSelfRegisteringCpuObject(VernonStringView object, const char *constructorSection) {
+    llvm::Expected<std::unique_ptr<llvm::object::ObjectFile>> parsed = llvm::object::ObjectFile::createObjectFile(
+        llvm::MemoryBufferRef(llvm::StringRef(object.data, object.size), "module"));
+    ASSERT_TRUE(static_cast<bool>(parsed)) << llvm::toString(parsed.takeError());
+    size_t entryDefinitions = 0;
+    bool importsRegistration = false;
+    bool importsUnregistration = false;
+    for (const llvm::object::SymbolRef &symbol : (*parsed)->symbols()) {
+        llvm::Expected<llvm::StringRef> name = symbol.getName();
+        ASSERT_TRUE(static_cast<bool>(name)) << llvm::toString(name.takeError());
+        llvm::Expected<uint32_t> flags = symbol.getFlags();
+        ASSERT_TRUE(static_cast<bool>(flags)) << llvm::toString(flags.takeError());
+        const bool undefined = (*flags & llvm::object::SymbolRef::SF_Undefined) != 0;
+        // Mach-O prefixes C symbols with an underscore.
+        const llvm::StringRef unprefixed = name->starts_with("_v") ? name->drop_front() : *name;
+        if (undefined && unprefixed == "vernonRuntimeRegisterStaticCpuEntries")
+            importsRegistration = true;
+        if (undefined && unprefixed == "vernonRuntimeUnregisterStaticCpuEntries")
+            importsUnregistration = true;
+        if (!undefined && (*flags & llvm::object::SymbolRef::SF_Global) != 0 && unprefixed.contains("_vernon_cpu_")) {
+            ++entryDefinitions;
+            EXPECT_TRUE(isFoldableDefinition(symbol)) << name->str();
+        }
+    }
+    EXPECT_GT(entryDefinitions, 0u);
+    EXPECT_TRUE(importsRegistration);
+    EXPECT_TRUE(importsUnregistration);
+    if (constructorSection == nullptr)
+        return;
+    bool hasConstructorSection = false;
+    for (const llvm::object::SectionRef &section : (*parsed)->sections()) {
+        llvm::Expected<llvm::StringRef> name = section.getName();
+        ASSERT_TRUE(static_cast<bool>(name)) << llvm::toString(name.takeError());
+        hasConstructorSection = hasConstructorSection || *name == constructorSection;
+    }
+    EXPECT_TRUE(hasConstructorSection) << constructorSection;
 }
 
 static int view_contains(VernonStringView value, const char *needle) {
@@ -347,6 +414,18 @@ module {
     EXPECT_TRUE(view_contains(vernonCompileResultGetDiagnostics(mismatched), "does not match"));
     vernonCompileResultDestroy(mismatched);
 
+    nlohmann::json reorderedPlan = reflection;
+    nlohmann::json &planValues = reorderedPlan.at("program_plan").at("values");
+    ASSERT_GE(planValues.size(), 2u);
+    std::swap(planValues.at(0), planValues.at(1));
+    const std::string reorderedBytes = reorderedPlan.dump();
+    VernonCompileResult *reordered =
+        vernonCompilerFinalizeProgram(compiler, reorderedBytes.data(), reorderedBytes.size(), &kernel, 1);
+    ASSERT_NE(reordered, nullptr);
+    EXPECT_EQ(vernonCompileResultGetStatus(reordered), VERNON_STATUS_INVALID_ARGUMENT);
+    EXPECT_TRUE(view_contains(vernonCompileResultGetDiagnostics(reordered), "does not have id 0"));
+    vernonCompileResultDestroy(reordered);
+
     vernonCompileResultDestroy(finalized);
     vernonCompileResultDestroy(compiled);
     vernonCompileResultDestroy(planned);
@@ -457,9 +536,17 @@ module {
               canonical_sha256(result.at("stage_contracts").at(firstRequest)));
     EXPECT_EQ(canonical.at("stages").at(secondRequest).at("contract_hash"),
               canonical_sha256(result.at("stage_contracts").at(secondRequest)));
-    EXPECT_TRUE(
-        result.at("stage_contracts").at(firstRequest).at("reflection").at("metadata_carrier").contains("fields"));
-    EXPECT_TRUE(result.at("target_implementations").at(firstRequest).at("metadata_carrier").contains("interface_plan"));
+    EXPECT_TRUE(result.at("stage_contracts")
+                    .at(firstRequest)
+                    .at("reflection")
+                    .at("metadata_carriers")
+                    .at("compute")
+                    .contains("fields"));
+    EXPECT_TRUE(result.at("target_implementations")
+                    .at(firstRequest)
+                    .at("metadata_carriers")
+                    .at("compute")
+                    .contains("interface_plan"));
 
     vernonCompileResultDestroy(finalized);
     vernonCompileResultDestroy(compiled);
@@ -647,7 +734,7 @@ module {
     EXPECT_EQ(contract.at("reflection").at("graphics").at("topology"), "triangle_list");
     EXPECT_EQ(contract.at("reflection").at("graphics").at("fragment_outputs").at(0).at("location"), 0);
     EXPECT_EQ(contract.at("reflection").at("required_features"),
-              nlohmann::json::array({"vertex_feature", "fragment_feature"}));
+              nlohmann::json::array({"fragment_feature", "vertex_feature"}));
     EXPECT_EQ(canonical.at("stages").at(requestId).at("contract_hash"), canonical_sha256(contract));
     EXPECT_EQ(result.at("target_implementations").at(requestId).at("target"), "metal");
     EXPECT_EQ(result.at("target_implementations").at(requestId).at("metadata").at("resource_slots").size(), 2u);
@@ -1306,7 +1393,8 @@ module attributes {vernon_program.vjp_wrt = ["source"]} {
     EXPECT_EQ(graphs.at(0).at("direction"), "forward");
     EXPECT_EQ(graphs.at(1).at("direction"), "backward");
     const nlohmann::json &requests = reflection.at("kernel_compile_requests");
-    ASSERT_EQ(requests.size(), 8u);
+    // The fan-in add writes a zeroed allocation of the backward graph, which is the public gradient without a copy.
+    ASSERT_EQ(requests.size(), 7u);
     EXPECT_TRUE(std::any_of(requests.begin(), requests.end(), [](const nlohmann::json &request) {
         return request.at("implementation_hint") == "vernon.builtin.add";
     }));
@@ -1318,14 +1406,14 @@ module attributes {vernon_program.vjp_wrt = ["source"]} {
         const auto hint = request.at("implementation_hint").get<std::string>();
         return hint.size() >= 4 && hint.compare(hint.size() - 4, 4, ".vjp") == 0;
     }));
-    EXPECT_EQ(reflection.at("program_plan").at("values").size(), 19u);
+    EXPECT_EQ(reflection.at("program_plan").at("values").size(), 17u);
     const nlohmann::json &signature = reflection.at("program_plan").at("signature");
     EXPECT_EQ(signature.at("inputs"), nlohmann::json::array({{{"value", 0}, {"path", "source"}}}));
     EXPECT_EQ(signature.at("outputs"),
               nlohmann::json::array({{{"value", 1}, {"path", "left"}}, {{"value", 3}, {"path", "right"}}}));
     EXPECT_EQ(signature.at("cotangents"),
               nlohmann::json::array({{{"value", 5}, {"path", "left"}}, {{"value", 6}, {"path", "right"}}}));
-    EXPECT_EQ(signature.at("gradients"), nlohmann::json::array({{{"value", 18}, {"path", "source"}}}));
+    EXPECT_EQ(signature.at("gradients"), nlohmann::json::array({{{"value", 16}, {"path", "source"}}}));
     EXPECT_EQ(signature.at("captures"), nlohmann::json::array({0, 1, 2, 3, 4}));
 
     vernonCompileResultDestroy(planned);
@@ -2360,6 +2448,13 @@ TEST(CompilerCApi, ValidatesAndCompilesAllTargets) {
 #endif
     ASSERT_TRUE(view_contains(vernonCompileResultGetReflection(cpu_compile), "__vernon_cpu_"));
     ASSERT_TRUE(view_contains(vernonCompileResultGetReflection(cpu_compile), "_add_vectors"));
+#if defined(_WIN32)
+    expectSelfRegisteringCpuObject(vernonCompileResultGetArtifactData(cpu_compile, 0), ".CRT$XCU");
+#elif defined(__APPLE__)
+    expectSelfRegisteringCpuObject(vernonCompileResultGetArtifactData(cpu_compile, 0), "__mod_init_func");
+#else
+    expectSelfRegisteringCpuObject(vernonCompileResultGetArtifactData(cpu_compile, 0), ".init_array");
+#endif
     VernonCpuEntryPoint add_vectors = vernonCompileResultGetCpuEntry(cpu_compile, "add_vectors", 11);
     ASSERT_TRUE(add_vectors != NULL);
     float cpu_arguments[8] = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f};
@@ -2395,6 +2490,7 @@ TEST(CompilerCApi, ValidatesAndCompilesAllTargets) {
     ASSERT_TRUE((unsigned char)ios_object.data[1] == 0xfa);
     ASSERT_TRUE((unsigned char)ios_object.data[2] == 0xed);
     ASSERT_TRUE((unsigned char)ios_object.data[3] == 0xfe);
+    expectSelfRegisteringCpuObject(ios_object, "__mod_init_func");
     ASSERT_TRUE(vernonCompileResultGetCpuEntry(ios_cpu_compile, "add_vectors", 11) == NULL);
     vernonCompileResultDestroy(ios_cpu_compile);
 
@@ -2416,6 +2512,8 @@ TEST(CompilerCApi, ValidatesAndCompilesAllTargets) {
     ASSERT_TRUE((unsigned char)wasm_object.data[1] == 0x61);
     ASSERT_TRUE((unsigned char)wasm_object.data[2] == 0x73);
     ASSERT_TRUE((unsigned char)wasm_object.data[3] == 0x6d);
+    // Wasm records constructors in the linking metadata, not in a section.
+    expectSelfRegisteringCpuObject(wasm_object, nullptr);
     ASSERT_TRUE(view_contains(vernonCompileResultGetReflection(wasm_cpu_compile), "wasm32-unknown-emscripten"));
     ASSERT_TRUE(view_contains(vernonCompileResultGetReflection(wasm_cpu_compile), "__vernon_cpu_"));
     ASSERT_TRUE(vernonCompileResultGetCpuEntry(wasm_cpu_compile, "add_vectors", 11) == NULL);
@@ -2547,6 +2645,72 @@ TEST(CompilerCApi, ValidatesAndCompilesAllTargets) {
     vernonCompileResultDestroy(cpu_texture_compile);
 
     vernonCompilerDestroy(context);
+}
+
+TEST(CompilerCApi, CompilesDeepControlFlowFromASmallStackThread) {
+    // SPIRV-Cross proves a loop variable unused after the loop by recursively walking every block from the loop's merge
+    // block, one frame per block. Each scf.if after the loop stores, so it stays a branch.
+    constexpr int branchCount = 2000;
+    const std::string viewType = "!vernon.tensor_view<f32, [1], \"read_write\", \"device\">";
+    std::string module = "module attributes {" VERNON_MLIR_VERSION_ATTRIBUTES "} {\n"
+                         "  func.func @deep(%values: " +
+                         viewType +
+                         " {vernon.interface = \"resource\", vernon.set = 0 : i64, vernon.binding = 0 : i64}) "
+                         "attributes {vernon.entry, vernon.stage = \"compute\", "
+                         "vernon.workgroup_size = array<i32: 1, 1, 1>} {\n"
+                         "    %zero = arith.constant 0 : index\n"
+                         "    %one = arith.constant 1 : index\n"
+                         "    %four = arith.constant 4 : index\n"
+                         "    %threshold = arith.constant 0.0 : f32\n"
+                         "    %acc0 = scf.for %i = %zero to %four step %one iter_args(%sum = %threshold) -> (f32) {\n"
+                         "      %loaded = \"vernon.load\"(%values, %zero) : (" +
+                         viewType +
+                         ", index) -> f32\n"
+                         "      %next = arith.addf %sum, %loaded : f32\n"
+                         "      scf.yield %next : f32\n"
+                         "    }\n";
+    for (int branch = 0; branch < branchCount; ++branch) {
+        const std::string index = std::to_string(branch);
+        const std::string next = std::to_string(branch + 1);
+        module += "    %v" + index + " = \"vernon.load\"(%values, %zero) : (" + viewType + ", index) -> f32\n";
+        module += "    %c" + index + " = arith.cmpf ogt, %v" + index + ", %threshold : f32\n";
+        module += "    %acc" + next + " = scf.if %c" + index + " -> (f32) {\n";
+        module += "      %s" + index + " = arith.addf %acc" + index + ", %v" + index + " : f32\n";
+        module += "      \"vernon.store\"(%s" + index + ", %values, %zero) : (f32, " + viewType + ", index) -> ()\n";
+        module += "      scf.yield %s" + index + " : f32\n";
+        module += "    } else {\n";
+        module += "      scf.yield %acc" + index + " : f32\n";
+        module += "    }\n";
+    }
+    module += "    \"vernon.store\"(%acc" + std::to_string(branchCount) + ", %values, %zero) : (f32, " + viewType +
+              ", index) -> ()\n"
+              "    return\n"
+              "  }\n"
+              "}\n";
+
+    VernonCompilerContext *compiler = vernonCompilerCreate();
+    ASSERT_TRUE(compiler);
+    vernon::tests::BackendTestRequirements requirements;
+    requirements.compute = true;
+    for (const vernon::tests::BackendTestRow &backend : vernon::tests::backendTestMatrix) {
+        const vernon::tests::BackendProbeResult probe =
+            vernon::tests::probeCompilerBackend(compiler, backend, requirements);
+        if (!probe.available()) {
+            EXPECT_TRUE(probe.skippable()) << probe.reason;
+            continue;
+        }
+        SCOPED_TRACE(backend.name);
+        VernonCompileResult *result = nullptr;
+        llvm::thread caller(std::optional<unsigned>(256u << 10), [&] {
+            result = vernonCompilerCompileMlir(compiler, module.data(), module.size(), backend.compiler);
+        });
+        caller.join();
+        ASSERT_TRUE(result);
+        EXPECT_EQ(vernonCompileResultGetStatus(result), VERNON_STATUS_OK) << std::string_view(
+            vernonCompileResultGetDiagnostics(result).data, vernonCompileResultGetDiagnostics(result).size);
+        vernonCompileResultDestroy(result);
+    }
+    vernonCompilerDestroy(compiler);
 }
 
 TEST(CompilerCApi, IgnoresOptionalInputVersionMetadata) {

@@ -83,8 +83,9 @@ Every graphics Node references three canonical Program controls:
 - **DynamicState**: viewport, scissor, stencil reference, blend constants, and
   other supported dynamic backend state.
 
-Controls are bound on `VernonProgramInvocation`. They are not shader
-parameters and do not use Stage endpoint slots.
+Controls are a linked schedule's PASS, DRAW and DYNAMIC slots
+(`VernonSchedule.h`). They are not shader parameters and do not use Stage
+endpoint slots.
 
 Programs may declare static defaults where the manifest contract permits.
 Runtime never infers vertex or index counts from shader inputs.
@@ -123,9 +124,24 @@ ImageView is a descriptor-bearing alias of image Storage. Program Value
 origins retain parent version and exact subresource range; the physical
 allocation format belongs to the Storage descriptor.
 
+Every backend uses one coordinate convention, the one Direct3D 12, Metal and
+WebGPU define. Vulkan reaches it with a negative-height viewport and OpenGL
+with a vertex y flip and depth remap ([runtime design](../runtime/design.md)
+section 10):
+
+- Normalized device y = +1 is image row 0, the first row a host upload
+  writes and a readback returns.
+- Clip depth is [0, w]: normalized device z 0 is the near plane, and a depth
+  attachment stores z / w.
+- Framebuffer coordinates, `fragment_coord()`, viewport, scissor and render
+  area have their origin at the top-left corner of row 0, and y grows with
+  the row index.
+- Winding is evaluated in normalized device coordinates with y up, so
+  `counter_clockwise` names the same triangles on every backend.
+
 ## 7. Render-scope planning
 
-The private Command DAG may fuse adjacent graphics Nodes into one native
+Linking may fuse adjacent graphics Nodes into one native
 render pass when all of the following hold:
 
 - attachment views and geometry are compatible;
@@ -169,21 +185,18 @@ buffers and images flow through ordinary Program Values and Storage versions.
 The resolved transfer and hazard plan orders producer writes, graphics reads,
 attachment transitions, and publications.
 
-`ProgramGraph` may link separately cooked graphics Programs into that same
-static Program DAG before physical resolve. Child-local boundary names are not
+`ProgramGraph` may compose separately cooked graphics Programs, whose pass
+fragments link into one schedule. Child-local boundary names are not
 flattened. A graph connection maps each attachment transition to one symbolic
 Image Storage version chain, and only an explicitly exported graph boundary
-becomes public. The graph invocation binds the concrete framebuffer view to
-the imported Image Storage once.
+becomes public. Each pass's render-pass control names the concrete
+framebuffer view it renders to.
 
-Global resolve groups adjacent graphics Nodes into static fusion-candidate
-regions only when symbolic attachment identity and subresources, format,
-sample count, version continuity, intervening hazards, and backend capabilities
-permit fusion. Each candidate boundary retains both resolved fused and split
-execution paths.
+Adjacent graphics passes are fusion candidates only when attachment identity
+and subresources, format, sample count, intervening hazards, and backend
+capabilities permit fusion.
 
-Invocation materialization selects between those pre-resolved paths using the
-bound image identity, render area, attachment geometry, and
+The pass planner decides each call, using the bound image identity, render area, attachment geometry, and
 load/store/clear/resolve controls. Compatible controls materialize one native
 scope; incompatible controls materialize the split path without changing
 logical ordering, barriers, or publication. Any transfer or barrier command

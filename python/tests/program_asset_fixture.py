@@ -22,6 +22,15 @@ def matrix_vertex(
 
 
 @vd.vertex
+def spilled_uniform_vertex(
+    projection: Annotated[vd.Matrix[vd.f32, 4, 4], vd.uniform()],
+    view: Annotated[vd.Matrix[vd.f32, 4, 4], vd.uniform()],
+    model: Annotated[vd.Matrix[vd.f32, 4, 4], vd.uniform()],
+) -> Annotated[vd.Vector[vd.f32, 4], vd.builtin("position")]:
+    return vd.matmul(projection, vd.matmul(view, vd.matmul(model, vd.Vector([0.0, 0.0, 0.0, 1.0]))))
+
+
+@vd.vertex
 def signed_uniform_vertex(
     budget: Annotated[vd.i32, vd.uniform()],
 ) -> Annotated[vd.Vector[vd.f32, 4], vd.builtin("position")]:
@@ -88,6 +97,15 @@ def sampled_fragment(
     return vd.texture_sample(image, sampler, vd.Vector([0.5, 0.5]))
 
 
+@vd.fragment
+def spilled_uniform_fragment(
+    first: Annotated[vd.Matrix[vd.f32, 4, 4], vd.uniform()],
+    second: Annotated[vd.Matrix[vd.f32, 4, 4], vd.uniform()],
+    third: Annotated[vd.Matrix[vd.f32, 4, 4], vd.uniform()],
+) -> vd.Vector[vd.f32, 4]:
+    return vd.matmul(first, vd.matmul(second, vd.matmul(third, vd.Vector([0.0, 0.0, 0.0, 1.0]))))
+
+
 @vd.kernel(workgroup_size=(1, 1, 1))
 def scale(
     values: vd.TensorView[vd.f32, (vd.dyn,), vd.read_write],
@@ -96,6 +114,11 @@ def scale(
 ) -> None:
     index = gid[0]
     values[index] = values[index] * factor
+
+
+class InPlaceScale(vd.Module):
+    def forward(self, values: vd.TensorView[vd.f32, (vd.dyn,), vd.read_write], factor: vd.f32) -> None:
+        scale(values, factor, grid=(4, 1, 1))
 
 
 @vd.kernel(workgroup_size=(1, 1, 1))
@@ -163,11 +186,84 @@ u32_vertex_asset = vertex_format_asset("u32", u32_vertex)
 f32_vertex_asset = vertex_format_asset("f32", indexed_vertex)
 
 
+def winding_asset(name: str, front_face: vd.FrontFace):
+    return vd.program_asset(
+        id=f"pipelines/{name}_winding",
+        program=vd.pipeline(
+            resource_only_vertex,
+            solid_fragment,
+            state=vd.graphics_state(
+                rasterization=vd.RasterizationState(cull_mode=vd.CullMode.BACK, front_face=front_face),
+            ),
+            targets=vd.target_formats(colors={0: vd.rgba8_unorm}),
+        ),
+        variants=({},),
+    )
+
+
+counter_clockwise_asset = winding_asset("counter_clockwise", vd.FrontFace.COUNTER_CLOCKWISE)
+clockwise_asset = winding_asset("clockwise", vd.FrontFace.CLOCKWISE)
+
+
+fixed_function_state_asset = vd.program_asset(
+    id="pipelines/fixed_function_state",
+    program=vd.pipeline(
+        resource_only_vertex,
+        solid_fragment,
+        state=vd.graphics_state(
+            rasterization=vd.RasterizationState(depth_bias_constant=2.0, depth_bias_slope=3.0),
+            depth_stencil=vd.DepthStencilState(
+                depth_test=True,
+                depth_write=True,
+                depth_compare=vd.CompareOperation.LESS_EQUAL,
+                stencil_test=True,
+                stencil_read_mask=0x5A,
+                stencil_write_mask=0xA5,
+            ),
+            color_blends={
+                0: vd.ColorBlendState(
+                    enabled=True,
+                    source_color=vd.BlendFactor.SOURCE_ALPHA,
+                    destination_color=vd.BlendFactor.ONE_MINUS_SOURCE_ALPHA,
+                    color_operation=vd.BlendOperation.SUBTRACT,
+                    source_alpha=vd.BlendFactor.ONE,
+                    destination_alpha=vd.BlendFactor.ONE_MINUS_SOURCE_ALPHA,
+                    alpha_operation=vd.BlendOperation.ADD,
+                    write_mask=vd.ColorWrite.RED | vd.ColorWrite.GREEN,
+                )
+            },
+        ),
+        targets=vd.target_formats(colors={0: vd.rgba8_unorm}, depth=vd.d32_float_s8_uint),
+    ),
+    variants=({},),
+)
+
+
 explicit_sampler_asset = vd.program_asset(
     id="pipelines/explicit_sampler",
     program=vd.pipeline(
         resource_only_vertex,
         sampled_fragment,
+        targets=vd.target_formats(colors={0: vd.rgba8_unorm}),
+    ),
+    variants=({},),
+)
+
+spilled_uniform_asset = vd.program_asset(
+    id="pipelines/spilled_uniform",
+    program=vd.pipeline(
+        spilled_uniform_vertex,
+        sampled_fragment,
+        targets=vd.target_formats(colors={0: vd.rgba8_unorm}),
+    ),
+    variants=({},),
+)
+
+spilled_uniform_color_asset = vd.program_asset(
+    id="pipelines/spilled_uniform_color",
+    program=vd.pipeline(
+        triangle_vertex,
+        spilled_uniform_fragment,
         targets=vd.target_formats(colors={0: vd.rgba8_unorm}),
     ),
     variants=({},),
@@ -230,6 +326,12 @@ opengl_runtime_acceptance_asset = vd.program_asset(
 scale_asset = vd.program_asset(
     id="pipelines/scale",
     program=scale,
+    variants=({},),
+)
+
+in_place_scale_asset = vd.program_asset(
+    id="pipelines/in_place_scale",
+    program=InPlaceScale(),
     variants=({},),
 )
 

@@ -187,6 +187,30 @@ def matrix_vertex(
 
 
 @vd.vertex
+def spilled_matrix_vertex(
+    position: Annotated[vd.Vector[vd.f32, 2], vd.attribute()],
+    projection: Annotated[vd.Matrix[vd.f32, 4, 4], vd.uniform()],
+    view: Annotated[vd.Matrix[vd.f32, 4, 4], vd.uniform()],
+    model: Annotated[vd.Matrix[vd.f32, 4, 4], vd.uniform()],
+) -> Annotated[vd.Vector[vd.f32, 4], vd.builtin("position")]:
+    return vd.matmul(projection, vd.matmul(view, vd.matmul(model, vd.Vector([position, 0.0, 1.0]))))
+
+
+@vd.struct(shared=True)
+class Placement:
+    scale: vd.f32
+    transform: vd.Matrix[vd.f32, 4, 4]
+
+
+@vd.vertex
+def struct_matrix_vertex(
+    position: Annotated[vd.Vector[vd.f32, 2], vd.attribute()],
+    placement: Annotated[Placement, vd.uniform()],
+) -> Annotated[vd.Vector[vd.f32, 4], vd.builtin("position")]:
+    return vd.matmul(placement.transform, vd.Vector([position * placement.scale, 0.0, 1.0]))
+
+
+@vd.vertex
 def mat2_vertex(
     position: Annotated[vd.Vector[vd.f32, 2], vd.attribute()],
     transform: Annotated[vd.Matrix[vd.f32, 2, 2], vd.uniform()],
@@ -234,6 +258,213 @@ def volume_coordinate_fragment(
     sampler: Annotated[vd.Sampler, vd.resource(set=0, binding=1)],
 ) -> vd.Vector[vd.f32, 4]:
     return vd.texture_sample(image, sampler, coordinate)
+
+
+@vd.fragment
+def array_layer_fragment(
+    coordinate: Annotated[vd.Vector[vd.f32, 3], vd.uniform()],
+    image: Annotated[vd.Texture["2d_array", vd.f32], vd.resource(set=0, binding=0)],  # noqa: F722, F821
+    sampler: Annotated[vd.Sampler, vd.resource(set=0, binding=1)],
+) -> vd.Vector[vd.f32, 4]:
+    return vd.texture_sample(image, sampler, coordinate)
+
+
+@vd.fragment
+def cube_array_fragment(
+    direction: Annotated[vd.Vector[vd.f32, 4], vd.uniform()],
+    image: Annotated[vd.Texture["cube_array", vd.f32], vd.resource(set=0, binding=0)],  # noqa: F722, F821
+    sampler: Annotated[vd.Sampler, vd.resource(set=0, binding=1)],
+) -> vd.Vector[vd.f32, 4]:
+    return vd.texture_sample(image, sampler, direction)
+
+
+@vd.fragment
+def flat_coordinate_fragment(
+    uv: Annotated[vd.Vector[vd.f32, 2], vd.uniform()],
+    image: Annotated[vd.Texture["2d", vd.f32], vd.resource(set=0, binding=0)],  # noqa: F722, F821
+    sampler: Annotated[vd.Sampler, vd.resource(set=0, binding=1)],
+) -> vd.Vector[vd.f32, 4]:
+    return vd.texture_sample(image, sampler, uv)
+
+
+@vd.fragment
+def shared_sampler_fragment(
+    uv: Annotated[vd.Vector[vd.f32, 2], vd.uniform()],
+    base: vd.Texture["2d", vd.f32],  # noqa: F722, F821
+    detail: vd.Texture["2d", vd.f32],  # noqa: F722, F821
+    sampler: vd.Sampler,
+) -> vd.Vector[vd.f32, 4]:
+    return vd.texture_sample(base, sampler, uv) + vd.texture_sample(detail, sampler, uv)
+
+
+@vd.fragment
+def identifier_fetch_fragment(
+    identifiers: Annotated[vd.Texture["2d", vd.u32], vd.resource(set=0, binding=0)],  # noqa: F722, F821
+) -> vd.u32:
+    pixel = vd.fragment_coord()
+    identifier = vd.texture_load(identifiers, vd.Vector([vd.i32(pixel.x), vd.i32(pixel.y)]))[0]
+    return identifier // vd.u32(7) + identifier % vd.u32(7) * vd.u32(0x20000000)
+
+
+@vd.struct
+class IdentifierVaryings:
+    position: Annotated[vd.Vector[vd.f32, 4], vd.builtin("position")]
+    base: vd.u32
+
+
+@vd.vertex
+def identifier_vertex(
+    position: Annotated[vd.Vector[vd.f32, 2], vd.attribute()],
+    base: Annotated[vd.u32, vd.attribute()],
+) -> IdentifierVaryings:
+    return IdentifierVaryings(vd.Vector([position, 0.0, 1.0]), base)
+
+
+@vd.struct
+class IdentifierTargets:
+    color: vd.Vector[vd.f32, 4]
+    identifier: vd.u32
+
+
+@vd.fragment
+def identifier_mrt_fragment(
+    base: Annotated[vd.u32, vd.varying()],
+) -> IdentifierTargets:
+    pixel = vd.fragment_coord()
+    identifier = base + vd.u32(pixel.x) * vd.u32(0x40000000) + vd.u32(pixel.y)
+    return IdentifierTargets(vd.Vector([1.0, 0.25, 0.0, 1.0]), identifier)
+
+
+@vd.fragment
+def identifier_pair_fragment(
+    base: Annotated[vd.u32, vd.varying()],
+) -> vd.Vector[vd.u32, 2]:
+    pixel = vd.fragment_coord()
+    column = vd.u32(pixel.x)
+    row = vd.u32(pixel.y)
+    return vd.Vector([base + column * vd.u32(0x40000000) + row, vd.u32(0xFFFFFFFF) - column * vd.u32(0x01010101) - row])
+
+
+@vd.fragment
+def half_pair_fragment() -> vd.Vector[vd.f32, 2]:
+    pixel = vd.fragment_coord()
+    return vd.Vector([(pixel.x - 2.0) * 0.001, pixel.y * -0.25])
+
+
+@vd.struct
+class InterpolatedVaryings:
+    position: Annotated[vd.Vector[vd.f32, 4], vd.builtin("position")]
+    perspective: vd.f32
+    linear: Annotated[vd.f32, vd.varying(vd.Interpolation.LINEAR)]
+    flat: Annotated[vd.f32, vd.varying(vd.Interpolation.FLAT)]
+
+
+@vd.vertex
+def interpolation_vertex(
+    position: Annotated[vd.Vector[vd.f32, 4], vd.attribute()],
+    value: Annotated[vd.f32, vd.attribute()],
+) -> InterpolatedVaryings:
+    return InterpolatedVaryings(position, value, value, value)
+
+
+@vd.fragment
+def interpolation_fragment(
+    perspective: Annotated[vd.f32, vd.varying()],
+    linear: Annotated[vd.f32, vd.varying(vd.Interpolation.LINEAR)],
+    flat: Annotated[vd.f32, vd.varying(vd.Interpolation.FLAT)],
+) -> vd.Vector[vd.f32, 4]:
+    return vd.Vector([perspective, linear, flat, 1.0])
+
+
+@vd.fragment
+def first_varying_fragment(
+    perspective: Annotated[vd.f32, vd.varying()],
+) -> vd.Vector[vd.f32, 4]:
+    return vd.Vector([perspective, 0.0, 0.0, 1.0])
+
+
+@vd.fragment
+def coordinate_fragment() -> vd.Vector[vd.f32, 4]:
+    pixel = vd.fragment_coord()
+    return vd.Vector([pixel.x, pixel.y, 0.0, 1.0])
+
+
+@vd.fragment
+def unread_varying_fragment(
+    base: Annotated[vd.u32, vd.varying()],
+) -> vd.Vector[vd.f32, 4]:
+    pixel = vd.fragment_coord()
+    return vd.Vector([pixel.x, pixel.y, 0.0, 1.0])
+
+
+# Fragments that write a uniform to a target of each result class and component count.
+@vd.fragment
+def f32x1_fragment(color: Annotated[vd.f32, vd.uniform()]) -> vd.f32:
+    return color
+
+
+@vd.fragment
+def f32x2_fragment(color: Annotated[vd.Vector[vd.f32, 2], vd.uniform()]) -> vd.Vector[vd.f32, 2]:
+    return color
+
+
+@vd.fragment
+def f32x3_fragment(color: Annotated[vd.Vector[vd.f32, 3], vd.uniform()]) -> vd.Vector[vd.f32, 3]:
+    return color
+
+
+@vd.fragment
+def u32x1_fragment(color: Annotated[vd.u32, vd.uniform()]) -> vd.u32:
+    return color
+
+
+@vd.fragment
+def u32x2_fragment(color: Annotated[vd.Vector[vd.u32, 2], vd.uniform()]) -> vd.Vector[vd.u32, 2]:
+    return color
+
+
+@vd.fragment
+def u32x4_fragment(color: Annotated[vd.Vector[vd.u32, 4], vd.uniform()]) -> vd.Vector[vd.u32, 4]:
+    return color
+
+
+@vd.fragment
+def i32x1_fragment(color: Annotated[vd.i32, vd.uniform()]) -> vd.i32:
+    return color
+
+
+@vd.fragment
+def i32x2_fragment(color: Annotated[vd.Vector[vd.i32, 2], vd.uniform()]) -> vd.Vector[vd.i32, 2]:
+    return color
+
+
+@vd.fragment
+def i32x4_fragment(color: Annotated[vd.Vector[vd.i32, 4], vd.uniform()]) -> vd.Vector[vd.i32, 4]:
+    return color
+
+
+@vd.fragment
+def float_fetch_fragment(
+    source: Annotated[vd.Texture["2d", vd.f32], vd.resource(set=0, binding=0)],  # noqa: F722, F821
+) -> vd.Vector[vd.f32, 4]:
+    pixel = vd.fragment_coord()
+    return vd.texture_load(source, vd.Vector([vd.i32(pixel.x), vd.i32(pixel.y)]))
+
+
+@vd.fragment
+def uint_fetch_fragment(
+    source: Annotated[vd.Texture["2d", vd.u32], vd.resource(set=0, binding=0)],  # noqa: F722, F821
+) -> vd.Vector[vd.u32, 4]:
+    pixel = vd.fragment_coord()
+    return vd.texture_load(source, vd.Vector([vd.i32(pixel.x), vd.i32(pixel.y)]))
+
+
+@vd.fragment
+def sint_fetch_fragment(
+    source: Annotated[vd.Texture["2d", vd.i32], vd.resource(set=0, binding=0)],  # noqa: F722, F821
+) -> vd.Vector[vd.i32, 4]:
+    pixel = vd.fragment_coord()
+    return vd.texture_load(source, vd.Vector([vd.i32(pixel.x), vd.i32(pixel.y)]))
 
 
 @vd.fragment
@@ -291,6 +522,54 @@ def numpy_tensor_fragment(
     broadcasted = broadcast_left + broadcast_right
     product = vd.matmul(matmul_left, matmul_right)
     return vd.Vector([broadcasted[0, 0, 0], broadcasted[7, 7, 3], product[0, 0, 1], product[7, 7, 0]])
+
+
+@vd.fragment
+def array_uniform_fragment(
+    grid: Annotated[vd.Tensor[vd.f32, (5, 6)], vd.uniform()],
+    ramp: Annotated[vd.Tensor[vd.f32, (8,)], vd.uniform()],
+    scale: Annotated[vd.f32, vd.uniform()],
+) -> vd.Vector[vd.f32, 4]:
+    return vd.Vector([grid[0, 1] * scale, grid[4, 5], ramp[6], ramp[7]])
+
+
+@vd.struct(shared=True)
+class CascadeTable:
+    # Starts on a 16-byte boundary, so runtime reads index the uniform block.
+    matrices: vd.Tensor[vd.f32, (2, 4, 4)]
+    splits: vd.Vector[vd.f32, 4]
+    bias: vd.f32
+    # Starts off a 16-byte boundary, so runtime reads index a copy.
+    weights: vd.Vector[vd.f32, 4]
+    selector: vd.u32
+
+
+@vd.fragment
+def runtime_indexed_uniform_fragment(
+    table: Annotated[CascadeTable, vd.uniform()],
+) -> vd.Vector[vd.f32, 4]:
+    cascade = vd.i32(table.selector)
+    local = vd.Vector([table.bias, table.splits[0], table.splits[3]])
+    return vd.Vector(
+        [
+            table.matrices[cascade, 2, 3],
+            table.splits[cascade + 1],
+            table.weights[cascade + 2],
+            local[cascade],
+        ]
+    )
+
+
+@vd.fragment
+def mixed_inline_uniform_fragment(
+    bias: Annotated[vd.f32, vd.uniform()],
+    tint: Annotated[vd.Vector[vd.f32, 3], vd.uniform()],
+    basis: Annotated[vd.Matrix[vd.f32, 2, 2], vd.uniform()],
+    gain: Annotated[vd.f32, vd.uniform()],
+    shift: Annotated[vd.Vector[vd.f32, 2], vd.uniform()],
+) -> vd.Vector[vd.f32, 4]:
+    mixed = vd.matmul(basis, shift)
+    return vd.Vector([bias + tint[0], tint[2] * gain, mixed[0], mixed[1]])
 
 
 @vd.struct

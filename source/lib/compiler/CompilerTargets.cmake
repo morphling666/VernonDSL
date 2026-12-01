@@ -14,6 +14,7 @@ set(VERNON_COMPILER_ENGINE_SOURCES
     compiler_dispatch.cpp
     compiler_dxc.cpp
     compiler_frontend.cpp
+    compiler_host.cpp
     compiler_internal.cpp
     compiler_json.cpp
     compiler_program_abi.cpp
@@ -63,7 +64,7 @@ target_compile_definitions(VernonCompilerEngine PRIVATE VERNON_DSL_COMPILER_STAT
 target_include_directories(
     VernonCompilerEngine
     PUBLIC $<BUILD_INTERFACE:${VERNON_SOURCE_DIR}/include>
-    PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/include")
+    PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/include" "${VERNON_SOURCE_DIR}/lib")
 target_link_libraries(
     VernonCompilerEngine
     PUBLIC VernonCompilerBuildHeaders

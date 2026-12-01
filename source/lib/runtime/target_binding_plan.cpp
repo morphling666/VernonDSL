@@ -1,6 +1,7 @@
 #include "target_binding_plan.h"
 
 #include "VernonProgramCapabilities.h"
+#include "interface_names.h"
 #include "pipeline_metadata.h"
 #include "runtime/autodiff/tape_allocator_abi.h"
 #include "shape_layout.h"
@@ -30,8 +31,6 @@ AutodiffResourceRole autodiffResourceRole(std::string_view role) {
             return AutodiffResourceRole::ReplaySegment;
         case program_plan::TapeCarrier::ReplayStatus:
             return AutodiffResourceRole::ReplayStatus;
-        case program_plan::TapeCarrier::LaunchMetadata:
-            return AutodiffResourceRole::LaunchMetadata;
         }
     }
     if (role == "cotangent")
@@ -106,6 +105,39 @@ uint64_t scalarByteSize(const std::string &dtype) {
         return 0;
     auto size = dataTypeSize(*type);
     return size.isOk() ? size.value() : 0;
+}
+
+// Whether the binding's physical value is the canonical value's bytes: one scalar, or a transport of the canonical
+// size whose copy plan from the canonical value moves no byte.
+bool canonicalBytes(const vernon::runtime::ValueLayout &layout, const TargetBinding &binding) {
+    if (layout.leaves.size() == 1 && layout.leaves.front().scalarCount == 1)
+        return true;
+    if (!binding.transport || !binding.transport->targetAbi.root ||
+        binding.transport->targetAbi.root->size != layout.byteSize || binding.physical.size != layout.byteSize)
+        return false;
+    auto plan =
+        compileWholeValueCopyPlan(vernon::runtime::pipelineValueLayout(layout), *binding.transport->targetAbi.root);
+    return plan.isOk() && plan.value().byteSize == layout.byteSize &&
+           std::all_of(
+               plan.value().operations.begin(), plan.value().operations.end(),
+               [](const CopyOperation &operation) { return operation.sourceOffset == operation.destinationOffset; });
+}
+
+// A result's physical bytes as its canonical value's; empty when its target ABI has no whole-value copy plan.
+std::vector<ValueByteCopy> resultCopies(const vernon::runtime::ValueLayout &layout, const TargetBinding &binding) {
+    if (layout.leaves.size() == 1 && layout.leaves.front().scalarCount == 1)
+        return {{0, 0, binding.physical.size}};
+    if (!binding.transport || !binding.transport->targetAbi.root ||
+        binding.transport->targetAbi.root->size != binding.physical.size)
+        return {};
+    auto plan =
+        compileWholeValueCopyPlan(vernon::runtime::pipelineValueLayout(layout), *binding.transport->targetAbi.root);
+    if (plan.isErr() || plan.value().byteSize != layout.byteSize)
+        return {};
+    std::vector<ValueByteCopy> copies;
+    for (const CopyOperation &operation : plan.value().operations)
+        copies.push_back({operation.destinationOffset, operation.sourceOffset, operation.size});
+    return copies;
 }
 
 std::optional<program::ValueLayout> elementValueLayout(const Value &value, const ReflectedEndpoint &endpoint,
@@ -315,18 +347,12 @@ bool buildTargetBindingPlan(const ResolvedProgram &program, const Node &node, co
     };
     bool hasSlots = false;
     const bool compute = executionKind(node) == ExecutionKind::Compute;
-    plan.metadataCarrier = compute ? stage.stage.metadataCarrier : std::nullopt;
+    plan.metadataCarriers = stage.stage.metadataCarriers;
     const std::string entry = stage.stage.modules.empty() ? std::string() : stage.stage.modules.front().entryPoint;
     if (entry.find("_program_copy_") != std::string::npos || entry.find("_program_add_") != std::string::npos)
         plan.dispatchMapping = DispatchMapping::FirstTensorElementCount;
 
     for (const ReflectedEndpoint &endpoint : stage.stage.endpoints) {
-        if (compute && endpoint.role == "sampler") {
-            const program_capabilities::Entry &capability =
-                program_capabilities::get(program_capabilities::Id::ComputeSamplerBinding);
-            return reject(diagnostic, std::string(capability.diagnosticCode), "/endpoints",
-                          std::string(capability.diagnostic));
-        }
         TargetBinding target;
         target.endpoint = {endpoint.module, endpoint.interfaceKind, endpoint.index, UINT32_MAX, endpoint.access};
         target.endpointType = vernon::program::parseSemanticType(endpoint.type);
@@ -337,6 +363,7 @@ bool buildTargetBindingPlan(const ResolvedProgram &program, const Node &node, co
         target.access = endpoint.access;
         target.dimension = endpoint.imageDimension;
         target.imageFormat = endpoint.imageFormat;
+        target.imageSampleResultClass = endpoint.imageSampleResultClass;
         target.viewShape = endpoint.viewShape;
         target.writeFootprintKind = endpoint.writeFootprintKind;
         target.writeFootprintIndices = endpoint.writeFootprintIndices;
@@ -346,12 +373,6 @@ bool buildTargetBindingPlan(const ResolvedProgram &program, const Node &node, co
              * it never becomes a Program parameter, but the backend needs the images it pairs with. */
             if (endpoint.builtin != "sampler")
                 continue;
-            if (compute) {
-                const program_capabilities::Entry &capability =
-                    program_capabilities::get(program_capabilities::Id::ComputeSamplerBinding);
-                return reject(diagnostic, std::string(capability.diagnosticCode), "/endpoints",
-                              std::string(capability.diagnostic));
-            }
             const CompiledEndpointAbi *compiled = findCompiledAbi(stage.stage, endpoint);
             if (!compiled || compiled->sampledImageBindings.empty())
                 return reject(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "/endpoints",
@@ -545,23 +566,14 @@ bool buildTargetBindingPlan(const ResolvedProgram &program, const Node &node, co
         if (target.shape.empty() && value.canonicalType.rankedValue)
             for (uint64_t extent : value.canonicalType.innerShape)
                 target.shape.push_back(shape::Extent::fixed(extent));
-        if (!endpoint.autodiffCarrier.empty()) {
-            if (endpoint.role != "cotangent" || endpoint.autodiffCarrier != "invocation_linear" ||
-                endpoint.viewShape.size() != value.shape.size() + 1)
-                return reject(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "/endpoints",
-                              "autodiff carrier is incompatible with its logical value");
-            ViewTransform transform;
-            transform.axes.push_back({ViewAxisSource::InvocationLinearCarrier, 0, 0, true});
-            for (uint32_t axis = 0; axis < value.shape.size(); ++axis)
-                transform.axes.push_back({ViewAxisSource::LogicalAxis, axis, 0, false});
-            target.viewTransform = std::move(transform);
-        } else if (endpoint.role == "cotangent" && endpoint.viewShape.size() != value.shape.size()) {
+        if (endpoint.role == "cotangent" && endpoint.viewShape.size() != value.shape.size())
             return reject(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "/endpoints",
-                          "cotangent physical rank requires an explicit autodiff carrier");
-        }
+                          "cotangent physical rank differs from its logical value");
         target.kind = endpoint.role == "sampler" ? "sampler" : !endpoint.imageDimension.empty() ? "image" : "tensor";
         target.stageSourceName = endpoint.sourceName;
         const CompiledEndpointAbi *compiled = findCompiledAbi(stage.stage, endpoint);
+        if (binding->tag == BindingTag::Resource && compiled)
+            target.nativeAccess = compiled->access;
         if (binding->tag == BindingTag::Value && target.projection.leaf && compiled && compiled->interfacePlan &&
             compiled->interfacePlan->root && value.layout && *target.projection.leaf < value.layout->leaves.size()) {
             std::vector<PhysicalValueLeaf> physicalLeaves;
@@ -695,7 +707,7 @@ bool buildTargetBindingPlan(const ResolvedProgram &program, const Node &node, co
                         return reject(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "/endpoints",
                                       "physical resource projection has an incompatible TensorView descriptor");
                     target.storageLeaves.push_back(
-                        {static_cast<size_t>(value.layout->byteSize), size_t{0}, slot->slot});
+                        {static_cast<size_t>(value.layout->byteSize), size_t{0}, target.native.binding});
                 }
                 hasSlots = true;
             } else {
@@ -772,6 +784,8 @@ bool buildTargetBindingPlan(const ResolvedProgram &program, const Node &node, co
                 if (compiled && compiled->binding != UINT32_MAX)
                     target.native = {compiled->descriptorSet == UINT32_MAX ? 0 : compiled->descriptorSet,
                                      compiled->binding, target.native.location};
+                else if (compiled && vertexBuffer)
+                    target.native.descriptorSet = compiled->descriptorSet;
                 for (size_t leaf = 0; leaf < target.elementLayout.leaves.size(); ++leaf) {
                     const vernon::runtime::ValueLeaf &layoutLeaf = target.elementLayout.leaves[leaf];
                     const uint64_t elementSize = scalarByteSize(layoutLeaf.dtype);
@@ -783,6 +797,26 @@ bool buildTargetBindingPlan(const ResolvedProgram &program, const Node &node, co
                                                     storageBindings[vertexBuffer ? 0 : leaf]->slot});
                     hasSlots = true;
                 }
+                if (endpoint.viewDescriptor && !(compiled && !compiled->storageLeaves.empty()))
+                    return reject(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "/endpoints",
+                                  "TensorView endpoint has no compiled native storage leaves");
+                if (compiled && !compiled->storageLeaves.empty()) {
+                    const auto sameLeaf = [](const vernon::runtime::ReflectedStorageLeaf &portable,
+                                             const vernon::runtime::ReflectedStorageLeaf &native) {
+                        return portable.elementSize == native.elementSize && portable.byteOffset == native.byteOffset;
+                    };
+                    if (compiled->storageLeaves.size() != target.storageLeaves.size() ||
+                        !std::equal(target.storageLeaves.begin(), target.storageLeaves.end(),
+                                    compiled->storageLeaves.begin(), sameLeaf))
+                        return reject(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "/endpoints",
+                                      "TensorView storage leaves disagree with the compiled implementation");
+                    target.storageLeaves = compiled->storageLeaves;
+                }
+                if (!compute && endpoint.viewDescriptor && backend != VERNON_RUNTIME_OPENGL &&
+                    backend != VERNON_RUNTIME_OPENGL_ES && backend != VERNON_RUNTIME_VULKAN &&
+                    backend != VERNON_RUNTIME_DIRECTX12 && backend != VERNON_RUNTIME_METAL)
+                    return reject(diagnostic, "PROGRAM_GRAPHICS_STORAGE_UNSUPPORTED", "/endpoints",
+                                  "graphics TensorView storage reads are not implemented for this backend");
                 if (target.projection.leaf && target.elementLayout.leaves.size() == 1) {
                     const vernon::runtime::ValueLeaf &physicalLeaf = target.elementLayout.leaves.front();
                     const uint64_t scalarSize = scalarByteSize(physicalLeaf.dtype);
@@ -875,8 +909,9 @@ bool buildTargetBindingPlan(const ResolvedProgram &program, const Node &node, co
 
     for (const GraphicsFragmentOutput &output : stage.stage.fragmentOutputs)
         plan.outputs.push_back({output.location, output.type});
-    if (backend == VERNON_RUNTIME_CPU && plan.metadataCarrier) {
-        const MetadataCarrier &carrier = *plan.metadataCarrier;
+    if (const auto hostCarrier = plan.metadataCarriers.find("compute");
+        backend == VERNON_RUNTIME_CPU && hostCarrier != plan.metadataCarriers.end()) {
+        const MetadataCarrier &carrier = hostCarrier->second;
         if (carrier.interfacePlan.kind != InterfacePlanKind::CpuCall ||
             carrier.interfacePlan.frameOffset % carrier.alignment ||
             carrier.interfacePlan.frameOffset > std::numeric_limits<uint64_t>::max() - carrier.size)
@@ -917,17 +952,38 @@ static TensorRepresentation tensorArgumentRepresentation(const TargetBinding &bi
                : TensorRepresentation::ElementStream;
 }
 
+// Endpoints that receive identical invocation data share one Stage parameter: the same Program Value, logical leaf,
+// and binding role. Each endpoint remains its own ParameterUse.
+static vernon::runtime::Parameter *sharedParameter(const TargetBindingPlan &plan, StageBindingPlan &stagePlan,
+                                                   const TargetBinding &binding) {
+    for (vernon::runtime::Parameter &parameter : stagePlan.parameters) {
+        const TargetBinding &first = plan.bindings[parameter.targetBinding];
+        if (first.projection.value == binding.projection.value && first.projection.leaf == binding.projection.leaf &&
+            first.role == binding.role)
+            return &parameter;
+    }
+    return nullptr;
+}
+
 static bool buildComputeStageBindingPlan(const TargetBindingPlan &plan, StageBindingPlan &stagePlan,
                                          ReflectedEntry &reflection, Diagnostic &diagnostic) {
     diagnostic = {};
     stagePlan = {};
     reflection = {};
-    if (plan.metadataCarrier) {
-        MetadataCarrier carrier = *plan.metadataCarrier;
+    for (const auto &[module, carrier] : plan.metadataCarriers)
+        if (module != "compute")
+            return reject(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "/metadata_carriers",
+                          "compute Stage metadata carrier names a non-compute module");
+    if (const auto found = plan.metadataCarriers.find("compute"); found != plan.metadataCarriers.end()) {
+        // A compute ParameterUse::index is the kernel argument ordinal, one per
+        // target binding, so fields are renamed from endpoint indices into it.
+        MetadataCarrier carrier = found->second;
         for (MetadataFieldIdentity &field : carrier.fields) {
             std::optional<uint32_t> runtimeIndex;
+            // Results number from zero as arguments do, and carry no TensorView metadata.
             for (size_t index = 0; index < plan.bindings.size(); ++index)
                 if (plan.bindings[index].endpoint.module == "compute" &&
+                    plan.bindings[index].endpoint.interfaceKind != "result" &&
                     plan.bindings[index].endpoint.index == field.argument) {
                     if (runtimeIndex)
                         return reject(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "/metadata_carrier/fields",
@@ -939,7 +995,7 @@ static bool buildComputeStageBindingPlan(const TargetBindingPlan &plan, StageBin
                               "metadata field references an unknown compute argument");
             field.argument = *runtimeIndex;
         }
-        stagePlan.metadataCarrier = carrier;
+        stagePlan.metadataCarriers.emplace("compute", carrier);
         reflection.metadataCarrier = std::move(carrier);
     }
     std::copy(std::begin(plan.workgroupSize), std::end(plan.workgroupSize), reflection.workgroup);
@@ -952,10 +1008,13 @@ static bool buildComputeStageBindingPlan(const TargetBindingPlan &plan, StageBin
         stagePlan.compute = plan.modules.front().entryPoint;
         stagePlan.artifactKeys.emplace("compute", stagePlan.compute);
     }
-    for (const TargetBinding &binding : plan.bindings) {
+    for (uint32_t bindingIndex = 0; bindingIndex < plan.bindings.size(); ++bindingIndex) {
+        const TargetBinding &binding = plan.bindings[bindingIndex];
         const uint32_t runtimeArgumentIndex = static_cast<uint32_t>(reflection.arguments.size());
+        const std::string access = binding.access.empty() ? "read" : binding.access;
         ReflectedArgument argument;
         argument.sourceName = binding.name;
+        argument.access = binding.nativeAccess.value_or(access);
         argument.index = runtimeArgumentIndex;
         argument.kind = binding.reflectedKind.empty() ? binding.kind : binding.reflectedKind;
         if (plan.backend != VERNON_RUNTIME_CPU && binding.carrier == TargetCarrier::StorageBuffer)
@@ -964,11 +1023,16 @@ static bool buildComputeStageBindingPlan(const TargetBindingPlan &plan, StageBin
             argument.kind = "scalar";
         argument.builtin = binding.builtin;
         argument.autodiffRole = binding.role;
+        const vernon::runtime::ValueLayout &valueLayout =
+            binding.wholeValueLayout ? *binding.wholeValueLayout : binding.elementLayout;
+        argument.canonicalBytes = canonicalBytes(valueLayout, binding);
         if (!binding.elementLayout.leaves.empty())
             argument.dtype = pipelineDataType(binding.elementLayout.leaves.front().dtype);
         else if (binding.wholeValueLayout && !binding.wholeValueLayout->leaves.empty())
             argument.dtype = pipelineDataType(binding.wholeValueLayout->leaves.front().dtype);
         argument.result = binding.endpoint.interfaceKind == "result";
+        if (argument.result && plan.backend == VERNON_RUNTIME_CPU)
+            argument.resultCopies = resultCopies(valueLayout, binding);
         argument.physical = binding.physical;
         if (!argument.physical.alignment)
             argument.physical.alignment = 1;
@@ -999,7 +1063,7 @@ static bool buildComputeStageBindingPlan(const TargetBindingPlan &plan, StageBin
         parameter.source = StageParameterSource::Direct;
         parameter.kind = binding.kind;
         parameter.tensorArgument = tensorArgumentRepresentation(binding);
-        parameter.access = binding.access.empty() ? "read" : binding.access;
+        parameter.access = access;
         parameter.elementLayout = !binding.elementLayout.leaves.empty() || !binding.wholeValueLayout
                                       ? binding.elementLayout
                                       : *binding.wholeValueLayout;
@@ -1009,10 +1073,8 @@ static bool buildComputeStageBindingPlan(const TargetBindingPlan &plan, StageBin
         parameter.bindingRole = binding.role;
         parameter.autodiffRole = autodiffResourceRole(binding.role);
         parameter.autodiffSource = binding.logicalSourceName;
-        parameter.invocationCarrier =
-            binding.viewTransform && !binding.viewTransform->axes.empty() &&
-            binding.viewTransform->axes.front().source == ViewAxisSource::InvocationLinearCarrier;
         parameter.exactStorageFormat = binding.imageFormat;
+        parameter.sampleResultClass = binding.imageSampleResultClass;
         parameter.shape = shape::encodeRuntimeContractShape(binding.shape);
         ParameterUse use;
         use.stage = "compute";
@@ -1034,6 +1096,10 @@ static bool buildComputeStageBindingPlan(const TargetBindingPlan &plan, StageBin
             usesWholeValuePacking(binding) ? TensorRepresentation::WholeValue : TensorRepresentation::ElementStream;
         use.shape =
             binding.valueType && binding.valueType->rankedValue ? binding.valueType->innerShape : parameter.shape;
+        use.bufferValue =
+            binding.valueType && (binding.valueType->rankedValue ||
+                                  binding.valueType->semantic.kind == ::vernon::program::SemanticTypeKind::Struct ||
+                                  binding.valueType->semantic.kind == ::vernon::program::SemanticTypeKind::Tuple);
         use.transport = plan.backend == VERNON_RUNTIME_CPU                ? "host_value"
                         : binding.carrier == TargetCarrier::UniformBuffer ? "uniform_buffer"
                         : binding.carrier == TargetCarrier::InlineValue   ? "push_constant"
@@ -1045,6 +1111,15 @@ static bool buildComputeStageBindingPlan(const TargetBindingPlan &plan, StageBin
                                               : std::optional<InterfacePlan>{};
         use.descriptorSet = 0;
         use.binding = binding.endpoint.portableSlot;
+        use.sampledImageBindings = binding.sampledImageBindings;
+        if (vernon::runtime::Parameter *shared = sharedParameter(plan, stagePlan, binding)) {
+            if (shared->access != "read" || parameter.access != "read")
+                return reject(diagnostic, "PROGRAM_BINDING_MISMATCH", "/endpoints",
+                              "one Program Value projection is bound to several writable compute endpoints");
+            shared->uses.push_back(std::move(use));
+            continue;
+        }
+        parameter.targetBinding = bindingIndex;
         parameter.uses.push_back(std::move(use));
         stagePlan.parameters.push_back(std::move(parameter));
     }
@@ -1162,8 +1237,8 @@ static bool buildGraphicsStageBindingPlan(const TargetBindingPlan &plan, StageBi
                                           Diagnostic &diagnostic) {
     diagnostic = {};
     stagePlan = {};
-    std::map<uint32_t, size_t> parameterByValue;
-    for (const TargetBinding &binding : plan.bindings) {
+    for (uint32_t bindingIndex = 0; bindingIndex < plan.bindings.size(); ++bindingIndex) {
+        const TargetBinding &binding = plan.bindings[bindingIndex];
         if (binding.source == SourceRepresentation::ImplicitSampler) {
             vernon::runtime::Parameter parameter;
             parameter.name =
@@ -1215,10 +1290,11 @@ static bool buildGraphicsStageBindingPlan(const TargetBindingPlan &plan, StageBi
             stagePlan.runtimeParameters.push_back(std::move(parameter));
             continue;
         }
-        auto found = parameterByValue.find(binding.projection.value);
-        if (found == parameterByValue.end()) {
+        vernon::runtime::Parameter *shared = sharedParameter(plan, stagePlan, binding);
+        if (!shared) {
             vernon::runtime::Parameter parameter;
             parameter.slot = static_cast<uint32_t>(stagePlan.parameters.size());
+            parameter.targetBinding = bindingIndex;
             parameter.name = binding.name;
             parameter.source = StageParameterSource::Direct;
             parameter.access = binding.access;
@@ -1232,13 +1308,12 @@ static bool buildGraphicsStageBindingPlan(const TargetBindingPlan &plan, StageBi
             parameter.dimension = binding.dimension;
             parameter.bindingRole = binding.role;
             parameter.exactStorageFormat = binding.imageFormat;
-            if (binding.kind == "image" && binding.role == "sampled")
-                parameter.sampleResultClass = "float";
+            parameter.sampleResultClass = binding.imageSampleResultClass;
             parameter.shape = shape::encodeRuntimeContractShape(binding.shape);
             stagePlan.parameters.push_back(std::move(parameter));
-            found = parameterByValue.emplace(binding.projection.value, stagePlan.parameters.size() - 1).first;
+            shared = &stagePlan.parameters.back();
         }
-        vernon::runtime::Parameter &parameter = stagePlan.parameters[found->second];
+        vernon::runtime::Parameter &parameter = *shared;
         ParameterUse use;
         use.stage = binding.endpoint.module;
         use.tensorPacking =
@@ -1273,10 +1348,13 @@ static bool buildGraphicsStageBindingPlan(const TargetBindingPlan &plan, StageBi
             use.valueLayout = binding.elementLayout;
         }
         use.sampledImageBindings = binding.sampledImageBindings;
+        if (use.interfaceKind == "resource" && binding.carrier == TargetCarrier::StorageBuffer)
+            use.storageLeaves = binding.storageLeaves;
         if (use.interfaceKind != "input")
-            use.uniformName = binding.stageSourceName.empty() ? binding.name : binding.stageSourceName;
+            use.uniformName = sanitizeInterfaceName(binding.stageSourceName, binding.name, false);
         parameter.uses.push_back(std::move(use));
     }
+    stagePlan.metadataCarriers = plan.metadataCarriers;
     for (const TargetOutput &output : plan.outputs) {
         Output reflected;
         reflected.name = "output_" + std::to_string(output.location);

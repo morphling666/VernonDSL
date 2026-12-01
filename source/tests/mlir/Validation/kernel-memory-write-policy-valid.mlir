@@ -2,6 +2,8 @@
 //
 // CHECK-LABEL: func.func @rank_one_global_x
 // CHECK-SAME: vernon.dispatch_contract = {requires_unit_workgroup = false, unit_grid_axes = array<i32: 1, 2>}
+// CHECK-LABEL: func.func @loop_offset_column
+// CHECK-SAME: vernon.dispatch_contract = {requires_unit_workgroup = false, unit_grid_axes = array<i32: 1, 2>}
 // CHECK-LABEL: func.func @rank_one_workgroup_radix_xy
 // CHECK-SAME: vernon.dispatch_contract = {requires_unit_workgroup = false, unit_grid_axes = array<i32: 0, 2>}
 // CHECK-LABEL: func.func @rank_two_linearized_global_x
@@ -10,8 +12,10 @@
 // CHECK-SAME: vernon.dispatch_contract = {requires_unit_workgroup = true, unit_grid_axes = array<i32: 0, 1, 2>}
 // CHECK-LABEL: func.func @partial_leader_guarded_workgroup_store
 // CHECK-SAME: vernon.dispatch_contract = {requires_unit_workgroup = false, unit_grid_axes = array<i32: 1, 2>}
+// CHECK-LABEL: func.func @global_x_through_helper
+// CHECK-SAME: vernon.dispatch_contract = {requires_unit_workgroup = false, unit_grid_axes = array<i32: 1, 2>}
 
-module attributes {vernon.compiler_contract_version = 1 : i64, vernon.program_version = 1 : i64} {
+module attributes {vernon.compiler_contract_version = 1 : i64, vernon.program_version = 2 : i64} {
   func.func @rank_one_global_x(
       %output: !vernon.tensor_view<f32, [-1], "write", "device"> {
         vernon.interface = "resource", vernon.set = 0 : i64, vernon.binding = 0 : i64
@@ -28,6 +32,33 @@ module attributes {vernon.compiler_contract_version = 1 : i64, vernon.program_ve
     %value = arith.constant 1.0 : f32
     "vernon.store"(%value, %output, %gx)
         : (f32, !vernon.tensor_view<f32, [-1], "write", "device">, index) -> ()
+    return
+  }
+
+  func.func @loop_offset_column(
+      %output: !vernon.tensor_view<f32, [-1, 6], "write", "device"> {
+        vernon.interface = "resource", vernon.set = 0 : i64, vernon.binding = 0 : i64
+      },
+      %gid: tensor<3xi32> {
+        vernon.interface = "input", vernon.builtin = "global_invocation_id"
+      }) attributes {
+        vernon.entry, vernon.stage = "compute",
+        vernon.workgroup_size = array<i32: 8, 1, 1>
+      } {
+    %zero = arith.constant 0 : index
+    %one = arith.constant 1 : index
+    %three = arith.constant 3 : index
+    %offset = arith.constant 3 : i32
+    %gx_i32 = tensor.extract %gid[%zero] : tensor<3xi32>
+    %gx = arith.index_castui %gx_i32 : i32 to index
+    %value = arith.constant 1.0 : f32
+    scf.for %axis = %zero to %three step %one {
+      %axis_i32 = arith.index_cast %axis : index to i32
+      %column_i32 = arith.addi %offset, %axis_i32 : i32
+      %column = arith.index_cast %column_i32 : i32 to index
+      "vernon.store"(%value, %output, %gx, %column)
+          : (f32, !vernon.tensor_view<f32, [-1, 6], "write", "device">, index, index) -> ()
+    }
     return
   }
 
@@ -290,6 +321,30 @@ module attributes {vernon.compiler_contract_version = 1 : i64, vernon.program_ve
       "vernon.store"(%value, %output, %index_x)
           : (f32, !vernon.tensor_view<f32, [-1], "write", "device">, index) -> ()
     }
+    return
+  }
+
+  func.func @store_at(%output: !vernon.tensor_view<f32, [-1], "write", "device">, %index: index) {
+    %value = arith.constant 1.0 : f32
+    "vernon.store"(%value, %output, %index)
+        : (f32, !vernon.tensor_view<f32, [-1], "write", "device">, index) -> ()
+    return
+  }
+
+  func.func @global_x_through_helper(
+      %output: !vernon.tensor_view<f32, [-1], "write", "device"> {
+        vernon.interface = "resource", vernon.set = 0 : i64, vernon.binding = 0 : i64
+      },
+      %gid: tensor<3xi32> {
+        vernon.interface = "input", vernon.builtin = "global_invocation_id"
+      }) attributes {
+        vernon.entry, vernon.stage = "compute",
+        vernon.workgroup_size = array<i32: 8, 1, 1>
+      } {
+    %zero = arith.constant 0 : index
+    %gx_i32 = tensor.extract %gid[%zero] : tensor<3xi32>
+    %gx = arith.index_castui %gx_i32 : i32 to index
+    func.call @store_at(%output, %gx) : (!vernon.tensor_view<f32, [-1], "write", "device">, index) -> ()
     return
   }
 }

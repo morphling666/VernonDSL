@@ -2,32 +2,17 @@
 #define VERNON_RUNTIME_BACKEND_CUDA_H
 
 #include "VernonRuntime.h"
-#include "VernonRuntimeCore.h"
-#include "prepared_binding_plan.h"
-#include "rhi/cuda_backend.h"
 #include "runtime_state.h"
 
-#include <vector>
-struct VernonRuntimeRhiAdapter;
+#include <cstdint>
+
 namespace vernon::runtime {
 
-using CudaDevicePointer = rhi::cuda::DevicePointer;
-using CudaResult = rhi::cuda::Result;
-constexpr CudaResult kCudaSuccess = rhi::cuda::kSuccess;
-
+// What a CUDA context knows of its HAL device, for validating Program requirements.
 struct CudaContextState {
-    VernonRuntimeRhiAdapter *adapter{};
     uint32_t computeCapabilityMajor{};
     uint32_t computeCapabilityMinor{};
     uint32_t driverVersion{};
-};
-
-struct CudaPipelineState {
-    VernonRuntimeCorePipeline *pipeline{};
-    VernonRuntimeCoreBindings *bindings{};
-    PreparedComputeBindingPlan bindingPlan;
-    std::vector<VernonRuntimeProviderBindingValue> values;
-    uint32_t workgroup[3]{1, 1, 1};
 };
 
 inline CudaContextState &cudaState(VernonRuntimeContext &context) {

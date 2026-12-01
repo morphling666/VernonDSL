@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import sys
+import time
 from pathlib import Path
 
+from ._program_assets import cook_profile
+from ._program_assets.depfile import write_depfile
+from ._program_assets.parsing import program_asset_reference
 from .bundle import ProgramCompileError, make_target_options
 from .diagnostics import CompileError
 from .program_assets import cook_program_asset
@@ -87,6 +92,21 @@ def _parser() -> argparse.ArgumentParser:
         help=("comma-separated LLVM feature toggles for --target cpu, for example +sse2,-avx or +neon"),
     )
     parser.add_argument("-o", "--output", type=Path, required=True, help="output asset directory")
+    parser.add_argument(
+        "--profile",
+        type=Path,
+        metavar="FILE",
+        help="write the cook's wall time by phase and by stage, with each stage's cache outcome, as JSON to FILE",
+    )
+    parser.add_argument(
+        "--depfile",
+        type=Path,
+        metavar="FILE",
+        help=(
+            "write the Python sources the cook imported or compiled to FILE as a Makefile depfile of the manifest; "
+            "data files a declaration opens are not listed"
+        ),
+    )
     return parser
 
 
@@ -126,11 +146,25 @@ def main(argv: list[str] | None = None) -> int:
         invalid_groups = [name for name, supplied in supplied_groups.items() if supplied and name != target]
         if invalid_groups and not (target == "opengles" and invalid_groups == ["opengl"]):
             raise ProgramCompileError(f"{invalid_groups[0]} options do not apply to target '{target}'")
-        cook_program_asset(
-            program_asset=arguments.program_asset,
-            output=arguments.output,
-            target=make_target_options(target, selected_options),
-        )
+        profiling = cook_profile.recording() if arguments.profile is not None else contextlib.nullcontext()
+        with profiling as profile:
+            start = time.perf_counter()
+            manifest = cook_program_asset(
+                program_asset=arguments.program_asset,
+                output=arguments.output,
+                target=make_target_options(target, selected_options),
+            )
+            total_seconds = time.perf_counter() - start
+        if arguments.depfile is not None:
+            write_depfile(arguments.depfile, manifest, program_asset_reference(arguments.program_asset)[0])
+        if profile is not None:
+            profile.write(
+                arguments.profile,
+                program_asset=arguments.program_asset,
+                target=target,
+                total_seconds=total_seconds,
+                output=arguments.output,
+            )
     except (CompileError, ProgramCompileError, OSError) as error:
         print(error, file=sys.stderr)
         return 1

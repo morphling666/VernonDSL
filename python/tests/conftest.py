@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import os
 from collections.abc import Generator
 from typing import Any
 
 import pytest
 from language_contract_pytest import reject_skipped_contract_test
+
+# Validation messages fail the tests; `1` uses a layer only where one is installed.
+os.environ.setdefault("VERNON_HAL_VALIDATION", "1")
 
 
 @pytest.hookimpl(wrapper=True)

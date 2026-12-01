@@ -310,14 +310,14 @@ private:
             laneAddressHelper->setAttr("llvm.linkage",
                                        LLVM::LinkageAttr::get(module.getContext(), LLVM::Linkage::External));
         }
-        func::FuncOp leaderHelper = module.lookupSymbol<func::FuncOp>(VERNON_CPU_WORKGROUP_IS_LEADER_SYMBOL);
-        if (!leaderHelper) {
+        func::FuncOp laneHelper = module.lookupSymbol<func::FuncOp>(VERNON_CPU_WORKGROUP_LANE_SYMBOL);
+        if (!laneHelper) {
             OpBuilder moduleBuilder(module.getBodyRegion());
             moduleBuilder.setInsertionPointToStart(module.getBody());
-            leaderHelper = func::FuncOp::create(moduleBuilder, module.getLoc(), VERNON_CPU_WORKGROUP_IS_LEADER_SYMBOL,
-                                                moduleBuilder.getFunctionType({}, {moduleBuilder.getI1Type()}));
-            leaderHelper.setPrivate();
-            leaderHelper->setAttr("llvm.linkage", LLVM::LinkageAttr::get(module.getContext(), LLVM::Linkage::External));
+            laneHelper = func::FuncOp::create(moduleBuilder, module.getLoc(), VERNON_CPU_WORKGROUP_LANE_SYMBOL,
+                                              moduleBuilder.getFunctionType({}, {moduleBuilder.getI64Type()}));
+            laneHelper.setPrivate();
+            laneHelper->setAttr("llvm.linkage", LLVM::LinkageAttr::get(module.getContext(), LLVM::Linkage::External));
         }
         for (auto [site, create] : llvm::enumerate(creates)) {
             const uint64_t siteId = uint64_t{1} << 63 | static_cast<uint64_t>(site);
@@ -519,8 +519,12 @@ private:
                     std::optional<scf::IfOp> leaderConditional;
                     OpBuilder userBuilder(store);
                     if (workgroupShared) {
-                        Value leader = func::CallOp::create(controlBuilder, store.getLoc(), leaderHelper, ValueRange{})
-                                           .getResult(0);
+                        Value lane =
+                            func::CallOp::create(controlBuilder, store.getLoc(), laneHelper, ValueRange{}).getResult(0);
+                        Value leader =
+                            arith::CmpIOp::create(controlBuilder, store.getLoc(), arith::CmpIPredicate::eq, lane,
+                                                  arith::ConstantOp::create(controlBuilder, store.getLoc(),
+                                                                            controlBuilder.getI64IntegerAttr(0)));
                         leaderConditional = scf::IfOp::create(controlBuilder, store.getLoc(), leader, false);
                         userBuilder = OpBuilder::atBlockTerminator(&leaderConditional->getThenRegion().front());
                     }
@@ -546,10 +550,12 @@ private:
                                           elements)
                                           .getResult();
                             if (workgroupShared) {
-                                StoreOp::create(nested, store.getLoc(), value, store.getDestination(), indices);
+                                StoreOp::create(nested, store.getLoc(), value, store.getDestination(), indices,
+                                                UnitAttr());
                             } else if (!isa<FloatType>(
                                            cast<TensorViewType>(store.getDestination().getType()).getElementType())) {
-                                StoreOp::create(nested, store.getLoc(), value, store.getDestination(), indices);
+                                StoreOp::create(nested, store.getLoc(), value, store.getDestination(), indices,
+                                                UnitAttr());
                             } else {
                                 OperationState scatterState(store.getLoc(), ScatterAddOp::getOperationName());
                                 scatterState.addOperands(value);

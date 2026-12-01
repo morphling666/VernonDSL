@@ -10,6 +10,7 @@
 #include "llvm/ADT/STLExtras.h"
 
 #include <limits>
+#include <utility>
 
 namespace mlir::vernon {
 namespace {
@@ -508,6 +509,36 @@ VernonAutodiffRuleRegistry createDefaultAutodiffRuleRegistry() {
                      results.push_back(negative(context.builder, context.location, context.resultCotangents[0]));
                      return success();
                  }));
+    // The condition has no derivative: the cotangent flows to the chosen operand only.
+    add(DifferentiationRule(
+        arith::SelectOp::getOperationName().str(), 3, 1, {Requirement::operand(0, {1, 2})},
+        [](Operation *operation, const AutodiffVjpBuildContext &context,
+           SmallVectorImpl<Value> &results) -> LogicalResult {
+            Value seed = context.resultCotangents[0];
+            Value condition = context.getPrimalOperand(0);
+            if (failed(requireValues(operation, {condition})))
+                return failure();
+            Value zero = constant(context.builder, context.location, seed.getType(), 0.0);
+            results.push_back(Value{});
+            results.push_back(context.isOperandActive(1)
+                                  ? arith::SelectOp::create(context.builder, context.location, condition, seed, zero)
+                                  : Value{});
+            results.push_back(context.isOperandActive(2)
+                                  ? arith::SelectOp::create(context.builder, context.location, condition, zero, seed)
+                                  : Value{});
+            return success();
+        },
+        {},
+        [](Operation *operation) -> LogicalResult {
+            auto select = dyn_cast<arith::SelectOp>(operation);
+            if (!select)
+                return operation->emitOpError("autodiff select rule requires arith.select");
+            Type result = select.getResult().getType();
+            if (!select.getCondition().getType().isInteger(1) || select.getTrueValue().getType() != result ||
+                select.getFalseValue().getType() != result || failed(getAutodiffDerivativeValueType(result)))
+                return operation->emitOpError("autodiff select rule requires a scalar i1 condition and float operands");
+            return success();
+        }));
     add(DifferentiationRule(
         arith::ExtFOp::getOperationName().str(), 1, 1, {},
         [](Operation *, const AutodiffVjpBuildContext &context, SmallVectorImpl<Value> &results) {
@@ -562,6 +593,34 @@ VernonAutodiffRuleRegistry createDefaultAutodiffRuleRegistry() {
                 return operation->emitOpError("clamp VJP requires three matching floating scalar operands");
             return success();
         }));
+    // `min(a, b)` is `a if a < b else b` and `max` the same with `>`, so the seed follows the operand that comparison
+    // picks, also at a tie and a NaN.
+    for (auto [name, predicate] : {std::pair{"min", arith::CmpFPredicate::OLT}, {"max", arith::CmpFPredicate::OGT}}) {
+        add(DifferentiationRule(
+            intrinsicRuleKey(name), 2, 1, {Requirement::operand(0), Requirement::operand(1)},
+            [predicate](Operation *operation, const AutodiffVjpBuildContext &context,
+                        SmallVectorImpl<Value> &results) -> LogicalResult {
+                Value seed = context.resultCotangents[0];
+                Value left = context.getPrimalOperand(0);
+                Value right = context.getPrimalOperand(1);
+                if (failed(requireValues(operation, {left, right})))
+                    return failure();
+                Value picksLeft = arith::CmpFOp::create(context.builder, context.location, predicate, left, right);
+                Value zero = constant(context.builder, context.location, seed.getType(), 0.0);
+                results.append({arith::SelectOp::create(context.builder, context.location, picksLeft, seed, zero),
+                                arith::SelectOp::create(context.builder, context.location, picksLeft, zero, seed)});
+                return success();
+            },
+            {},
+            [name](Operation *operation) -> LogicalResult {
+                if (!isa<IntrinsicOp>(operation) || operation->getNumOperands() != 2 ||
+                    operation->getNumResults() != 1 || !isa<FloatType>(operation->getResult(0).getType()) ||
+                    llvm::any_of(operation->getOperandTypes(),
+                                 [&](Type type) { return type != operation->getResult(0).getType(); }))
+                    return operation->emitOpError() << name << " VJP requires two matching floating scalar operands";
+                return success();
+            }));
+    }
     add(makeRule(math::FloorOp::getOperationName(), 1, {},
                  [](Operation *, const AutodiffVjpBuildContext &context, SmallVectorImpl<Value> &results) {
                      results.push_back(
@@ -636,6 +695,90 @@ VernonAutodiffRuleRegistry createDefaultAutodiffRuleRegistry() {
                      Value root = math::SqrtOp::create(context.builder, context.location, radicand);
                      Value quotient = arith::DivFOp::create(context.builder, context.location, seed, root);
                      results.push_back(negative(context.builder, context.location, quotient));
+                     return success();
+                 }));
+    add(makeRule(math::AsinOp::getOperationName(), 1, {Requirement::operand(0)},
+                 [](Operation *operation, const AutodiffVjpBuildContext &context, SmallVectorImpl<Value> &results) {
+                     Value seed = context.resultCotangents[0];
+                     Value input =
+                         castPrimal(context.builder, context.location, context.getPrimalOperand(0), seed.getType());
+                     if (failed(requireValues(operation, {input})))
+                         return failure();
+                     Value one = constant(context.builder, context.location, seed.getType(), 1.0);
+                     Value square = arith::MulFOp::create(context.builder, context.location, input, input);
+                     Value radicand = arith::SubFOp::create(context.builder, context.location, one, square);
+                     Value root = math::SqrtOp::create(context.builder, context.location, radicand);
+                     results.push_back(arith::DivFOp::create(context.builder, context.location, seed, root));
+                     return success();
+                 }));
+    add(makeRule(math::AtanOp::getOperationName(), 1, {Requirement::operand(0)},
+                 [](Operation *operation, const AutodiffVjpBuildContext &context, SmallVectorImpl<Value> &results) {
+                     Value seed = context.resultCotangents[0];
+                     Value input =
+                         castPrimal(context.builder, context.location, context.getPrimalOperand(0), seed.getType());
+                     if (failed(requireValues(operation, {input})))
+                         return failure();
+                     Value one = constant(context.builder, context.location, seed.getType(), 1.0);
+                     Value square = arith::MulFOp::create(context.builder, context.location, input, input);
+                     Value denominator = arith::AddFOp::create(context.builder, context.location, one, square);
+                     results.push_back(arith::DivFOp::create(context.builder, context.location, seed, denominator));
+                     return success();
+                 }));
+    // tan' = 1 + tan^2 and tanh' = 1 - tanh^2, from the primal result.
+    for (const auto &entry :
+         {std::pair{math::TanOp::getOperationName(), 1.0}, std::pair{math::TanhOp::getOperationName(), -1.0}}) {
+        const double sign = entry.second;
+        add(makeRule(
+            entry.first, 1, {Requirement::result(0)},
+            [sign](Operation *operation, const AutodiffVjpBuildContext &context, SmallVectorImpl<Value> &results) {
+                Value seed = context.resultCotangents[0];
+                Value output =
+                    castPrimal(context.builder, context.location, context.getPrimalResult(0), seed.getType());
+                if (failed(requireValues(operation, {output})))
+                    return failure();
+                Value one = constant(context.builder, context.location, seed.getType(), 1.0);
+                Value square = arith::MulFOp::create(context.builder, context.location, output, output);
+                Value factor = sign > 0.0
+                                   ? arith::AddFOp::create(context.builder, context.location, one, square).getResult()
+                                   : arith::SubFOp::create(context.builder, context.location, one, square).getResult();
+                results.push_back(arith::MulFOp::create(context.builder, context.location, seed, factor));
+                return success();
+            }));
+    }
+    add(makeRule(math::RsqrtOp::getOperationName(), 1, {Requirement::result(0)},
+                 [](Operation *operation, const AutodiffVjpBuildContext &context, SmallVectorImpl<Value> &results) {
+                     Value seed = context.resultCotangents[0];
+                     Value output =
+                         castPrimal(context.builder, context.location, context.getPrimalResult(0), seed.getType());
+                     if (failed(requireValues(operation, {output})))
+                         return failure();
+                     Value minusHalf = constant(context.builder, context.location, seed.getType(), -0.5);
+                     Value square = arith::MulFOp::create(context.builder, context.location, output, output);
+                     Value cube = arith::MulFOp::create(context.builder, context.location, square, output);
+                     Value factor = arith::MulFOp::create(context.builder, context.location, minusHalf, cube);
+                     results.push_back(arith::MulFOp::create(context.builder, context.location, seed, factor));
+                     return success();
+                 }));
+    for (StringRef name :
+         {math::CeilOp::getOperationName(), math::RoundEvenOp::getOperationName(), math::TruncOp::getOperationName()}) {
+        add(makeRule(name, 1, {},
+                     [](Operation *, const AutodiffVjpBuildContext &context, SmallVectorImpl<Value> &results) {
+                         results.push_back(
+                             constant(context.builder, context.location, context.resultCotangents[0].getType(), 0.0));
+                         return success();
+                     }));
+    }
+    add(makeRule(math::FmaOp::getOperationName(), 3, {Requirement::operand(0), Requirement::operand(1)},
+                 [](Operation *operation, const AutodiffVjpBuildContext &context, SmallVectorImpl<Value> &results) {
+                     Value seed = context.resultCotangents[0];
+                     Value a =
+                         castPrimal(context.builder, context.location, context.getPrimalOperand(0), seed.getType());
+                     Value b =
+                         castPrimal(context.builder, context.location, context.getPrimalOperand(1), seed.getType());
+                     if (failed(requireValues(operation, {a, b})))
+                         return failure();
+                     results.append({arith::MulFOp::create(context.builder, context.location, seed, b),
+                                     arith::MulFOp::create(context.builder, context.location, seed, a), seed});
                      return success();
                  }));
     add(makeRule(
@@ -906,7 +1049,52 @@ VernonAutodiffRuleRegistry createDefaultAutodiffRuleRegistry() {
                 return operation->emitOpError("tensor.extract VJP requires a static scalar-element Tensor");
             return success();
         }));
+    add(DifferentiationRule(
+        tensor::InsertOp::getOperationName().str(), std::nullopt, 1, {},
+        [](Operation *operation, const AutodiffVjpBuildContext &context,
+           SmallVectorImpl<Value> &results) -> LogicalResult {
+            SmallVector<Value> indices(context.primalOperands.begin() + 2, context.primalOperands.end());
+            if (llvm::any_of(indices, [](Value index) { return !index; }))
+                return operation->emitOpError("tensor.insert VJP needs its primal indices");
+            if (failed(buildTensorInsertVjp(context.builder, context.location, context.resultCotangents.front(),
+                                            indices, results)))
+                return operation->emitOpError("tensor.insert VJP requires a static floating-point Tensor");
+            results.append(indices.size(), Value{});
+            return success();
+        },
+        {},
+        [](Operation *operation) -> LogicalResult {
+            auto insert = dyn_cast<tensor::InsertOp>(operation);
+            if (!insert)
+                return failure();
+            auto destination = dyn_cast<RankedTensorType>(insert.getDest().getType());
+            if (!destination || !destination.hasStaticShape() || !isa<FloatType>(destination.getElementType()))
+                return operation->emitOpError("tensor.insert VJP requires a static floating-point Tensor");
+            return success();
+        }));
     return registry;
+}
+
+LogicalResult buildTensorInsertVjp(OpBuilder &builder, Location location, Value seed, ValueRange indices,
+                                   SmallVectorImpl<Value> &contributions) {
+    auto seedType = dyn_cast<RankedTensorType>(seed.getType());
+    if (!seedType || !seedType.hasStaticShape() || !isa<FloatType>(seedType.getElementType()) ||
+        static_cast<size_t>(seedType.getRank()) != indices.size())
+        return failure();
+    Value zero = constant(builder, location, seedType.getElementType(), 0.0);
+    Value inBounds = arith::ConstantIntOp::create(builder, location, 1, 1);
+    SmallVector<Value> clamped;
+    Value first = arith::ConstantIndexOp::create(builder, location, 0);
+    for (auto [extent, index] : llvm::zip_equal(seedType.getShape(), indices)) {
+        Value limit = arith::ConstantIndexOp::create(builder, location, extent);
+        Value below = arith::CmpIOp::create(builder, location, arith::CmpIPredicate::ult, index, limit);
+        inBounds = arith::AndIOp::create(builder, location, inBounds, below);
+        clamped.push_back(arith::SelectOp::create(builder, location, below, index, first));
+    }
+    Value selected = tensor::ExtractOp::create(builder, location, seed, clamped);
+    contributions.push_back(arith::SelectOp::create(builder, location, inBounds, selected, zero));
+    contributions.push_back(tensor::InsertOp::create(builder, location, zero, seed, indices));
+    return success();
 }
 
 LogicalResult verifyAutodiffRuleCoverage(const VernonAutodiffAnalysisResult &analysis,

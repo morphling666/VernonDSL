@@ -83,6 +83,20 @@ GENERATED_INTERFACE_CONTRACTS = {
     "instance_id": GeneratedInterfaceContract("vertex", U32, "input", "instance_index"),
 }
 
+FRAGMENT_DISCARD_OPERATION = "discard_fragment"
+
+SUBGROUP_REDUCTION_NAMES = frozenset({"subgroup_add", "subgroup_max", "subgroup_min"})
+SUBGROUP_OPERATION_NAMES = frozenset(
+    {
+        *SUBGROUP_REDUCTION_NAMES,
+        "subgroup_count",
+        "subgroup_exclusive_count",
+        "subgroup_lane",
+        "subgroup_shuffle",
+        "subgroup_size",
+    }
+)
+
 ATOMIC_OPERATION_NAMES = frozenset(
     {
         "atomic_add",
@@ -106,13 +120,18 @@ DEVICE_ONLY_OPERATION_NAMES = frozenset(
     {
         *GENERATED_INTERFACE_CONTRACTS,
         *ATOMIC_OPERATION_NAMES,
+        *SUBGROUP_OPERATION_NAMES,
+        FRAGMENT_DISCARD_OPERATION,
+        "scatter",
         "storage_barrier",
         "texture_sample",
+        "texture_sample_bias",
         "texture_load",
         "texture_store",
         "texture_size",
         "workgroup_storage",
         "workgroup_barrier",
+        "workgroup_uniform",
     }
 )
 
@@ -136,8 +155,17 @@ def texture_sampling_contract(argument_kinds: Sequence[str]) -> TextureSamplingC
     return None
 
 
+def texture_bias_sampling_contract(argument_kinds: Sequence[str]) -> TextureSamplingContract | None:
+    """Classify texture_sample_bias, whose bias offsets the level implicit derivatives select."""
+    if len(argument_kinds) != 4 or argument_kinds[0] != "texture" or argument_kinds[1] != "sampler":
+        return None
+    return TextureSamplingContract(True, False, _FRAGMENT_ONLY)
+
+
 def resource_stage_error(operation: str, stages: frozenset[str], *, has_lod: bool = False) -> str:
     requirement = "fragment shaders" if stages == _FRAGMENT_ONLY else "graphics stages"
     if operation == "texture_sample":
         return f"texture_sample {'with' if has_lod else 'without'} lod is supported only in {requirement}"
+    if operation == "texture_load":
+        return f"texture_load from a sampled texture is supported only in {requirement}"
     return f"{operation} is supported only in {requirement}"

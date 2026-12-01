@@ -24,30 +24,29 @@ class BackendRow:
     architecture: object
     compiler_target: str
     runtime_backend: str
-    rhi_backend: str | None
 
 
 BACKEND_TEST_MATRIX = (
-    BackendRow("CPU", vd.cpu, "CPU", "CPU", None),
-    BackendRow("CUDA", vd.cuda, "CUDA", "CUDA", "CUDA"),
-    BackendRow("Vulkan", vd.vulkan, "VULKAN", "VULKAN", "VULKAN"),
-    BackendRow("DirectX12", vd.directx, "DIRECTX", "DIRECTX12", "DIRECTX12"),
-    BackendRow("Metal", vd.metal, "METAL", "METAL", "METAL"),
-    BackendRow("OpenGL", vd.opengl, "OPENGL", "OPENGL", "OPENGL"),
-    BackendRow("OpenGLES", vd.opengles, "OPENGL_ES", "OPENGL_ES", "OPENGL_ES"),
+    BackendRow("CPU", vd.cpu, "CPU", "CPU"),
+    BackendRow("CUDA", vd.cuda, "CUDA", "CUDA"),
+    BackendRow("Vulkan", vd.vulkan, "VULKAN", "VULKAN"),
+    BackendRow("DirectX12", vd.directx, "DIRECTX", "DIRECTX12"),
+    BackendRow("Metal", vd.metal, "METAL", "METAL"),
+    BackendRow("OpenGL", vd.opengl, "OPENGL", "OPENGL"),
+    BackendRow("OpenGLES", vd.opengles, "OPENGL_ES", "OPENGL_ES"),
 )
 
 
 @dataclass(frozen=True)
 class BackendRequirements:
     gpu: bool = False
-    rhi: bool = False
     dynamic_range_step: bool = False
     f16: bool = False
     f64: bool = False
     compute: bool = False
     graphics: bool = False
     storage_buffers: bool = False
+    subgroups: bool = False
     storage_texture: bool = False
     non_r32_read_write_storage_images: bool = False
     device_atomics: bool = False
@@ -125,8 +124,6 @@ def probe_compiler(row: BackendRow, requirements: BackendRequirements) -> ProbeR
         )
     if requirements.gpu and row.architecture == vd.cpu:
         return _unsupported(row, "gpu")
-    if requirements.rhi and row.rhi_backend is None:
-        return _unsupported(row, "rhi")
     for required, key in (
         (requirements.dynamic_range_step, "dynamic_range_step"),
         (requirements.f16, "f16"),
@@ -139,12 +136,15 @@ def probe_compiler(row: BackendRow, requirements: BackendRequirements) -> ProbeR
     ):
         if required and not capabilities[key]:
             return _unsupported(row, key)
-    if requirements.texture_sampler_operations:
-        capability = "graphics_texture_sampling" if requirements.graphics else "compute_sampler_binding"
-        program_capability = dict(_native._program_capability(capability))
-        if not program_capability["supported"]:
-            return _unsupported(row, capability)
-    if requirements.storage_texture and not capabilities["compute_texture_binding"]:
+    if (
+        requirements.texture_sampler_operations
+        and requirements.graphics
+        and not dict(_native._program_capability("graphics_texture_sampling"))["supported"]
+    ):
+        return _unsupported(row, "graphics_texture_sampling")
+    # Any Texture bound to a compute stage, sampled or storage, needs compute_texture_binding.
+    compute_texture = requirements.storage_texture or (requirements.texture_sampler_operations and requirements.compute)
+    if compute_texture and not capabilities["compute_texture_binding"]:
         return _unsupported(row, "compute_texture_binding")
     if requirements.non_r32_read_write_storage_images and not capabilities["non_r32_read_write_storage_images"]:
         return _unsupported(row, "non_r32_read_write_storage_images")
@@ -197,6 +197,7 @@ def probe_runtime(row: BackendRow, requirements: BackendRequirements) -> ProbeRe
         (requirements.compute, "compute"),
         (requirements.graphics, "graphics"),
         (requirements.storage_buffers, "storage_buffers"),
+        (requirements.subgroups, "subgroups"),
     ):
         if required and not capabilities[key]:
             return _unsupported(row, key)

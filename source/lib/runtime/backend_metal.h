@@ -2,26 +2,26 @@
 #define VERNON_RUNTIME_BACKEND_METAL_H
 
 #include "VernonRuntime.h"
-#include "VernonRuntimeCore.h"
-#include "graphics_invocation_planner.h"
-#include "metal_runtime_capabilities.h"
 #include "prepared_binding_plan.h"
 #include "runtime_state.h"
 
+#include <array>
 #include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
 #include <vector>
 
-struct VernonRuntimeRhiAdapter;
+namespace vernon::hal::metal {
+struct DeviceState;
+} // namespace vernon::hal::metal
 
 namespace vernon::runtime {
 
+#if defined(VERNON_HAS_METAL_RUNTIME)
+// The Metal state of the context's HAL device (hal/metal/metal_state.h).
 struct MetalContextState {
-    VernonRuntimeRhiAdapter *adapter{};
-    uint32_t maxComputeInvocations{};
-    uint32_t maxComputeWorkGroupSize[3]{};
-    RuntimeVersion operatingSystemVersion;
-    uint32_t argumentBuffersTier{};
-    bool argumentBufferEncodingSupported{};
+    std::shared_ptr<hal::metal::DeviceState> device;
 };
 
 inline MetalContextState &metalState(VernonRuntimeContext &context) {
@@ -32,18 +32,40 @@ inline const MetalContextState &metalState(const VernonRuntimeContext &context) 
     return runtimeBackendState<MetalContextState>(context);
 }
 
-struct MetalPipelineState {
-    VernonRuntimeCorePipeline *rhiComputePipeline{};
-    VernonRuntimeCoreBindings *rhiComputeBindings{};
-    PreparedComputeBindingPlan rhiComputeBindingPlan;
-    std::vector<VernonRuntimeProviderBindingValue> rhiComputeValues;
-    uint32_t rhiComputeWorkgroup[3]{1, 1, 1};
-    VernonRuntimeCorePipeline *rhiGraphicsPipeline{};
-    VernonRuntimeCoreBindings *rhiGraphicsBindings{};
-    PreparedGraphicsVariant rhiGraphicsVariant;
-    PreparedGraphicsBindingPlan rhiGraphicsBindingPlan;
-    std::vector<VernonRuntimeProviderBindingValue> rhiGraphicsValues;
+// The MSL of one shader stage, which the HAL device compiles its own pipelines from.
+struct MetalShaderCode {
+    std::string source;
+    std::string entry;
 };
+
+// Where one layout of a Stage's binding plan binds in its stage's MSL: member `member` of argument buffer `set`, or,
+// for a graphics inline value, direct buffer `directBuffer`. A binding the stage's MSL does not read, which
+// SPIRV-Cross drops, binds at neither.
+struct MetalBindingSlot {
+    uint32_t member{UINT32_MAX};
+    uint32_t directBuffer{UINT32_MAX};
+};
+
+// The stage roles of `MetalPipelineState::argumentBuffers`.
+enum MetalStageRole : uint32_t { kMetalVertex = 0, kMetalFragment = 1, kMetalCompute = 2 };
+
+// A graphics Stage has vertex and fragment code and `graphicsPlan`; a compute Stage has compute code and `computePlan`.
+struct MetalPipelineState {
+    PreparedComputeBindingPlan computePlan;
+    PreparedGraphicsBindingPlan graphicsPlan;
+    MetalShaderCode compute;
+    MetalShaderCode vertex;
+    MetalShaderCode fragment;
+    // Indexed like the layouts of the Stage's plan.
+    std::vector<MetalBindingSlot> slots;
+    // Per stage role, bit g is set when the stage's MSL declares descriptor set g as argument buffer g.
+    std::array<uint32_t, 3> argumentBuffers{};
+    // The HAL device's libraries and pipelines of the Stage, made on first use under `halMutex`
+    // (hal/metal/metal_device.mm).
+    std::mutex halMutex;
+    std::shared_ptr<void> hal;
+};
+#endif
 
 } // namespace vernon::runtime
 

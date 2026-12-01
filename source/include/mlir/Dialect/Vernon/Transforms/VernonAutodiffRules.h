@@ -127,6 +127,12 @@ private:
 
 VernonAutodiffRuleRegistry createDefaultAutodiffRuleRegistry();
 
+/// The cotangents of `tensor.insert %scalar into %dest[indices]` for result cotangent `seed`: the element of `seed`
+/// at `indices`, and `seed` with that element cleared. An index outside its axis made the insert a no-op, so the
+/// scalar receives zero and `seed` passes through.
+LogicalResult buildTensorInsertVjp(OpBuilder &builder, Location location, Value seed, ValueRange indices,
+                                   SmallVectorImpl<Value> &contributions);
+
 /// Checks every active differentiable operation after shared activity
 /// analysis. Structural operations and constants are owned by their transforms,
 /// not by local differentiation rules.

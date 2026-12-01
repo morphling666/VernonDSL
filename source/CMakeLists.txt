@@ -17,6 +17,15 @@ if(VERNON_ENABLE_GLFW_CONTEXT_OWNER)
     target_include_directories(VernonGlfwContextOwner PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/host"
                                                              "${CMAKE_CURRENT_SOURCE_DIR}/include")
     target_link_libraries(VernonGlfwContextOwner PRIVATE glfw)
+    if(APPLE)
+        enable_language(OBJCXX)
+        target_sources(VernonGlfwContextOwner PRIVATE host/glfw_window_owner_cocoa.mm)
+        set_source_files_properties(host/glfw_window_owner_cocoa.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        set_target_properties(VernonGlfwContextOwner PROPERTIES OBJCXX_STANDARD 17 OBJCXX_STANDARD_REQUIRED ON)
+        find_library(VERNON_APPKIT_FRAMEWORK AppKit REQUIRED)
+        find_library(VERNON_QUARTZCORE_FRAMEWORK QuartzCore REQUIRED)
+        target_link_libraries(VernonGlfwContextOwner PRIVATE ${VERNON_APPKIT_FRAMEWORK} ${VERNON_QUARTZCORE_FRAMEWORK})
+    endif()
 endif()
 
 if(VERNON_BUILD_RUNTIME)
@@ -31,6 +40,36 @@ if(VERNON_ENABLE_PYTHON_BINDINGS
    AND TARGET VernonDSLCompiler)
     include("${VERNON_REPOSITORY_ROOT}/cmake/VernonPythonBindings.cmake")
     vernon_add_python_bindings("${VERNON_PYTHON_PACKAGE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
+endif()
+
+if(TARGET vernon-dsl-native)
+    find_package(
+        Python 3.11...<3.15
+        COMPONENTS Interpreter
+        QUIET)
+    if(Python_EXECUTABLE)
+        file(
+            GLOB_RECURSE
+            _vernon_cooker_python_sources
+            CONFIGURE_DEPENDS
+            "${VERNON_PYTHON_PACKAGE_DIR}/*.py")
+        set(_vernon_cooker_dependencies vernon-dsl-native "$<TARGET_FILE:vernon-dsl-native>")
+        if(TARGET VernonDSLCompiler)
+            list(
+                APPEND
+                _vernon_cooker_dependencies
+                VernonDSLCompiler
+                "$<TARGET_FILE:VernonDSLCompiler>")
+        endif()
+        vernon_configure_program_cooker(
+            PYTHON
+            "${Python_EXECUTABLE}"
+            PYTHON_PATH
+            "${VERNON_REPOSITORY_ROOT}/python"
+            DEPENDS
+            ${_vernon_cooker_dependencies}
+            ${_vernon_cooker_python_sources})
+    endif()
 endif()
 
 if(BUILD_TESTING)

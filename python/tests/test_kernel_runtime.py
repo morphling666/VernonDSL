@@ -27,7 +27,9 @@ from backend_test_matrix import (
 from language_contract_cases import case_by_id
 from language_contract_runner import contract_oracle
 from language_contract_traceability import covers_case
+from reference_differential import assert_matches_reference, assert_rewrite_keeps_results
 from vernon_dsl.host_values import host_abi_layout
+from vernon_dsl.testing import metamorphic
 
 from python.tests.compiler_test_support import compile_kernel_artifact
 
@@ -64,6 +66,33 @@ def tensor_operators(
     y = gid[1]
     z = gid[2]
     output[z, y, x] = ((left[z, y, x] + right[z, y, x]) * scale - right[z, y, x]) / scale
+
+
+@vd.kernel(workgroup_size=(8, 1, 1))
+def bitwise_operators(
+    signed: vd.TensorView[vd.i32, (vd.dyn, 2), vd.read],
+    unsigned: vd.TensorView[vd.u32, (vd.dyn, 2), vd.read],
+    signed_out: vd.TensorView[vd.i32, (vd.dyn, 6), vd.write],
+    unsigned_out: vd.TensorView[vd.u32, (vd.dyn, 4), vd.write],
+    gid: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("global_invocation_id")],
+) -> None:
+    i = gid[0]
+    a = signed[i, 0]
+    b = signed[i, 1]
+    signed_out[i, 0] = a & b
+    signed_out[i, 1] = a | b
+    signed_out[i, 2] = a ^ b
+    signed_out[i, 3] = ~a
+    signed_out[i, 4] = a << b
+    signed_out[i, 5] = a >> b
+    x = unsigned[i, 0]
+    y = unsigned[i, 1]
+    unsigned_out[i, 0] = x << y
+    unsigned_out[i, 1] = x >> y
+    unsigned_out[i, 2] = ~x
+    mixed = x
+    mixed ^= mixed >> 3
+    unsigned_out[i, 3] = mixed
 
 
 @vd.kernel(workgroup_size=(8, 1, 1))
@@ -115,6 +144,55 @@ def storage_texture_round_trip(
     coordinate = vd.Vector([vd.i32(gid[0]), vd.i32(gid[1]), vd.i32(gid[2])])
     value = vd.texture_load(image, coordinate)
     vd.texture_store(image, coordinate, value + vd.Vector([1.0, 2.0, 3.0, 4.0]))
+
+
+class StorageTextureRoundTrip(vd.Module):
+    def forward(
+        self,
+        image: vd.Texture["3d", vd.rgba32_float, vd.read_write],  # noqa: F722
+    ) -> vd.Texture["3d", vd.rgba32_float, vd.read_write]:  # noqa: F722
+        storage_texture_round_trip(image, grid=(2, 2, 1))
+        return image
+
+
+@vd.kernel(workgroup_size=(4, 1, 1))
+def read_only_storage_texture(
+    image: vd.Texture["2d", vd.rgba32_float, vd.read],  # noqa: F722
+    output: vd.TensorView[vd.f32, (vd.dyn,), vd.write],
+    gid: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("global_invocation_id")],
+) -> None:
+    texel = vd.texture_load(image, vd.Vector([vd.i32(gid[0]), vd.i32(0)]))
+    output[gid[0]] = texel[0] + texel[3]
+
+
+@vd.kernel(workgroup_size=(4, 1, 1))
+def compute_texture_sample(
+    output: vd.TensorView[vd.f32, (vd.dyn,), vd.write],
+    image: vd.Texture["2d", vd.f32],  # noqa: F722
+    image_sampler: vd.Sampler,
+    gid: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("global_invocation_id")],
+) -> None:
+    u = (vd.f32(gid[0]) + 0.5) / 4.0 + (0.5 if gid[0] == 3 else 0.0)
+    output[gid[0]] = vd.texture_sample(image, image_sampler, vd.Vector([u, 0.5]), 0.0)[0]
+
+
+@vd.struct(shared=True)
+class SampleCoordinate:
+    u: vd.f32
+    scale: vd.f32
+
+
+@vd.kernel(workgroup_size=(4, 1, 1))
+def compute_texture_sample_after_records(
+    coordinates: vd.TensorView[SampleCoordinate, (vd.dyn,), vd.read],
+    image: vd.Texture["2d", vd.f32],  # noqa: F722
+    image_sampler: vd.Sampler,
+    output: vd.TensorView[vd.f32, (vd.dyn,), vd.write],
+    gid: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("global_invocation_id")],
+) -> None:
+    coordinate = coordinates[gid[0]]
+    texel = vd.texture_sample(image, image_sampler, vd.Vector([coordinate.u, 0.5]), 0.0)
+    output[gid[0]] = texel[0] * coordinate.scale
 
 
 @vd.kernel(workgroup_size=(2, 1, 1))
@@ -224,6 +302,75 @@ def conditional_select(
     output[x] = left[x] if x % 2 == 0 else right[x]
 
 
+@vd.kernel(workgroup_size=(4, 1, 1))
+def unsigned_comparisons(
+    output: vd.TensorView[vd.u32, (vd.dyn,), vd.write],
+    left: vd.TensorView[vd.u32, (vd.dyn,), vd.read],
+    right: vd.TensorView[vd.u32, (vd.dyn,), vd.read],
+    gid: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("global_invocation_id")],
+) -> None:
+    x = gid[0]
+    base = x * vd.u32(6)
+    output[base] = vd.u32(1) if left[x] < right[x] else vd.u32(0)
+    output[base + vd.u32(1)] = vd.u32(1) if left[x] <= right[x] else vd.u32(0)
+    output[base + vd.u32(2)] = vd.u32(1) if left[x] > right[x] else vd.u32(0)
+    output[base + vd.u32(3)] = vd.u32(1) if left[x] >= right[x] else vd.u32(0)
+    output[base + vd.u32(4)] = vd.u32(1) if left[x] == right[x] else vd.u32(0)
+    output[base + vd.u32(5)] = vd.u32(1) if left[x] != right[x] else vd.u32(0)
+
+
+@vd.kernel(workgroup_size=(4, 1, 1))
+def unsigned_multiply_overflow_checks(
+    output: vd.TensorView[vd.u32, (vd.dyn,), vd.write],
+    counts: vd.TensorView[vd.u32, (vd.dyn,), vd.read],
+    strides: vd.TensorView[vd.u32, (vd.dyn,), vd.read],
+    gid: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("global_invocation_id")],
+) -> None:
+    x = gid[0]
+    count = counts[x] if counts[x] != vd.u32(0) else vd.u32(1)
+    stride = strides[x]
+    output[x * vd.u32(2)] = vd.u32(1) if (count * stride) // count == stride else vd.u32(0)
+    output[x * vd.u32(2) + vd.u32(1)] = vd.u32(1) if stride <= vd.u32(4294967295) // count else vd.u32(0)
+
+
+@vd.kernel(workgroup_size=(4, 1, 1))
+def signed_multiply_overflow_check(
+    output: vd.TensorView[vd.i32, (vd.dyn,), vd.write],
+    counts: vd.TensorView[vd.i32, (vd.dyn,), vd.read],
+    strides: vd.TensorView[vd.i32, (vd.dyn,), vd.read],
+    gid: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("global_invocation_id")],
+) -> None:
+    x = gid[0]
+    count = counts[x] if counts[x] != 0 else 1
+    stride = strides[x]
+    output[x] = 1 if (count * stride) // count == stride else 0
+
+
+@vd.kernel(workgroup_size=(4, 1, 1))
+def signed_floor_division(
+    output: vd.TensorView[vd.i32, (vd.dyn,), vd.write],
+    dividends: vd.TensorView[vd.i32, (vd.dyn,), vd.read],
+    divisors: vd.TensorView[vd.i32, (vd.dyn,), vd.read],
+    gid: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("global_invocation_id")],
+) -> None:
+    x = gid[0]
+    remainder = dividends[x]
+    remainder %= divisors[x]
+    output[x * vd.u32(2)] = dividends[x] // divisors[x]
+    output[x * vd.u32(2) + vd.u32(1)] = remainder
+
+
+@vd.kernel(workgroup_size=(4, 1, 1))
+def floored_float_remainder(
+    output: vd.TensorView[vd.f32, (vd.dyn,), vd.write],
+    dividends: vd.TensorView[vd.f32, (vd.dyn,), vd.read],
+    divisors: vd.TensorView[vd.f32, (vd.dyn,), vd.read],
+    gid: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("global_invocation_id")],
+) -> None:
+    x = gid[0]
+    output[x] = dividends[x] % divisors[x]
+
+
 @vd.func
 def sum_odds_until_break(limit: vd.i32) -> vd.i32:
     index = 0
@@ -244,6 +391,21 @@ def loop_control(
     limit: vd.i32,
 ) -> None:
     output[0] = sum_odds_until_break(limit)
+
+
+@vd.kernel
+def bool_after_break(
+    output: vd.TensorView[vd.i32, (vd.dyn,), vd.write],
+    limit: vd.i32,
+) -> None:
+    total = 0
+    for i in range(8):
+        if i == limit:
+            break
+        odd = i % 2 == 1
+        if odd:
+            total += i
+    output[0] = total
 
 
 @vd.func
@@ -371,6 +533,27 @@ def range_control_flow(
 ) -> None:
     output[0] = range_loop_control_value(controls[0])
     output[1] = range_early_return_value(controls[0])
+
+
+@vd.func
+def assignments_after_early_return(stop: vd.i32, threshold: vd.i32) -> vd.i32:
+    if stop < 0:
+        return -1
+    last = 0
+    for index in range(stop):
+        if index >= threshold:
+            last = index
+    if last > threshold:
+        last = last * 10
+    return last
+
+
+@vd.kernel
+def guarded_nested_assignments(
+    output: vd.TensorView[vd.i32, (vd.dyn,), vd.write],
+    controls: vd.TensorView[vd.i32, (vd.dyn,), vd.read],
+) -> None:
+    output[0] = assignments_after_early_return(controls[0], controls[1])
 
 
 @vd.struct(shared=True)
@@ -555,6 +738,250 @@ def workgroup_atomic_lanes(
     output[group * 4 + lane] = previous
 
 
+SPECIALIZED_LANES = vd.specialization("SPECIALIZED_LANES", vd.i32)
+
+
+@vd.kernel(workgroup_size=(SPECIALIZED_LANES, 1, 1))
+def reversed_within_workgroup(
+    output: vd.TensorView[vd.i32, (vd.dyn,), vd.write],
+    lane_id: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("local_invocation_id")],
+    group_id: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("workgroup_id")],
+) -> None:
+    """Each lane writes the lane opposite it in its workgroup, through storage of one entry per lane."""
+    shared = vd.workgroup_storage(vd.i32, shape=(SPECIALIZED_LANES,))
+    lane = vd.i32(lane_id[0])
+    shared[lane] = lane
+    vd.workgroup_barrier()
+    output[vd.i32(group_id[0]) * SPECIALIZED_LANES + lane] = shared[SPECIALIZED_LANES - 1 - lane]
+
+
+DECORATOR_LANES = vd.specialization("DECORATOR_LANES", vd.u32)
+
+
+@vd.kernel(workgroup_size=(DECORATOR_LANES, 1, 1))
+def group_of_each_invocation(
+    output: vd.TensorView[vd.i32, (vd.dyn,), vd.write],
+    gid: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("global_invocation_id")],
+    group_id: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("workgroup_id")],
+) -> None:
+    output[gid[0]] = vd.i32(group_id[0])
+
+
+class ReversedAtTwoWidths(vd.Module):
+    def forward(
+        self, narrow: vd.TensorView[vd.i32, (vd.dyn,), vd.write], wide: vd.TensorView[vd.i32, (vd.dyn,), vd.write]
+    ) -> None:
+        reversed_within_workgroup(narrow, grid=(4, 1, 1), specializations={SPECIALIZED_LANES: 4})
+        reversed_within_workgroup(wide, grid=(2, 1, 1), specializations={SPECIALIZED_LANES: 8})
+
+
+@vd.kernel(workgroup_size=(4, 1, 1))
+def workgroup_uniform_chunks(
+    totals: vd.TensorView[vd.i32, (vd.dyn,), vd.read],
+    output: vd.TensorView[vd.i32, (vd.dyn,), vd.read_write],
+    lane_id: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("local_invocation_id")],
+    group_id: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("workgroup_id")],
+) -> None:
+    shared = vd.workgroup_storage(vd.i32, shape=(2,))
+    lane = vd.i32(lane_id[0])
+    group = vd.i32(group_id[0])
+    if lane == 0:
+        shared[0] = 0
+        shared[1] = 3
+    vd.workgroup_barrier()
+    total = vd.workgroup_uniform(totals[group])
+    done = 0
+    while done < total:
+        if lane == 0:
+            shared[0] = shared[0] + 1
+        vd.workgroup_barrier()
+        done = vd.workgroup_uniform(done + shared[1])
+        vd.workgroup_barrier()
+    output[group * 4 + lane] = shared[0]
+
+
+@vd.func
+def stage_lane(values, lane, value):
+    values[lane] = value
+
+
+@vd.func
+def total_of(values):
+    total = 0
+    for index in range(4):
+        total += values[index]
+    return total
+
+
+@vd.func
+def forwarded_total(values):
+    return total_of(values)
+
+
+@vd.func
+def annotated_stage(values: vd.TensorView[vd.i32, (4,), vd.read_write], lane: vd.i32) -> None:
+    values[lane] = lane
+
+
+@vd.func
+def rounds_for(total: vd.i32) -> vd.i32:
+    return total // 2 + 1
+
+
+@vd.func
+def weighted(values, index, weight):
+    return values[index] * weight
+
+
+@vd.func
+def add_weighted(output, first, second, index, weight):
+    output[index] = output[index] + weighted(first, index, weight) + weighted(second, index, 1.0)
+
+
+@vd.kernel(workgroup_size=(4, 1, 1))
+def strided_views_through_shared_helpers(
+    output: vd.TensorView[vd.f32, (vd.dyn,), vd.read_write],
+    left: vd.TensorView[vd.f32, (vd.dyn,), vd.read],
+    right: vd.TensorView[vd.f32, (vd.dyn,), vd.read],
+    gid: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("global_invocation_id")],
+) -> None:
+    add_weighted(output, left, right, gid[0], 2.0)
+    add_weighted(output, right, left, gid[0], 3.0)
+
+
+@vd.kernel(workgroup_size=(4, 1, 1))
+def workgroup_storage_through_helpers(
+    totals: vd.TensorView[vd.i32, (vd.dyn,), vd.read],
+    output: vd.TensorView[vd.i32, (vd.dyn,), vd.write],
+    lane_id: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("local_invocation_id")],
+    group_id: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("workgroup_id")],
+) -> None:
+    shared = vd.workgroup_storage(vd.i32, shape=(4,))
+    lane = vd.i32(lane_id[0])
+    group = vd.i32(group_id[0])
+    stage_lane(shared, lane, lane + 10 * group)
+    vd.workgroup_barrier()
+    total = forwarded_total(shared)
+    rounds = 0
+    for _ in range(rounds_for(vd.workgroup_uniform(totals[group]))):
+        vd.workgroup_barrier()
+        rounds += 1
+    output[group * 4 + lane] = total + 100 * rounds
+
+
+@vd.kernel(workgroup_size=(64, 1, 1))
+def device_rounds_across_lanes(
+    scratch: vd.TensorView[vd.i32, (vd.dyn,), vd.read_write],
+    output: vd.TensorView[vd.i32, (vd.dyn,), vd.write],
+    gid: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("global_invocation_id")],
+    lane_id: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("local_invocation_id")],
+    group_id: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("workgroup_id")],
+) -> None:
+    index = gid[0]
+    neighbor = group_id[0] * 64 + (lane_id[0] + 1) % 64
+    value = vd.i32(index)
+    for _ in range(8):
+        scratch[index] = value
+        vd.storage_barrier()
+        value = value + scratch[neighbor]
+        vd.storage_barrier()
+    output[index] = value
+
+
+@vd.kernel(workgroup_size=(4, 1, 1))
+def workgroup_storage_to_annotated_helper(
+    output: vd.TensorView[vd.i32, (vd.dyn,), vd.write],
+    lane_id: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("local_invocation_id")],
+) -> None:
+    shared = vd.workgroup_storage(vd.i32, shape=(4,))
+    lane = vd.i32(lane_id[0])
+    annotated_stage(shared, lane)
+    output[lane] = lane
+
+
+@vd.kernel(workgroup_size=(4, 1, 1))
+def lane_varying_chunks(
+    totals: vd.TensorView[vd.i32, (vd.dyn,), vd.read],
+    output: vd.TensorView[vd.i32, (vd.dyn,), vd.read_write],
+    lane_id: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("local_invocation_id")],
+    group_id: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("workgroup_id")],
+) -> None:
+    shared = vd.workgroup_storage(vd.i32, shape=(1,))
+    lane = vd.i32(lane_id[0])
+    group = vd.i32(group_id[0])
+    done = 0
+    while done < totals[group]:
+        vd.workgroup_barrier()
+        done = done + 1
+    shared[0] = done
+    output[group * 4 + lane] = done
+
+
+@vd.kernel(workgroup_size=(4, 1, 1))
+def branch_chain_uniformity(
+    limits: vd.TensorView[vd.i32, (vd.dyn,), vd.read],
+    output: vd.TensorView[vd.i32, (vd.dyn,), vd.read_write],
+    lane_id: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("local_invocation_id")],
+    group_id: Annotated[vd.Tensor[vd.u32, (3,)], vd.builtin("workgroup_id")],
+) -> None:
+    shared = vd.workgroup_storage(vd.i32, shape=(1,))
+    lane = vd.i32(lane_id[0])
+    limit = vd.workgroup_uniform(limits[0])
+    # Each branch's result depends on both arms of the previous one, so the uniformity of `count` is a chain of 48
+    # branches whose paths double at every link.
+    count = 0
+    for k in vd.static(range(48)):
+        if k < limit:
+            count = count + 1
+    if lane == 0:
+        shared[0] = 0
+    if count > 0:
+        vd.workgroup_barrier()
+        if lane == 0:
+            shared[0] = count
+    vd.workgroup_barrier()
+    output[vd.i32(group_id[0]) * 4 + lane] = shared[0]
+
+
+def _ints(*values: int) -> np.ndarray:
+    return np.array(values, dtype=np.int32)
+
+
+def _zeros(size: int) -> np.ndarray:
+    return np.zeros(size, dtype=np.int32)
+
+
+_ONE_GROUP = (1, 1, 1)
+# (kernel, grid, arguments) compared with the reference interpreter. The scalar kernels write output[0] from their
+# only invocation; the inputs reach every exit of each loop.
+REFERENCE_CASES = (
+    (short_circuit_boolean, _ONE_GROUP, (_zeros(4), _ints(1, 0, -1, 2), _ints(1, 1, 1, -2))),
+    (conditional_select, _ONE_GROUP, (_zeros(4), _ints(10, 20, 30, 40), _ints(1, 2, 3, 4))),
+    (loop_control, _ONE_GROUP, (_zeros(1), 20)),
+    (loop_control, _ONE_GROUP, (_zeros(1), 4)),
+    (bool_after_break, _ONE_GROUP, (_zeros(1), 5)),
+    (bool_after_break, _ONE_GROUP, (_zeros(1), 9)),
+    (nested_loop_control, _ONE_GROUP, (_zeros(1),)),
+    (early_return_values, _ONE_GROUP, (np.zeros(6, dtype=np.float32), 1)),
+    (early_return_values, _ONE_GROUP, (np.zeros(6, dtype=np.float32), 0)),
+    (loop_early_return, _ONE_GROUP, (_zeros(1), _ints(2))),
+    (loop_early_return, _ONE_GROUP, (_zeros(1), _ints(8))),
+    (range_i32_expressions, _ONE_GROUP, (_zeros(6), _ints(6))),
+    (signed_literal_step_range, _ONE_GROUP, (_zeros(1), _ints(0, 10, 1))),
+    (signed_literal_step_range, _ONE_GROUP, (_zeros(1), _ints(10, 0, -1))),
+    (signed_literal_step_range, _ONE_GROUP, (_zeros(1), _ints(5, 5, 1))),
+    (range_control_flow, _ONE_GROUP, (_zeros(2), _ints(10))),
+    (range_control_flow, _ONE_GROUP, (_zeros(2), _ints(2))),
+    (guarded_nested_assignments, _ONE_GROUP, (_zeros(1), _ints(10, 3))),
+    (guarded_nested_assignments, _ONE_GROUP, (_zeros(1), _ints(3, 2))),
+    (guarded_nested_assignments, _ONE_GROUP, (_zeros(1), _ints(-1, 0))),
+    (workgroup_storage_through_helpers, (3, 1, 1), (_ints(7, 0, 9), _zeros(12))),
+    (device_rounds_across_lanes, (3, 1, 1), (_zeros(192), _zeros(192))),
+    (aggregate_workgroup_values, (2, 1, 1), (np.zeros(32, dtype=np.float32),)),
+    (branch_chain_uniformity, _ONE_GROUP, (_ints(30), _zeros(4))),
+)
+
+
 @expand_backend_matrix_tests
 class KernelTensorRuntimeTests(unittest.TestCase):
     @staticmethod
@@ -581,10 +1008,58 @@ class KernelTensorRuntimeTests(unittest.TestCase):
         return output.to_numpy()
 
     @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
+    def test_bitwise_operators_follow_numpy_at_every_shift_amount(self, backend: BackendRow) -> None:
+        # Shift amounts at and past the bit width, and negative ones, are poison in LLVM, SPIR-V and MSL; the
+        # language defines them as numpy does.
+        signed = np.array(
+            [[-8, 2], [1, 31], [5, 32], [-5, 40], [7, -1], [-7, -1], [0x1234, 0], [-1, 1]], dtype=np.int32
+        )
+        unsigned = np.array(
+            [[1, 31], [3, 32], [0x80000000, 31], [0xDEADBEEF, 4], [7, 0xFFFFFFFF], [5, 0], [9, 33], [1, 1]],
+            dtype=np.uint32,
+        )
+        signed_out = vd.storage.zeros(dtype=vd.i32, shape=(8, 6))
+        unsigned_out = vd.storage.zeros(dtype=vd.u32, shape=(8, 4))
+        bitwise_operators(
+            vd.storage.from_numpy(signed),
+            vd.storage.from_numpy(unsigned),
+            signed_out,
+            unsigned_out,
+            grid=(1, 1, 1),
+        )
+        a, b = signed[:, 0], signed[:, 1]
+        x, y = unsigned[:, 0], unsigned[:, 1]
+        np.testing.assert_array_equal(
+            signed_out.to_numpy(), np.stack([a & b, a | b, a ^ b, ~a, a << b, a >> b], axis=1)
+        )
+        np.testing.assert_array_equal(
+            unsigned_out.to_numpy(), np.stack([x << y, x >> y, ~x, x ^ (x >> np.uint32(3))], axis=1)
+        )
+
+    @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
     def test_rank_zero_tensor_view_backend_parity(self, backend: BackendRow) -> None:
         value = vd.storage.from_numpy(np.array(3.0, dtype=np.float32))
         rank_zero_round_trip(value)
         self.assertEqual(value.to_numpy()[()], 6.0)
+
+    @backend_matrix_test(
+        BackendRequirements(
+            gpu=True,
+            compute=True,
+            storage_texture=True,
+            non_r32_read_write_storage_images=True,
+        )
+    )
+    def test_module_returns_the_storage_texture_it_writes(self, backend: BackendRow) -> None:
+        source = np.arange(2 * 4 * 4 * 4, dtype=np.float32).reshape(2, 4, 4, 4)
+        image = vd.Texture.from_numpy(
+            source,
+            dimension="3d",
+            format=vd.rgba32_float,
+            usage=("storage", "transfer_source", "transfer_destination"),
+        )
+        self.assertIs(StorageTextureRoundTrip()(image), image)
+        np.testing.assert_array_equal(image.download(), source + np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32))
 
     @backend_matrix_test(
         BackendRequirements(
@@ -613,6 +1088,44 @@ class KernelTensorRuntimeTests(unittest.TestCase):
             expected[0:1, 1:3, 1:3],
         )
         np.testing.assert_array_equal(image.download(), expected)
+
+    @backend_matrix_test(BackendRequirements(gpu=True, compute=True, storage_texture=True))
+    def test_read_only_storage_texture_binds_as_storage(self, backend: BackendRow) -> None:
+        texels = np.zeros((1, 4, 4), dtype=np.float32)
+        texels[0, :, 0] = [1.0, 2.0, 3.0, 4.0]
+        texels[0, :, 3] = [10.0, 20.0, 30.0, 40.0]
+        image = vd.Texture.from_numpy(
+            texels, dimension="2d", format=vd.rgba32_float, usage=("storage", "transfer_destination")
+        )
+        output = vd.storage.zeros(dtype=vd.f32, shape=(4,))
+        read_only_storage_texture(image, output, grid=(1, 1, 1))
+        np.testing.assert_array_equal(output.to_numpy(), [11.0, 22.0, 33.0, 44.0])
+
+    @backend_matrix_test(BackendRequirements(gpu=True, compute=True, texture_sampler_operations=True))
+    def test_compute_samples_texture_through_bound_sampler(self, backend: BackendRow) -> None:
+        texels = np.zeros((1, 4, 4), dtype=np.uint8)
+        texels[0, :, 0] = [0, 51, 102, 255]
+        image = vd.Texture.from_numpy(texels, format=vd.rgba8_unorm)
+        output = vd.storage.zeros(dtype=vd.f32, shape=(4,))
+        compute_texture_sample(output, image, vd.sampler(address="clamp_to_edge"), grid=(1, 1, 1))
+        # The last invocation samples past the right edge, which only clamp_to_edge maps to the edge texel.
+        np.testing.assert_allclose(output.to_numpy(), [0.0, 0.2, 0.4, 1.0], atol=1e-6)
+
+    @backend_matrix_test(BackendRequirements(gpu=True, compute=True, texture_sampler_operations=True))
+    def test_compute_sampler_pairs_after_multi_leaf_storage(self, backend: BackendRow) -> None:
+        """A struct view takes one binding per field, so the image's binding differs from its parameter index."""
+        texels = np.zeros((1, 4, 4), dtype=np.uint8)
+        texels[0, :, 0] = [0, 51, 102, 255]
+        image = vd.Texture.from_numpy(texels, format=vd.rgba8_unorm)
+        records = vd.storage.from_values(
+            tuple(SampleCoordinate(vd.f32((index + 0.5) / 4.0), vd.f32(index + 1.0)) for index in range(4)),
+            dtype=SampleCoordinate,
+        )
+        output = vd.storage.zeros(dtype=vd.f32, shape=(4,))
+        compute_texture_sample_after_records(
+            records.view(access="read"), image, vd.sampler(address="clamp_to_edge"), output, grid=(1, 1, 1)
+        )
+        np.testing.assert_allclose(output.to_numpy(), [0.0, 0.4, 1.2, 4.0], atol=1e-6)
 
     @backend_matrix_test(BackendRequirements(gpu=True, graphics=True))
     def test_three_dimensional_texture_mipmap_backend_parity(self, backend: BackendRow) -> None:
@@ -687,6 +1200,69 @@ class KernelTensorRuntimeTests(unittest.TestCase):
             self.assertEqual(result[8 + group], base + 4)
 
     @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
+    def test_a_specialization_sets_the_workgroup_size(self, backend: BackendRow) -> None:
+        narrow = vd.storage.zeros(dtype=vd.i32, shape=(16,))
+        wide = vd.storage.zeros(dtype=vd.i32, shape=(16,))
+        reversed_within_workgroup(narrow, grid=(4, 1, 1), specializations={SPECIALIZED_LANES: 4})
+        np.testing.assert_array_equal(narrow.to_numpy(), np.tile(np.arange(3, -1, -1, dtype=np.int32), 4))
+        narrow = vd.storage.zeros(dtype=vd.i32, shape=(16,))
+        ReversedAtTwoWidths()(narrow, wide)
+        np.testing.assert_array_equal(narrow.to_numpy(), np.tile(np.arange(3, -1, -1, dtype=np.int32), 4))
+        np.testing.assert_array_equal(wide.to_numpy(), np.tile(np.arange(7, -1, -1, dtype=np.int32), 2))
+
+    @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
+    def test_a_specialization_only_the_decorator_names_sets_the_workgroup_size(self, backend: BackendRow) -> None:
+        for lanes, groups in ((4, 2), (2, 4)):
+            output = vd.storage.zeros(dtype=vd.i32, shape=(8,))
+            group_of_each_invocation(output, grid=(groups, 1, 1), specializations={DECORATOR_LANES: lanes})
+            np.testing.assert_array_equal(output.to_numpy(), np.repeat(np.arange(groups, dtype=np.int32), lanes))
+
+    def test_a_workgroup_size_specialization_needs_its_value(self) -> None:
+        vd.init(arch=vd.cpu)
+        with self.assertRaisesRegex(ValueError, "workgroup size from specialization 'SPECIALIZED_LANES'"):
+            reversed_within_workgroup(vd.storage.zeros(dtype=vd.i32, shape=(4,)), grid=(1, 1, 1))
+        with self.assertRaisesRegex(ValueError, "positive integers or integer specializations"):
+            vd.kernel(workgroup_size=(vd.specialization("FLOAT_LANES", vd.f32), 1, 1))(
+                reversed_within_workgroup._function
+            )
+
+    @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
+    def test_helpers_take_workgroup_storage_and_bound_barrier_loops(self, backend: BackendRow) -> None:
+        totals = vd.storage.from_numpy(np.array((7, 0, 9), dtype=np.int32))
+        output = vd.storage.zeros(dtype=vd.i32, shape=(12,))
+        workgroup_storage_through_helpers(totals, output, grid=(3, 1, 1))
+        expected = [6 + 40 * group + 100 * (total // 2 + 1) for group, total in enumerate((7, 0, 9))]
+        np.testing.assert_array_equal(output.to_numpy(), np.repeat(np.array(expected, dtype=np.int32), 4))
+
+    @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
+    def test_shared_helpers_read_each_callers_view_layout(self, backend: BackendRow) -> None:
+        owner = vd.storage.from_numpy(np.arange(24, dtype=np.float32))
+        left = owner.view(shape=(8,), strides=(-2,), offset=17, access="read")
+        right = owner.view(shape=(8,), strides=(3,), offset=1, access="read")
+        output = vd.storage.from_numpy(np.full(10, 0.5, dtype=np.float32)).view(
+            shape=(8,), strides=(1,), offset=2, access="read_write"
+        )
+        strided_views_through_shared_helpers(output, left, right, grid=(2, 1, 1))
+        values = owner.to_numpy()
+        expected = 0.5 + 3.0 * values[17:1:-2] + 4.0 * values[1:24:3]
+        np.testing.assert_array_equal(output.to_numpy(), expected)
+
+    @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
+    def test_a_storage_barrier_shows_lanes_the_workgroups_device_writes(self, backend: BackendRow) -> None:
+        scratch = vd.storage.zeros(dtype=vd.i32, shape=(192,))
+        output = vd.storage.zeros(dtype=vd.i32, shape=(192,))
+        device_rounds_across_lanes(scratch, output, grid=(3, 1, 1))
+        expected = np.arange(192, dtype=np.int32).reshape(3, 64)
+        for _ in range(8):
+            expected = expected + np.roll(expected, -1, axis=1)
+        np.testing.assert_array_equal(output.to_numpy(), expected.reshape(-1))
+
+    def test_an_annotated_tensor_view_parameter_refuses_workgroup_storage(self) -> None:
+        vd.init(arch=vd.cpu)
+        with self.assertRaisesRegex(Exception, "an annotated TensorView parameter is device memory"):
+            workgroup_storage_to_annotated_helper(vd.storage.zeros(dtype=vd.i32, shape=(4,)), grid=(1, 1, 1))
+
+    @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
     def test_aggregate_workgroup_backend_parity(self, backend: BackendRow) -> None:
         expected = np.empty(32, dtype=np.float32)
         for group in range(2):
@@ -715,9 +1291,7 @@ class KernelTensorRuntimeTests(unittest.TestCase):
         result, pullback = multi_group_objective_vjp(np.float32(2.0), output, grid=(2, 1, 1))
         self.assertIsNone(result)
         np.testing.assert_array_equal(output.to_numpy(), np.arange(8, dtype=np.float32) * 2.0)
-        cotangent = np.zeros((1, 1, 8, 8), dtype=np.float32)
-        cotangent[0, 0, np.arange(8), np.arange(8)] = np.arange(1, 9, dtype=np.float32)
-        gradient = pullback(cotangent)["scale"]
+        gradient = pullback(np.arange(1, 9, dtype=np.float32))["scale"]
         np.testing.assert_allclose(gradient, np.array(168.0, dtype=np.float32), rtol=0.0, atol=0.0)
 
     def test_autodiff_storage_gradient_keeps_every_cooperative_lane(self) -> None:
@@ -728,26 +1302,11 @@ class KernelTensorRuntimeTests(unittest.TestCase):
         output = vd.storage.zeros(dtype=vd.f32, shape=(8,))
         _, pullback = multi_group_storage_objective_vjp(values, output, grid=(2, 1, 1))
 
-        cotangent = np.zeros((1, 1, 8, 8), dtype=np.float32)
-        cotangent[0, 0, np.arange(8), np.arange(8)] = weights
         expected = 2.0 * values_array * weights
-        first = pullback(cotangent)["values"].to_numpy()
-        second = pullback(cotangent * np.float32(-0.25))["values"].to_numpy()
+        first = pullback(weights)["values"].to_numpy()
+        second = pullback(weights * np.float32(-0.25))["values"].to_numpy()
         np.testing.assert_allclose(first, expected, rtol=1.0e-6, atol=1.0e-6)
         np.testing.assert_allclose(second, expected * -0.25, rtol=1.0e-6, atol=1.0e-6)
-
-        epsilon = np.float32(1.0e-3)
-        for index in (0, 3, 7):
-            positive = values_array.copy()
-            negative = values_array.copy()
-            positive[index] += epsilon
-            negative[index] -= epsilon
-            finite_difference = (
-                weights[index]
-                * (np.float64(positive[index]) ** 2 - np.float64(negative[index]) ** 2)
-                / np.float64(positive[index] - negative[index])
-            )
-            np.testing.assert_allclose(first[index], finite_difference, rtol=2.0e-3, atol=2.0e-3)
 
     def test_autodiff_joint_reverse_of_workgroup_shared_storage(self) -> None:
         vd.init(arch=vd.cpu)
@@ -761,95 +1320,171 @@ class KernelTensorRuntimeTests(unittest.TestCase):
             output,
             grid=(2, 1, 1),
         )
-        cotangent = np.zeros((1, 1, 8, 8), dtype=np.float32)
-        cotangent[0, 0, np.arange(8), np.arange(8)] = weights
         expected = np.sum(carriers_array * weights, dtype=np.float32)
-        gradient = pullback(cotangent)["scale"]
+        gradient = pullback(weights)["scale"]
         np.testing.assert_allclose(gradient, expected, rtol=1.0e-6, atol=1.0e-6)
 
     @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
-    def test_lazy_short_circuit_boolean_backend_parity(self, backend: BackendRow) -> None:
-        left_values = np.array((1, 0, -1, 2), dtype=np.int32)
-        right_values = np.array((1, 1, 1, -2), dtype=np.int32)
-        expected = np.array((1, 0, 0, 0), dtype=np.int32)
-        output = vd.storage.zeros(dtype=vd.i32, shape=(4,))
-        short_circuit_boolean(
+    def test_control_flow_and_workgroups_match_reference(self, backend: BackendRow) -> None:
+        for kernel, grid, arguments in REFERENCE_CASES:
+            with self.subTest(kernel=kernel.__name__, arguments=[np.asarray(value).tolist() for value in arguments]):
+                assert_matches_reference(kernel, *arguments, grid=grid)
+
+    @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
+    def test_rewritten_control_flow_and_workgroups_keep_their_results(self, backend: BackendRow) -> None:
+        rewrite = metamorphic.compose(*metamorphic.DISPATCHABLE.values())
+        with tempfile.TemporaryDirectory() as directory:
+            for kernel, grid, arguments in REFERENCE_CASES:
+                with self.subTest(kernel=kernel.__name__):
+                    self.assertTrue(
+                        assert_rewrite_keeps_results(kernel, rewrite, *arguments, grid=grid, directory=Path(directory))
+                    )
+
+    @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
+    def test_unsigned_comparisons_backend_parity(self, backend: BackendRow) -> None:
+        values = np.array((0, 1, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF), dtype=np.uint32)
+        left, right = (axis.ravel() for axis in np.meshgrid(values, values))
+        left = np.concatenate((left, left[:3]))
+        right = np.concatenate((right, right[:3]))
+        expected = np.stack(
+            (left < right, left <= right, left > right, left >= right, left == right, left != right), axis=1
+        ).astype(np.uint32)
+        output = vd.storage.zeros(dtype=vd.u32, shape=(expected.size,))
+        unsigned_comparisons(
             output,
-            vd.storage.from_numpy(left_values),
-            vd.storage.from_numpy(right_values),
-            grid=(1, 1, 1),
+            vd.storage.from_numpy(left),
+            vd.storage.from_numpy(right),
+            grid=(left.size // 4, 1, 1),
         )
-        np.testing.assert_array_equal(output.to_numpy(), expected)
+        np.testing.assert_array_equal(output.to_numpy(), expected.ravel())
 
     @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
-    def test_conditional_expression_backend_parity(self, backend: BackendRow) -> None:
-        left_values = np.array((10, 20, 30, 40), dtype=np.int32)
-        right_values = np.array((1, 2, 3, 4), dtype=np.int32)
-        expected = np.array((10, 2, 30, 4), dtype=np.int32)
-        output = vd.storage.zeros(dtype=vd.i32, shape=(4,))
-        conditional_select(
+    def test_unsigned_multiply_overflow_checks_backend_parity(self, backend: BackendRow) -> None:
+        edges = np.array(
+            (1, 2, 3, 0xFFFE, 0xFFFF, 0x10000, 0x10001, 0x2E000000, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFE, 0xFFFFFFFF),
+            dtype=np.uint32,
+        )
+        edge_counts, edge_strides = (axis.ravel() for axis in np.meshgrid(edges, edges))
+        generator = np.random.default_rng(20261011)
+        bit_lengths = generator.integers(1, 33, size=(2, 256 - edge_counts.size), dtype=np.uint64)
+        random_pairs = generator.integers(1, np.left_shift(np.uint64(1), bit_lengths), dtype=np.uint64)
+        counts = np.concatenate((edge_counts, random_pairs[0].astype(np.uint32)))
+        strides = np.concatenate((edge_strides, random_pairs[1].astype(np.uint32)))
+        fits = (counts.astype(np.uint64) * strides <= np.iinfo(np.uint32).max).astype(np.uint32)
+        output = vd.storage.zeros(dtype=vd.u32, shape=(2 * counts.size,))
+        unsigned_multiply_overflow_checks(
             output,
-            vd.storage.from_numpy(left_values),
-            vd.storage.from_numpy(right_values),
-            grid=(1, 1, 1),
+            vd.storage.from_numpy(counts),
+            vd.storage.from_numpy(strides),
+            grid=(counts.size // 4, 1, 1),
         )
-        np.testing.assert_array_equal(output.to_numpy(), expected)
+        np.testing.assert_array_equal(output.to_numpy(), np.repeat(fits, 2))
 
     @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
-    def test_break_continue_backend_parity(self, backend: BackendRow) -> None:
-        output = vd.storage.zeros(dtype=vd.i32, shape=(1,))
-        loop_control(output, 20)
-        np.testing.assert_array_equal(output.to_numpy(), np.array((16,), dtype=np.int32))
+    def test_signed_multiply_overflow_check_backend_parity(self, backend: BackendRow) -> None:
+        limits = np.iinfo(np.int32)
+        edges = np.array(
+            (1, -1, 2, -2, 0xFFFF, -0xFFFF, 0x10000, -0x10000, 46340, 46341, -46341, limits.max, limits.min),
+            dtype=np.int32,
+        )
+        edge_counts, edge_strides = (axis.ravel() for axis in np.meshgrid(edges, edges))
+        defined = ~((edge_counts == -1) & (edge_strides == limits.min))
+        edge_counts, edge_strides = edge_counts[defined], edge_strides[defined]
+        generator = np.random.default_rng(20261011)
+        bit_lengths = generator.integers(1, 32, size=(2, 256 - edge_counts.size), dtype=np.int64)
+        magnitudes = generator.integers(1, np.left_shift(np.int64(1), bit_lengths), dtype=np.int64)
+        signs = generator.choice(np.array((-1, 1), dtype=np.int64), size=magnitudes.shape)
+        counts = np.concatenate((edge_counts, (magnitudes[0] * signs[0]).astype(np.int32)))
+        strides = np.concatenate((edge_strides, (magnitudes[1] * signs[1]).astype(np.int32)))
+        products = counts.astype(np.int64) * strides
+        fits = ((products >= limits.min) & (products <= limits.max)).astype(np.int32)
+        output = vd.storage.zeros(dtype=vd.i32, shape=(counts.size,))
+        signed_multiply_overflow_check(
+            output,
+            vd.storage.from_numpy(counts),
+            vd.storage.from_numpy(strides),
+            grid=(counts.size // 4, 1, 1),
+        )
+        np.testing.assert_array_equal(output.to_numpy(), fits)
 
     @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
-    def test_nested_loop_control_targets_nearest_loop(self, backend: BackendRow) -> None:
-        output = vd.storage.zeros(dtype=vd.i32, shape=(1,))
-        nested_loop_control(output)
-        np.testing.assert_array_equal(output.to_numpy(), np.array((32,), dtype=np.int32))
+    def test_signed_floor_division_matches_python(self, backend: BackendRow) -> None:
+        limits = np.iinfo(np.int32)
+        dividends_edges = np.array((0, 1, -1, 6, -6, 7, -7, limits.max, limits.min, limits.min + 1), dtype=np.int32)
+        divisor_edges = np.array((1, -1, 2, -2, 3, -3, 7, -7, limits.max, limits.min), dtype=np.int32)
+        dividends, divisors = (axis.ravel() for axis in np.meshgrid(dividends_edges, divisor_edges))
+        defined = ~((dividends == limits.min) & (divisors == -1))
+        dividends, divisors = dividends[defined], divisors[defined]
+        generator = np.random.default_rng(20261011)
+        random_count = 256 - dividends.size
+        random_divisors = generator.integers(1, 1 << 16, size=random_count) * generator.choice((-1, 1), random_count)
+        dividends = np.concatenate((dividends, generator.integers(limits.min + 1, limits.max, size=random_count)))
+        divisors = np.concatenate((divisors, random_divisors)).astype(np.int32)
+        dividends = dividends.astype(np.int32)
+        wide_dividends, wide_divisors = dividends.astype(np.int64), divisors.astype(np.int64)
+        expected = np.stack((wide_dividends // wide_divisors, wide_dividends % wide_divisors), axis=1)
+        output = vd.storage.zeros(dtype=vd.i32, shape=(2 * dividends.size,))
+        signed_floor_division(
+            output,
+            vd.storage.from_numpy(dividends),
+            vd.storage.from_numpy(divisors),
+            grid=(dividends.size // 4, 1, 1),
+        )
+        np.testing.assert_array_equal(output.to_numpy(), expected.astype(np.int32).ravel())
 
     @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
-    def test_early_return_aggregate_payload_backend_parity(self, backend: BackendRow) -> None:
-        for flag, expected in (
-            (True, np.array((7.0, 2.5, 3.0, 4.5, 5.0, 6.0), dtype=np.float32)),
-            (False, np.array((9.0, 4.5, 8.0, 9.5, 10.0, 11.0), dtype=np.float32)),
-        ):
-            with self.subTest(flag=flag):
-                output = vd.storage.zeros(dtype=vd.f32, shape=(6,))
-                early_return_values(output, 1 if flag else 0, grid=(1, 1, 1))
-                np.testing.assert_array_equal(output.to_numpy(), expected)
-
-    @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
-    def test_loop_early_return_backend_parity(self, backend: BackendRow) -> None:
-        for limit, expected in ((2, -1), (8, 30)):
-            with self.subTest(limit=limit):
-                output = vd.storage.zeros(dtype=vd.i32, shape=(1,))
-                source = vd.storage.from_numpy(np.array((limit,), dtype=np.int32))
-                loop_early_return(output, source)
-                np.testing.assert_array_equal(output.to_numpy(), np.array((expected,), dtype=np.int32))
+    def test_floored_float_remainder_matches_python(self, backend: BackendRow) -> None:
+        # Shading-language fmod goes through approximate division (D3D12 even computes frac(x / y) * y), so
+        # non-power-of-two divisors only pair with small quotients far from an integer; the sign rules are what
+        # must agree on every backend.
+        dividend_edges = np.array((7.5, -7.5, 0.0, -0.0, 0.25, -0.25), dtype=np.float32)
+        exact = np.meshgrid(np.append(dividend_edges, (6.0, -6.0, 1.0e6, -1.0e6)), np.array((2.0, -2.0, 0.5, -0.5)))
+        inexact = np.meshgrid(dividend_edges, np.array((3.0, -3.0, 5.0, -5.0)))
+        dividends, divisors = (
+            np.concatenate((exact[axis].ravel(), inexact[axis].ravel())).astype(np.float32) for axis in range(2)
+        )
+        output = vd.storage.zeros(dtype=vd.f32, shape=(dividends.size,))
+        floored_float_remainder(
+            output,
+            vd.storage.from_numpy(dividends),
+            vd.storage.from_numpy(divisors),
+            grid=(dividends.size // 4, 1, 1),
+        )
+        actual = output.to_numpy()
+        expected = np.mod(dividends, divisors)
+        np.testing.assert_array_equal(actual, expected)
+        np.testing.assert_array_equal(np.signbit(actual), np.signbit(expected))
 
     @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True, dynamic_range_step=True))
-    def test_dynamic_signed_range_step_backend_parity(self, backend: BackendRow) -> None:
-        cases = (
-            ((0, 10, 2), 20),
-            ((10, 0, -3), 22),
-            ((5, 5, 1), 0),
-            ((0, 5, -1), 0),
-            ((2_147_483_646, 2_147_483_647, 2), 2_147_483_646),
-            ((-2_147_483_647, -2_147_483_648, -2), -2_147_483_647),
-        )
-        for controls, expected in cases:
+    def test_dynamic_signed_range_step_matches_reference(self, backend: BackendRow) -> None:
+        # The last two rows stop one step short of i32 overflow, which a `index < stop` loop would hit.
+        for controls in (
+            (0, 10, 2),
+            (10, 0, -3),
+            (5, 5, 1),
+            (0, 5, -1),
+            (2_147_483_646, 2_147_483_647, 2),
+            (-2_147_483_647, -2_147_483_648, -2),
+        ):
             with self.subTest(controls=controls):
-                output = vd.storage.zeros(dtype=vd.i32, shape=(1,))
-                control_values = vd.storage.from_numpy(np.array(controls, dtype=np.int32))
-                dynamic_range(output, control_values, grid=(1, 1, 1))
-                np.testing.assert_array_equal(output.to_numpy(), np.array((expected,), dtype=np.int32))
+                output = np.zeros(1, dtype=np.int32)
+                assert_matches_reference(dynamic_range, output, np.array(controls, dtype=np.int32), grid=(1, 1, 1))
 
-    def test_range_induction_is_i32_until_tensor_view_indexing(self) -> None:
+    def test_workgroup_uniform_values_carry_barriers_through_loops(self) -> None:
         vd.init(arch=vd.cpu)
-        output = vd.storage.zeros(dtype=vd.i32, shape=(6,))
-        controls = vd.storage.from_numpy(np.array((6,), dtype=np.int32))
-        range_i32_expressions(output, controls, grid=(1, 1, 1))
-        np.testing.assert_array_equal(output.to_numpy(), np.array((1, 5, 3, 3, 5, 1), dtype=np.int32))
+        totals = vd.storage.from_numpy(np.array((7, 0, 9), dtype=np.int32))
+        output = vd.storage.zeros(dtype=vd.i32, shape=(12,))
+        workgroup_uniform_chunks(totals, output, grid=(3, 1, 1))
+        np.testing.assert_array_equal(output.to_numpy(), np.repeat(np.array((3, 0, 3), dtype=np.int32), 4))
+
+        with self.assertRaisesRegex(Exception, "workgroup barrier is nested in a lane-varying loop"):
+            lane_varying_chunks(totals, vd.storage.zeros(dtype=vd.i32, shape=(12,)), grid=(3, 1, 1))
+
+    def test_barrier_uniformity_of_a_long_branch_chain_is_linear(self) -> None:
+        vd.init(arch=vd.cpu)
+        output = vd.storage.zeros(dtype=vd.i32, shape=(4,))
+        branch_chain_uniformity(vd.storage.from_numpy(np.array((30,), dtype=np.int32)), output, grid=(1, 1, 1))
+        np.testing.assert_array_equal(output.to_numpy(), np.full(4, 30, dtype=np.int32))
 
     def test_shared_struct_value_parameter_executes_on_cpu(self) -> None:
         vd.init(arch=vd.cpu)
@@ -903,23 +1538,6 @@ class KernelTensorRuntimeTests(unittest.TestCase):
             check=False,
         )
         self.assertNotEqual(result.returncode, 0)
-
-    @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
-    def test_dynamic_range_bounds_all_backend_parity(self, backend: BackendRow) -> None:
-        cases = (((0, 10, 1), 20), ((10, 0, -1), 22), ((5, 5, 1), 0))
-        for controls, expected in cases:
-            with self.subTest(controls=controls):
-                output = vd.storage.zeros(dtype=vd.i32, shape=(1,))
-                control_values = vd.storage.from_numpy(np.array(controls, dtype=np.int32))
-                signed_literal_step_range(output, control_values, grid=(1, 1, 1))
-                np.testing.assert_array_equal(output.to_numpy(), np.array((expected,), dtype=np.int32))
-
-    @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
-    def test_range_break_continue_and_early_return_backend_parity(self, backend: BackendRow) -> None:
-        output = vd.storage.zeros(dtype=vd.i32, shape=(2,))
-        controls = vd.storage.from_numpy(np.array((10,), dtype=np.int32))
-        range_control_flow(output, controls, grid=(1, 1, 1))
-        np.testing.assert_array_equal(output.to_numpy(), np.array((13, 30), dtype=np.int32))
 
     @backend_matrix_test(BackendRequirements(compute=True, storage_buffers=True))
     def test_loop_carried_vector_norm(self, backend: BackendRow) -> None:

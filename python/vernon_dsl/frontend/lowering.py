@@ -1,11 +1,29 @@
 from __future__ import annotations
 
 import ast
-from typing import Iterable
+import itertools
+from typing import Callable, Iterable
 
+from ..diagnostics import copy_location
+from ..language.ast_utils import call_name, tensor_update_parts
+from ..language.slicing import (
+    AxisIndex,
+    AxisRange,
+    AxisSelection,
+    constant_integer,
+    plan_selection,
+    selection_shape,
+)
 from ..language.stage_registry import GRAPHICS_STAGES
-from ..language.syntax import INTRINSIC_METHODS
-from ..shader_contracts import ATOMIC_OPERATION_NAMES, BUILTIN_CONTRACTS, GENERATED_INTERFACE_CONTRACTS, TypeContract
+from ..language.syntax import INTRINSIC_METHODS, VALUE_CONSTRUCTORS
+from ..shader_contracts import (
+    ATOMIC_OPERATION_NAMES,
+    BUILTIN_CONTRACTS,
+    FRAGMENT_DISCARD_OPERATION,
+    GENERATED_INTERFACE_CONTRACTS,
+    SUBGROUP_OPERATION_NAMES,
+    TypeContract,
+)
 from .abi import attribute_layout, value_leaves
 from .aggregate_lowering import lower_aggregate_constructor, lower_tuple
 from .control_flow_lowering import (
@@ -29,8 +47,17 @@ from .model import (
     TypedFunctionInstance,
     TypedStatement,
 )
-from .numeric_lowering import lower_binary, lower_compare, lower_constant, lower_unary
-from .resource_lowering import lower_texture_sample, lower_texture_size
+from .numeric_lowering import (
+    integer_extremum,
+    lower_binary,
+    lower_compare,
+    lower_constant,
+    lower_unary,
+    reduce_bool,
+    sign_value,
+)
+from .params import params_root
+from .resource_lowering import lower_texture_sample, lower_texture_sample_bias, lower_texture_size
 from .storage_lowering import (
     lower_buffer_index,
     lower_shape_attribute,
@@ -50,6 +77,14 @@ def _dsl_type_from_contract(contract: TypeContract) -> DslType:
     return DslType(contract.kind, contract.name)
 
 
+def _placement_attributes(set_index: int, binding: int) -> tuple[str, ...]:
+    """Only the authored placement; the compiler maps whatever is missing."""
+    attributes = [f"vernon.set = {set_index} : i64"] if set_index >= 0 else []
+    if binding >= 0:
+        attributes.append(f"vernon.binding = {binding} : i64")
+    return tuple(attributes)
+
+
 class _FunctionEmitter:
     def __init__(
         self,
@@ -61,6 +96,7 @@ class _FunctionEmitter:
         stage: str | None,
         workgroup_size: tuple[int, int, int] | None,
         planning_policy: str | None = None,
+        textures_read_elsewhere: frozenset[str] = frozenset(),
     ):
         self.context = context
         self.node = typed_function.source
@@ -75,12 +111,18 @@ class _FunctionEmitter:
         self.workgroup_size = workgroup_size
         self.planning_policy = planning_policy
         self.lines: list[str] = []
+        # Workgroup allocations are static, so each is emitted at the start of the entry, outside any control flow.
+        self.allocations: list[str] = []
+        # The statement being lowered, which locates the operations it emits.
+        self.location: ast.AST = self.node
         self.indent = 1
         self.next_value = 0
         self.environment: dict[str, Value] = {}
         self.generated_values: dict[str, Value] = {}
         self.implicit_samplers: dict[str, Value] = {}
-        self.interface_plan = plan_generated_interface(context, self.node, argument_annotations, stage)
+        self.interface_plan = plan_generated_interface(
+            context, self.node, argument_annotations, stage, typed_function.effects, textures_read_elsewhere
+        )
         self.returned = False
         self.loop_controls: list[str] = []
         self.next_hidden = 0
@@ -106,10 +148,12 @@ class _FunctionEmitter:
             raise self.context.error(node, "internal error: expression is missing from the typed semantic model")
         return typed
 
-    def _validate_builtin_contract(self, builtin: str, value_type: DslType, direction: str, label: str) -> None:
+    def _validate_builtin_contract(
+        self, node: ast.AST, builtin: str, value_type: DslType, direction: str, label: str
+    ) -> None:
         contract = BUILTIN_CONTRACTS.get(builtin)
         if contract is None:
-            raise self.context.error(self.node, f"{label} uses unknown builtin '{builtin}'")
+            raise self.context.error(node, f"{label} uses unknown builtin '{builtin}'")
         expected_type = _dsl_type_from_contract(contract.type)
         if not contract.supports(self.stage or "", direction):
             allowed = sorted(contract.uses)
@@ -119,21 +163,24 @@ class _FunctionEmitter:
                 else "one of [" + ", ".join(f"{stage} {use_direction}" for stage, use_direction in allowed) + "]"
             )
             raise self.context.error(
-                self.node,
+                node,
                 f"builtin '{builtin}' requires {requirement}, but {label} is a {self.stage or 'non-entry'} {direction}",
             )
         if value_type != expected_type:
             raise self.context.error(
-                self.node,
-                f"builtin '{builtin}' requires type {expected_type.mlir}, but {label} has type {value_type.mlir}",
+                node,
+                f"builtin '{builtin}' requires type {expected_type.spelling}, "
+                f"but {label} has type {value_type.spelling}",
             )
 
-    def _validate_builtin_annotation(self, annotation: AnnotatedType, direction: str, label: str) -> None:
+    def _validate_builtin_annotation(
+        self, node: ast.AST, annotation: AnnotatedType, direction: str, label: str
+    ) -> None:
         builtins = [str(item.arguments[0]) for item in annotation.metadata if item.kind == "builtin"]
         if len(builtins) > 1:
-            raise self.context.error(self.node, f"{label} has more than one builtin annotation")
+            raise self.context.error(node, f"{label} has more than one builtin annotation")
         if builtins:
-            self._validate_builtin_contract(builtins[0], annotation.type, direction, label)
+            self._validate_builtin_contract(node, builtins[0], annotation.type, direction, label)
 
     def _entry_result_fields(self) -> tuple[tuple[str, AnnotatedType], ...] | None:
         if self.stage not in GRAPHICS_STAGES or self.signature.result is None or self.signature.result.kind != "struct":
@@ -147,7 +194,9 @@ class _FunctionEmitter:
             return tuple((field_name, field.type) for field_name, field in self.context.structs[name])
 
         for field_name, annotation in fields:
-            self._validate_builtin_annotation(annotation, "output", f"output field '{field_name}'")
+            self._validate_builtin_annotation(
+                self.node.returns or self.node, annotation, "output", f"output field '{field_name}'"
+            )
             builtin_values = [str(item.arguments[0]) for item in annotation.metadata if item.kind == "builtin"]
             if self.stage == "fragment" and builtin_values:
                 raise self.context.error(self.node, f"fragment output field '{field_name}' cannot be a builtin")
@@ -172,7 +221,9 @@ class _FunctionEmitter:
     def emit(self) -> list[str]:
         emit_value_abi_metadata = self.stage is not None or self.node.name in self.context.shared_functions
         argument_locations: dict[int, int] = {}
-        if self.stage in GRAPHICS_STAGES:
+        # Every entry stage's Value parameters carry locations. The module graph assigns them to source parameters,
+        # but params leaves exist only after flattening, so unlocated leaves take the free locations here.
+        if self.stage is not None:
             candidates: list[tuple[int, AnnotatedType, int, int | None]] = []
 
             def struct_fields(name: str) -> tuple[tuple[str, ConcreteType], ...]:
@@ -187,7 +238,7 @@ class _FunctionEmitter:
                 try:
                     span = attribute_layout(value_type, struct_fields).location_span
                 except ValueError as error:
-                    if self.stage == "fragment":
+                    if self.stage not in GRAPHICS_STAGES or self.stage == "fragment":
                         span = 1
                     else:
                         raise self.context.error(self.node.args.args[index], str(error)) from None
@@ -216,9 +267,11 @@ class _FunctionEmitter:
                 argument_locations[index] = explicit
 
             next_location = 0
-            for index, _, span, explicit in candidates:
-                if explicit is not None:
-                    continue
+            # Params leaves follow every other attribute, matching the module graph, which places plain parameters
+            # before the entry is flattened.
+            automatic = [candidate for candidate in candidates if candidate[3] is None]
+            automatic.sort(key=lambda candidate: params_root(self.node.args.args[candidate[0]]) is not None)
+            for index, _, span, _ in automatic:
                 while occupied & set(range(next_location, next_location + span)):
                     next_location += 1
                 argument_locations[index] = next_location
@@ -229,7 +282,9 @@ class _FunctionEmitter:
         for index, (argument, annotation) in enumerate(
             zip(self.node.args.args, self.argument_annotations, strict=True)
         ):
-            self._validate_builtin_annotation(annotation, "input", f"argument '{argument.arg}'")
+            self._validate_builtin_annotation(
+                argument.annotation or argument, annotation, "input", f"argument '{argument.arg}'"
+            )
             value_type = annotation.type
             typed_parameter = self.typed_function.parameters[index]
             access = typed_parameter.access
@@ -239,36 +294,39 @@ class _FunctionEmitter:
                 access=access,
             )
             self.environment[argument.arg] = value
+            if self.stage == "compute" and any(
+                item.kind == "resource" or (item.kind == "uniform" and any(int(value) >= 0 for value in item.arguments))
+                for item in annotation.metadata
+            ):
+                raise self.context.error(
+                    argument,
+                    f"kernel parameters bind in argument order; set and binding apply only to graphics stages: "
+                    f"'{argument.arg}'",
+                )
             attributes = self._metadata_attributes(annotation.metadata, stage=self.stage, is_result=False)
             if index in argument_locations and not any(
                 attribute.startswith("vernon.location") for attribute in attributes
             ):
                 attributes.append(f"vernon.location = {argument_locations[index]} : i64")
             attributes.append(f'vernon.source_name = "{argument.arg}"')
-            if annotation.type.kind == "scalar":
-                attributes.append(f'vernon.dtype = "{annotation.type.name}"')
-            elif annotation.type.kind == "tensor":
+            attributes.extend(self._dtype_attributes(annotation.type))
+            if annotation.type.kind == "tensor_view":
                 element_type = annotation.type.arguments[0]
                 assert isinstance(element_type, DslType)
-                if element_type.kind == "scalar":
-                    attributes.append(f'vernon.dtype = "{element_type.name}"')
-            elif annotation.type.kind == "tensor_view":
-                element_type = annotation.type.arguments[0]
-                assert isinstance(element_type, DslType)
-                if element_type.kind == "scalar":
-                    attributes.append(f'vernon.dtype = "{element_type.name}"')
                 attributes.append(self._abi_leaf_dtypes_attribute(element_type, "vernon.element_abi_leaf_dtypes"))
             if emit_value_abi_metadata and value_type.kind in {"scalar", "tensor", "tuple", "struct"}:
                 attributes.extend(self._abi_attributes(value_type))
-            if value_type.kind in {"tensor_view", "texture"} and self.stage is not None:
-                has_explicit_binding = any(attribute.startswith("vernon.binding") for attribute in attributes)
+            if value_type.kind in {"tensor_view", "texture", "sampler"} and self.stage is not None:
                 attributes = [
                     attribute
                     for attribute in attributes
                     if not attribute.startswith(("vernon.interface", "vernon.location"))
                 ]
                 attributes.append('vernon.interface = "resource"')
-                if not has_explicit_binding:
+                # Graphics stages compile separately but link into one pipeline; only the compiler's binding
+                # planner sees the pipeline-wide binding base, so it owns every unannotated graphics binding.
+                # Kernels have no such planner and bind in argument order.
+                if self.stage == "compute":
                     attributes.extend(("vernon.set = 0 : i64", f"vernon.binding = {index} : i64"))
             suffix = f" {{{', '.join(attributes)}}}" if attributes else ""
             arguments.append(f"{value.name}: {value.abi_type.mlir}{suffix}")
@@ -292,10 +350,14 @@ class _FunctionEmitter:
         elif self.signature.result:
             result_metadata = self.result_annotation.metadata if self.result_annotation else ()
             if self.result_annotation is not None:
-                self._validate_builtin_annotation(self.result_annotation, "output", "result")
+                self._validate_builtin_annotation(
+                    self.node.returns or self.node, self.result_annotation, "output", "result"
+                )
             has_result_slot = any(item.kind in {"attribute", "builtin"} for item in result_metadata)
             if self.stage == "vertex" and not has_result_slot:
-                self._validate_builtin_contract("position", self.signature.result, "output", "result")
+                self._validate_builtin_contract(
+                    self.node.returns or self.node, "position", self.signature.result, "output", "result"
+                )
             result_attributes = self._metadata_attributes(
                 result_metadata, stage=self.stage, is_result=True, default_location=0
             )
@@ -333,6 +395,7 @@ class _FunctionEmitter:
         attributes = f" attributes {{{', '.join(function_attributes)}}}" if function_attributes else ""
         visibility = "" if self.stage else " private"
         self.lines.append(f"  func.func{visibility} @{self.node.name}({', '.join(arguments)}){result}{attributes} {{")
+        body_start = len(self.lines)
         if self.use_return_state:
             assert self.return_flag_name is not None
             self.environment[self.return_flag_name] = self._bool_constant(False)
@@ -348,7 +411,8 @@ class _FunctionEmitter:
             if self.signature.result is not None:
                 raise self.context.error(self.node, f"function '{self.node.name}' may exit without returning a value")
             self._line("func.return")
-        self.lines.append("  }")
+        self.lines.append("  }" + self.context.locations.suffix(self.node))
+        self.lines[body_start:body_start] = self.allocations
         return self.lines
 
     def _abi_attributes(self, value_type: DslType) -> list[str]:
@@ -361,6 +425,17 @@ class _FunctionEmitter:
             assert isinstance(element_type, DslType)
             attributes.append(self._abi_leaf_dtypes_attribute(element_type, "vernon.element_abi_leaf_dtypes"))
         return attributes
+
+    @staticmethod
+    def _dtype_attributes(value_type: DslType) -> list[str]:
+        if value_type.kind in {"tensor", "tensor_view"}:
+            element = value_type.arguments[0]
+        elif value_type.kind == "texture" and value_type.arguments[3] == "sampled":
+            element = value_type.arguments[1]
+        else:
+            element = value_type
+        assert isinstance(element, DslType)
+        return [f'vernon.dtype = "{element.name}"'] if element.kind == "scalar" else []
 
     def _abi_leaf_dtypes_attribute(self, value_type: DslType, attribute: str) -> str:
         def fields(name: str) -> tuple[tuple[str, DslType], ...]:
@@ -377,15 +452,23 @@ class _FunctionEmitter:
             value = Value(f"%arg{index}", DslType("sampler", "Sampler"))
             self.implicit_samplers[self.environment[texture_name].name] = value
             source_name = f"__vernon_implicit_sampler_{texture_name}"
-            binding_attributes = (
-                f", vernon.set = {sampler_plan.descriptor_set} : i64, vernon.binding = {sampler_plan.binding} : i64"
+            texture_index = next(
+                index for index, argument in enumerate(self.node.args.args) if argument.arg == texture_name
             )
+            texture_set = next(
+                (
+                    int(item.arguments[0])
+                    for item in self.argument_annotations[texture_index].metadata
+                    if item.kind == "resource"
+                ),
+                -1,
+            )
+            set_attribute = f", vernon.set = {texture_set} : i64" if texture_set >= 0 else ""
             arguments.append(
                 f'{value.name}: !vernon.sampler {{vernon.interface = "resource", '
                 f'vernon.source_name = "{source_name}", '
                 f'vernon.implicit = "sampler", '
-                f'vernon.implicit_texture = "{texture_name}"'
-                f"{binding_attributes}}}"
+                f'vernon.implicit_texture = "{texture_name}"{set_attribute}}}'
             )
 
         for api in self.interface_plan.generated_apis:
@@ -401,19 +484,17 @@ class _FunctionEmitter:
             ]
             if contract.builtin is not None:
                 attributes.append(f'vernon.builtin = "{contract.builtin}"')
+            attributes.extend(self._dtype_attributes(value_type))
             if value_type.kind == "scalar":
-                attributes.append(f'vernon.dtype = "{value_type.name}"')
                 attributes.append(self._abi_leaf_dtypes_attribute(value_type, "vernon.abi_leaf_dtypes"))
             elif value_type.kind == "tensor":
-                element_type = value_type.arguments[0]
-                assert isinstance(element_type, DslType)
-                if element_type.kind == "scalar":
-                    attributes.append(f'vernon.dtype = "{element_type.name}"')
                 attributes.extend(self._abi_attributes(value_type))
             arguments.append(f"{value.name}: {value.type.mlir} {{{', '.join(attributes)}}}")
 
     def _line(self, text: str) -> None:
-        self.lines.append("  " * self.indent + text)
+        # An operation's location follows its last line, so a line opening a region or a block carries none.
+        location = "" if text.endswith(("{", ":")) else self.context.locations.suffix(self.location)
+        self.lines.append("  " * self.indent + text + location)
 
     def _fresh(self) -> str:
         value = f"%{self.next_value}"
@@ -429,25 +510,22 @@ class _FunctionEmitter:
         default_location: int | None = None,
     ) -> list[str]:
         attributes: list[str] = []
+        if stage is None:
+            return attributes
         items = tuple(metadata)
-        interface: str | None = None
+        interface = "output" if is_result else "input"
         if any(item.kind == "resource" for item in items):
             interface = "resource"
         elif any(item.kind == "uniform" for item in items):
             interface = "uniform"
-        elif stage and (is_result or items):
-            interface = "output" if is_result else "input"
-        elif stage:
-            interface = "output" if is_result else "input"
 
         has_slot = any(item.kind in {"attribute", "builtin"} for item in items)
-        if interface:
-            attributes.append(f'vernon.interface = "{interface}"')
-            if interface in {"input", "output"} and not has_slot:
-                if is_result and stage == "vertex":
-                    attributes.append('vernon.builtin = "position"')
-                elif default_location is not None:
-                    attributes.append(f"vernon.location = {default_location} : i64")
+        attributes.append(f'vernon.interface = "{interface}"')
+        if interface in {"input", "output"} and not has_slot:
+            if is_result and stage == "vertex":
+                attributes.append('vernon.builtin = "position"')
+            elif default_location is not None:
+                attributes.append(f"vernon.location = {default_location} : i64")
 
         for item in items:
             if item.kind == "attribute":
@@ -456,28 +534,23 @@ class _FunctionEmitter:
                     attributes.append(f"vernon.location = {location} : i64")
                 if divisor:
                     attributes.append(f"vernon.instance_divisor = {divisor} : i64")
-            elif item.kind == "resource":
-                attributes.extend(
-                    (
-                        f"vernon.set = {item.arguments[0]} : i64",
-                        f"vernon.binding = {item.arguments[1]} : i64",
-                    )
-                )
-            elif item.kind == "uniform":
-                if item.arguments:
-                    attributes.extend(
-                        (
-                            f"vernon.set = {item.arguments[0]} : i64",
-                            f"vernon.binding = {item.arguments[1]} : i64",
-                        )
-                    )
+            elif item.kind in {"resource", "uniform"}:
+                attributes.extend(_placement_attributes(*(int(value) for value in item.arguments)))
             elif item.kind == "varying":
                 attributes.append("vernon.varying = true")
+                if item.arguments:
+                    attributes.append(f'vernon.interpolation = "{item.arguments[0]}"')
             else:
                 attributes.append(f'vernon.{item.kind} = "{item.arguments[0]}"')
         return attributes
 
     def _statement(self, typed_statement: TypedStatement) -> None:
+        enclosing = self.location
+        self.location = typed_statement.source
+        self._lower_statement(typed_statement)
+        self.location = enclosing
+
+    def _lower_statement(self, typed_statement: TypedStatement) -> None:
         node = typed_statement.source
         if isinstance(node, ast.Pass):
             return
@@ -505,7 +578,7 @@ class _FunctionEmitter:
             return
         if isinstance(node, ast.AugAssign):
             operation = ast.BinOp(left=node.target, op=node.op, right=node.value)
-            ast.copy_location(operation, node)
+            copy_location(operation, node)
             typed_statement = self.typed_statements[id(node)]
             if not typed_statement.lvalues:
                 raise self.context.error(node, "internal error: augmented assignment has no typed lvalue")
@@ -520,6 +593,11 @@ class _FunctionEmitter:
                     ast.FloorDiv: "floordiv",
                     ast.Mod: "mod",
                     ast.Pow: "pow",
+                    ast.BitAnd: "bitand",
+                    ast.BitOr: "bitor",
+                    ast.BitXor: "bitxor",
+                    ast.LShift: "lshift",
+                    ast.RShift: "rshift",
                 }.get(type(node.op)),
                 (typed_statement.lvalues[0].type, typed_statement.lvalues[0].type),
             )
@@ -619,8 +697,11 @@ class _FunctionEmitter:
     def _default_value(self, node: ast.AST, value_type: DslType) -> Value:
         if value_type.kind in {"scalar", "index"}:
             result = self._fresh()
-            literal = "0.0" if value_type.is_float else "false" if value_type.name == "bool" else "0"
-            self._line(f"{result} = arith.constant {literal} : {value_type.mlir}")
+            if value_type.name == "bool":
+                self._line(f"{result} = arith.constant false")
+            else:
+                literal = "0.0" if value_type.is_float else "0"
+                self._line(f"{result} = arith.constant {literal} : {value_type.mlir}")
             return Value(result, value_type)
         if value_type.kind == "tensor":
             element = value_type.arguments[0]
@@ -661,14 +742,14 @@ class _FunctionEmitter:
                 f"({', '.join(value.type.mlir for value in values)}) -> {value_type.mlir}"
             )
             return Value(result, value_type, tuple(values))
-        raise self.context.error(node, f"cannot create a control-flow payload for {value_type.mlir}")
+        raise self.context.error(node, f"cannot create a control-flow payload for {value_type.spelling}")
 
     def _expression(self, node: ast.expr, expected: DslType | None = None) -> Value:
         typed = self._typed_expression(node)
         if expected is not None and not can_convert(typed.type, expected):
             raise self.context.error(
                 node,
-                f"typed model mismatch: cannot use {typed.type.mlir} as {expected.mlir}",
+                f"typed model mismatch: cannot use {typed.type.spelling} as {expected.spelling}",
             )
         if isinstance(node, ast.Name):
             if node.id not in self.environment:
@@ -704,29 +785,308 @@ class _FunctionEmitter:
         self._line(f"{result} = tensor.splat {value.name} : {tensor_type.mlir}")
         return Value(result, tensor_type)
 
+    # Selections lower to element extraction, select and `construct`, which every backend and the autodiff rules
+    # already handle; a dedicated insert operation can replace them without changing the language. Each axis
+    # evaluates to a constant position, a dynamic position (an `index` value, negative ones wrapped), constant
+    # positions (a `range`), or a dynamic window `(start, length)` whose start is clamped so the window fits.
+
+    def _constant_pool(self) -> Callable[[int], str]:
+        pool: dict[int, str] = {}
+
+        def constant(number: int) -> str:
+            if number not in pool:
+                pool[number] = self._fresh()
+                self._line(f"{pool[number]} = arith.constant {number} : index")
+            return pool[number]
+
+        return constant
+
+    def _index_operand(self, node: ast.expr) -> tuple[str, bool]:
+        """The `index` value of an integer expression, and whether its type is signed."""
+
+        value = self._expression(node)
+        if not value.type.is_integer:
+            raise self.context.error(node, "tensor index must be an integer")
+        if value.type.mlir == "index":
+            return value.name, True
+        cast = self._fresh()
+        self._line(f"{cast} = arith.index_cast {value.name} : {value.type.mlir} to index")
+        return cast, not value.type.name.startswith("u")
+
+    def _select_index(self, condition: str, true_value: str, false_value: str, type_mlir: str = "index") -> str:
+        result = self._fresh()
+        self._line(f"{result} = arith.select {condition}, {true_value}, {false_value} : {type_mlir}")
+        return result
+
+    def _wrapped_index(self, index: str, signed: bool, extent: int, constant: Callable[[int], str]) -> str:
+        if not signed:
+            return index
+        negative = self._fresh()
+        self._line(f"{negative} = arith.cmpi slt, {index}, {constant(0)} : index")
+        wrapped = self._fresh()
+        self._line(f"{wrapped} = arith.addi {index}, {constant(extent)} : index")
+        return self._select_index(negative, wrapped, index)
+
+    def _selection_axes(
+        self, plan: list[AxisSelection], extents: list[int], constant: Callable[[int], str]
+    ) -> list[int | str | range | tuple[str, int]]:
+        axes: list[int | str | range | tuple[str, int]] = []
+        for axis, extent in zip(plan, extents, strict=True):
+            if isinstance(axis, AxisRange):
+                axes.append(range(axis.start, axis.start + axis.step * axis.length, axis.step))
+            elif isinstance(axis, AxisIndex):
+                literal = constant_integer(axis.node)
+                if literal is not None:
+                    axes.append(literal % extent)
+                else:
+                    axes.append(self._wrapped_index(*self._index_operand(axis.node), extent, constant))
+            else:
+                start = self._wrapped_index(*self._index_operand(axis.start), extent, constant)
+                below = self._fresh()
+                self._line(f"{below} = arith.cmpi slt, {start}, {constant(0)} : index")
+                start = self._select_index(below, constant(0), start)
+                last = constant(extent - axis.length)
+                above = self._fresh()
+                self._line(f"{above} = arith.cmpi sgt, {start}, {last} : index")
+                axes.append((self._select_index(above, last, start), axis.length))
+        return axes
+
+    def _extract(self, tensor: Value, coordinate: Iterable[int | str], constant: Callable[[int], str]) -> Value:
+        element = tensor.type.arguments[0]
+        assert isinstance(element, DslType)
+        indices = ", ".join(constant(item) if isinstance(item, int) else item for item in coordinate)
+        result = self._fresh()
+        self._line(f"{result} = tensor.extract {tensor.name}[{indices}] : {tensor.type.mlir}")
+        return Value(result, element)
+
+    def _selection(self, node: ast.Subscript, tensor: Value, indices: list[ast.expr]) -> Value:
+        """`v[...]` of a Tensor of scalars: the element, or a Tensor of the selected elements."""
+
+        extents = [int(extent) for extent in tensor.type.arguments[1:]]  # type: ignore[arg-type]
+        constant = self._constant_pool()
+        axes = self._selection_axes(plan_selection(node, indices, extents), extents, constant)
+        options: list[list[int | str]] = []
+        for axis in axes:
+            if isinstance(axis, tuple):
+                start, length = axis
+                positions: list[int | str] = [start]
+                for offset in range(1, length):
+                    shifted = self._fresh()
+                    self._line(f"{shifted} = arith.addi {start}, {constant(offset)} : index")
+                    positions.append(shifted)
+                options.append(positions)
+            else:
+                options.append(list(axis) if isinstance(axis, range) else [axis])
+        elements = [self._extract(tensor, coordinate, constant) for coordinate in itertools.product(*options)]
+        result_type = self._typed_expression(node).type
+        if result_type.kind == "scalar":
+            return elements[0]
+        return self._intrinsic(node, "construct", elements, result_type)
+
+    def _tensor_update(self, node: ast.Call, tensor_node: ast.expr, index_nodes: list[ast.expr], method: str) -> Value:
+        """`v.at[...].set(x)` or `.add(x)`. Each element is the old one unless the selection covers it. A dynamic
+        index covers position p when it wraps to p, so one out of range changes nothing; a window covers p from each
+        start that puts p inside it, and the block element is picked by which start the clamped window has."""
+
+        tensor = self._expression(tensor_node)
+        element = tensor.type.arguments[0]
+        assert isinstance(element, DslType)
+        extents = [int(extent) for extent in tensor.type.arguments[1:]]  # type: ignore[arg-type]
+        assert isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Subscript)
+        plan = plan_selection(node.func.value, index_nodes, extents)
+        constant = self._constant_pool()
+        axes = self._selection_axes(plan, extents, constant)
+        shape = selection_shape(plan)
+        value = self._expression(node.args[0])
+        if value.type.kind == "scalar":
+            value = self._coerce_implicit(node.args[0], value, element)
+        else:
+            value = self._coerce_implicit(node.args[0], value, DslType("tensor", "Tensor", (element, *shape)))
+        add = "arith.addf" if element.is_float else "arith.addi"
+        if all(isinstance(axis, (int, str)) for axis in axes):
+            if method == "add":
+                old = self._extract(tensor, axes, constant)  # type: ignore[arg-type]
+                added = Value(self._fresh(), element)
+                self._line(f"{added.name} = {add} {old.name}, {value.name} : {element.mlir}")
+                value = added
+            indices = ", ".join(constant(axis) if isinstance(axis, int) else axis for axis in axes)  # type: ignore[arg-type]
+            result = self._fresh()
+            self._line(f"{result} = tensor.insert {value.name} into {tensor.name}[{indices}] : {tensor.type.mlir}")
+            return Value(result, tensor.type)
+
+        def conjunction(conditions: list[str]) -> str | None:
+            result: str | None = None
+            for condition in conditions:
+                if result is None:
+                    result = condition
+                else:
+                    both = self._fresh()
+                    self._line(f"{both} = arith.andi {result}, {condition} : i1")
+                    result = both
+            return result
+
+        elements: list[Value] = []
+        for position in itertools.product(*(range(extent) for extent in extents)):
+            old = self._extract(tensor, position, constant)
+            matches: list[str] = []
+            block_options: list[list[tuple[str | None, int]]] = []
+            covered = True
+            for axis, p, extent in zip(axes, position, extents, strict=True):
+                if isinstance(axis, int):
+                    covered = axis == p
+                elif isinstance(axis, str):
+                    match = self._fresh()
+                    self._line(f"{match} = arith.cmpi eq, {axis}, {constant(p)} : index")
+                    matches.append(match)
+                elif isinstance(axis, range):
+                    covered = p in axis
+                    if covered:
+                        block_options.append([(None, axis.index(p))])
+                else:
+                    start, length = axis
+                    starts: list[tuple[str | None, int]] = []
+                    for offset in range(length):
+                        if 0 <= p - offset <= extent - length:
+                            match = self._fresh()
+                            self._line(f"{match} = arith.cmpi eq, {start}, {constant(p - offset)} : index")
+                            starts.append((match, offset))
+                    covered = bool(starts)
+                    block_options.append(starts)
+                if not covered:
+                    break
+            if not covered:
+                elements.append(old)
+                continue
+            result = old
+            for choice in itertools.product(*block_options):
+                source = value
+                if value.type.kind == "tensor":
+                    source = self._extract(value, [offset for _, offset in choice], constant)
+                new = source
+                if method == "add":
+                    new = Value(self._fresh(), element)
+                    self._line(f"{new.name} = {add} {old.name}, {source.name} : {element.mlir}")
+                condition = conjunction(matches + [match for match, _ in choice if match is not None])
+                result = (
+                    new
+                    if condition is None
+                    else Value(self._select_index(condition, new.name, result.name, element.mlir), element)
+                )
+            elements.append(result)
+        return self._intrinsic(node, "construct", elements, tensor.type)
+
+    def _struct_replace(self, node: ast.Call, result_type: DslType) -> Value:
+        struct = self._expression(node.args[0])
+        fields = self._struct_value_fields(node, struct)
+        changes = {keyword.arg: keyword.value for keyword in node.keywords}
+        values = [
+            self._coerce_implicit(changes[name], self._expression(changes[name]), annotation.type)
+            if name in changes
+            else field
+            for (name, annotation), field in zip(self.context.structs[result_type.name], fields, strict=True)
+        ]
+        result = self._fresh()
+        self._line(
+            f'{result} = "vernon.struct_create"({", ".join(value.name for value in values)}) '
+            f'{{type_name = "{result_type.name}"}} : '
+            f"({', '.join(value.type.mlir for value in values)}) -> {result_type.mlir}"
+        )
+        return Value(result, result_type, tuple(values))
+
+    def _permits_compute_operation(self, node: ast.Call, name: str) -> bool:
+        if self.stage is not None:
+            return self.stage == "compute"
+        # Validation judges a helper inlined into each entry that calls it, in that entry's stage.
+        if self.node.name in self.context.shared_functions:
+            raise self.context.error(node, f"shared function '{self.node.name}' uses device-only operation '{name}'")
+        return True
+
+    def _subgroup(self, node: ast.Call, name: str, result_type: DslType) -> Value:
+        if not self._permits_compute_operation(node, name):
+            raise self.context.error(node, f"{name} is supported only in compute kernels")
+        result = self._fresh()
+        if name in {"subgroup_size", "subgroup_lane"}:
+            self._line(f'{result} = "vernon.{name}"() : () -> i32')
+            return Value(result, result_type)
+        if name in {"subgroup_count", "subgroup_exclusive_count"}:
+            flag = self._coerce_implicit(node.args[0], self._expression(node.args[0]), DslType("scalar", "bool"))
+            exclusive = " {exclusive}" if name == "subgroup_exclusive_count" else ""
+            self._line(f'{result} = "vernon.subgroup_count"({flag.name}){exclusive} : (i1) -> i32')
+            return Value(result, result_type)
+        value = self._coerce_implicit(node.args[0], self._expression(node.args[0]), result_type)
+        if name == "subgroup_shuffle":
+            lane = self._coerce_implicit(node.args[1], self._expression(node.args[1]), DslType("scalar", "u32"))
+            self._line(
+                f'{result} = "vernon.subgroup_shuffle"({value.name}, {lane.name}) : '
+                f"({result_type.mlir}, i32) -> {result_type.mlir}"
+            )
+            return Value(result, result_type)
+        kind = name.removeprefix("subgroup_")
+        if kind in {"min", "max"} and result_type.name == "u32":
+            kind = f"u{kind}"
+        self._line(
+            f'{result} = "vernon.subgroup_reduce"({value.name}) {{kind = "{kind}"}} : '
+            f"({result_type.mlir}) -> {result_type.mlir}"
+        )
+        return Value(result, result_type)
+
     def _call(self, node: ast.Call) -> Value:
+        if (update := tensor_update_parts(node)) is not None:
+            return self._tensor_update(node, *update)
         typed_call = self._typed_expression(node)
         name = typed_call.operation or ""
+        if (
+            call_name(node.func) == "replace"
+            and typed_call.type.kind == "struct"
+            and node.keywords
+            and "replace" not in self.context.signatures
+        ):
+            return self._struct_replace(node, typed_call.type)
         if node.keywords and name != "workgroup_storage":
             raise self.context.error(node, "function calls do not support keyword arguments")
+        if name in self.context.signatures and name not in self.context.structs:
+            return self._function_call(node, name)
+        if name in VALUE_CONSTRUCTORS:
+            return self._value_constructor(node, name, typed_call.type)
         if name == "workgroup_storage":
             if self.stage != "compute":
                 raise self.context.error(node, "workgroup storage is supported only in compute kernels")
             result = self._fresh()
-            self._line(f'{result} = "vernon.workgroup_alloc"() : () -> {typed_call.type.mlir}')
+            self.allocations.append(
+                f'    {result} = "vernon.workgroup_alloc"() : () -> {typed_call.type.mlir}'
+                + self.context.locations.suffix(node)
+            )
             return Value(result, typed_call.type, access=AccessMode.READ_WRITE)
         if name in {"workgroup_barrier", "storage_barrier"}:
-            if self.stage != "compute":
+            if not self._permits_compute_operation(node, name):
                 raise self.context.error(node, "barriers are supported only in compute kernels")
             scope = "workgroup" if name == "workgroup_barrier" else "device"
             self._line(f'"vernon.barrier"() {{ordering = "acquire_release", scope = "{scope}"}} : () -> ()')
+            return Value("", typed_call.type)
+        if name == "workgroup_uniform":
+            if self.stage != "compute":
+                raise self.context.error(node, "workgroup_uniform is supported only in compute kernels")
+            value = self._expression(node.args[0])
+            result = self._fresh()
+            self._line(
+                f'{result} = "vernon.workgroup_uniform"({value.name}) : ({value.type.mlir}) -> {value.type.mlir}'
+            )
+            return Value(result, value.type)
+        if name in SUBGROUP_OPERATION_NAMES:
+            return self._subgroup(node, name, typed_call.type)
+        if name == FRAGMENT_DISCARD_OPERATION:
+            if self.node.name in self.context.shared_functions:
+                raise self.context.error(
+                    node, f"shared function '{self.node.name}' uses device-only operation '{name}'"
+                )
+            self._line(f'"vernon.{name}"() : () -> ()')
             return Value("", typed_call.type)
         if name in {"Tensor", "Vector", "Matrix"}:
             return lower_aggregate_constructor(self, node, name)
         if name == "Tuple":
             return lower_tuple(self, node, node.args)
         if name in ATOMIC_OPERATION_NAMES:
-            if self.stage != "compute" or len(node.args) != 3:
+            if not self._permits_compute_operation(node, name) or len(node.args) != 3:
                 raise self.context.error(node, f"{name} requires compute storage, index, and value")
             storage = self._expression(node.args[0])
             if storage.type.kind != "tensor_view":
@@ -755,17 +1115,11 @@ class _FunctionEmitter:
                 f": ({operand_types}) -> {element.mlir}"
             )
             return Value(result, element)
-        known_signature = self.context.signatures.get(name)
         struct_fields = self.context.structs.get(name)
         if struct_fields is not None and len(node.args) == len(struct_fields):
             arguments = [
                 self._expression(argument, field.type)
                 for argument, (_, field) in zip(node.args, struct_fields, strict=True)
-            ]
-        elif known_signature is not None and len(node.args) == len(known_signature.arguments):
-            arguments = [
-                self._expression(argument, expected)
-                for argument, expected in zip(node.args, known_signature.arguments, strict=True)
             ]
         else:
             arguments = [self._expression(argument) for argument in node.args]
@@ -793,30 +1147,55 @@ class _FunctionEmitter:
             return self._cast(node, arguments[0], scalar_casts[name])
         math_operations = {
             "acos": "math.acos",
+            "asin": "math.asin",
+            "atan": "math.atan",
             "sin": "math.sin",
             "cos": "math.cos",
+            "tan": "math.tan",
+            "tanh": "math.tanh",
             "exp": "math.exp",
             "floor": "math.floor",
+            "ceil": "math.ceil",
+            "round": "math.roundeven",
+            "trunc": "math.trunc",
             "log": "math.log",
             "sqrt": "math.sqrt",
+            "rsqrt": "math.rsqrt",
             "abs": "math.absf",
         }
-        if name in math_operations:
-            if len(arguments) != 1 or not arguments[0].type.is_float:
-                raise self.context.error(node, f"{name} requires one floating-point argument")
+        if name == "sign":
+            return sign_value(self, arguments[0])
+        if name in {"isnan", "isfinite"}:
             result = self._fresh()
-            self._line(f"{result} = {math_operations[name]} {arguments[0].name} : {arguments[0].type.mlir}")
+            self._line(f"{result} = math.{name} {arguments[0].name} : {arguments[0].type.mlir}")
             return Value(result, typed_call.type)
-        if name == "atan2":
-            if len(arguments) != 2:
-                raise self.context.error(node, "atan2 requires two floating-point arguments")
-            result_type = self._typed_expression(node).type
+        if name == "fma":
+            result_type = typed_call.type
             arguments = [
                 self._coerce_numeric(source, argument, result_type)
                 for source, argument in zip(node.args, arguments, strict=True)
             ]
-            if not result_type.is_float:
-                raise self.context.error(node, "atan2 requires two floating-point arguments")
+            result = self._fresh()
+            operands = ", ".join(argument.name for argument in arguments)
+            self._line(f"{result} = math.fma {operands} : {result_type.mlir}")
+            return Value(result, result_type)
+        if name == "abs" and len(arguments) == 1 and arguments[0].type.is_integer:
+            if element_type(arguments[0].type).name == "u32":
+                return Value(arguments[0].name, typed_call.type)
+            # math.absi wraps abs(MIN) to MIN, as host code does.
+            result = self._fresh()
+            self._line(f"{result} = math.absi {arguments[0].name} : {arguments[0].type.mlir}")
+            return Value(result, typed_call.type)
+        if name in math_operations:
+            result = self._fresh()
+            self._line(f"{result} = {math_operations[name]} {arguments[0].name} : {arguments[0].type.mlir}")
+            return Value(result, typed_call.type)
+        if name == "atan2":
+            result_type = typed_call.type
+            arguments = [
+                self._coerce_numeric(source, argument, result_type)
+                for source, argument in zip(node.args, arguments, strict=True)
+            ]
             result = self._fresh()
             self._line(f"{result} = math.atan2 {arguments[0].name}, {arguments[1].name} : {result_type.mlir}")
             return Value(result, result_type)
@@ -833,36 +1212,12 @@ class _FunctionEmitter:
             if value is None:
                 raise self.context.error(node, f"{name}() is not available in this shader stage")
             return value
-        if name in {"normalize", "reflect"}:
-            expected = 1 if name == "normalize" else 2
-            if len(arguments) != expected or any(
-                argument.type.kind != "tensor" or not argument.type.is_float for argument in arguments
-            ):
-                raise self.context.error(node, f"{name} requires {expected} floating-point vector argument(s)")
+        if name in {"normalize", "reflect", "dot", "cross"}:
+            arguments = self._coerce_elements(node, arguments, element_type(typed_call.type))
             for argument in arguments[1:]:
                 self._require_same_type(node, arguments[0].type, argument.type)
             return self._intrinsic(node, name, arguments, typed_call.type)
-        if name == "dot":
-            if len(arguments) != 2:
-                raise self.context.error(node, "dot requires two Tensor arguments")
-            self._require_same_type(node, arguments[0].type, arguments[1].type)
-            tensor = arguments[0].type
-            if tensor.kind != "tensor" or len(tensor.arguments) < 2 or not tensor.is_float:
-                raise self.context.error(node, "dot requires equal floating-point Tensors")
-            return self._intrinsic(node, name, arguments, typed_call.type)
-        if name == "cross":
-            if len(arguments) != 2:
-                raise self.context.error(node, "cross requires two vector arguments")
-            self._require_same_type(node, arguments[0].type, arguments[1].type)
-            vector = arguments[0].type
-            if vector.kind != "tensor" or len(vector.arguments) != 2 or not vector.is_float:
-                raise self.context.error(node, "cross requires floating-point vectors")
-            if vector.arguments[1] != 3:
-                raise self.context.error(node, "cross requires three-component vectors")
-            return self._intrinsic(node, name, arguments, typed_call.type)
         if name == "norm":
-            if len(arguments) != 1 or arguments[0].type.kind != "tensor" or not arguments[0].type.is_float:
-                raise self.context.error(node, "norm requires one floating-point Tensor argument")
             element = arguments[0].type.arguments[0]
             assert isinstance(element, DslType)
             squared = self._intrinsic(node, "dot", [arguments[0], arguments[0]], element)
@@ -870,25 +1225,49 @@ class _FunctionEmitter:
             self._line(f"{result} = math.sqrt {squared.name} : {element.mlir}")
             return Value(result, typed_call.type)
         if name in {"min", "max", "pow"}:
-            if len(arguments) != 2:
-                raise self.context.error(node, f"{name} requires two arguments")
-            result_type = self._typed_expression(node).type
+            result_type = typed_call.type
             arguments = [
                 self._coerce_numeric(source, argument, result_type)
                 for source, argument in zip(node.args, arguments, strict=True)
             ]
-            if not arguments[0].type.is_float:
-                raise self.context.error(node, f"{name} currently requires floating-point arguments")
+            if arguments[0].type.is_integer:
+                return integer_extremum(self, name == "min", arguments[0], arguments[1])
             return self._intrinsic(node, name, arguments, result_type)
         if name == "clamp":
-            if len(arguments) != 3:
-                raise self.context.error(node, "clamp requires value, minimum, and maximum")
-            result_type = self._typed_expression(node).type
+            result_type = typed_call.type
             arguments = [
                 self._coerce_numeric(source, argument, result_type)
                 for source, argument in zip(node.args, arguments, strict=True)
             ]
+            if arguments[0].type.is_integer:
+                return integer_extremum(
+                    self, True, integer_extremum(self, False, arguments[0], arguments[1]), arguments[2]
+                )
             return self._intrinsic(node, name, arguments, result_type)
+        if name in {"any", "all"}:
+            if len(arguments) != 1:
+                raise self.context.error(node, f"{name} requires one bool or bool Tensor argument")
+            return reduce_bool(self, name == "any", arguments[0], self._constant_pool())
+        if name == "select":
+            if len(arguments) != 3:
+                raise self.context.error(node, "select requires a condition and two values")
+            result_type = typed_call.type
+            condition = arguments[0]
+            true_value, false_value = (
+                self._coerce_numeric(source, argument, result_type)
+                for source, argument in zip(node.args[1:], arguments[1:], strict=True)
+            )
+            types = result_type.mlir
+            if result_type.kind == "tensor":
+                # SPIR-V before 1.4 selects composites only with a condition per component, so a scalar condition
+                # is splat to the values' shape.
+                mask = DslType("tensor", "Tensor", (DslType("scalar", "bool"), *result_type.arguments[1:]))
+                if condition.type.kind != "tensor":
+                    condition = self._splat(node, condition, mask)
+                types = f"{mask.mlir}, {result_type.mlir}"
+            result = self._fresh()
+            self._line(f"{result} = arith.select {condition.name}, {true_value.name}, {false_value.name} : {types}")
+            return Value(result, result_type)
         if name == "matmul":
             if len(arguments) != 2:
                 raise self.context.error(node, "matmul requires two arguments")
@@ -903,6 +1282,8 @@ class _FunctionEmitter:
             return self._intrinsic(node, name, coerced, result_type)
         if name == "texture_sample":
             return lower_texture_sample(self, node, arguments, typed_call.type)
+        if name == "texture_sample_bias":
+            return lower_texture_sample_bias(self, node, arguments, typed_call.type)
         if name == "texture_size":
             return lower_texture_size(self, node, arguments, typed_call.type)
         if name == "texture_load":
@@ -935,15 +1316,22 @@ class _FunctionEmitter:
             # Retain the aggregate fields so entry-point struct results can
             # still be flattened without struct extraction operations.
             return Value(result, result_type, tuple(arguments))
-        if name not in self.context.signatures:
-            raise self.context.error(node, f"unknown DSL function '{name}'")
+        raise self.context.error(node, f"unknown DSL function '{name}'")
+
+    def _function_call(self, node: ast.Call, name: str) -> Value:
+        """A call to a function the module defines, which shadows any intrinsic of its name."""
+
         if self.node.name in self.context.shared_functions and name not in self.context.shared_functions:
             raise self.context.error(
                 node, f"shared function '{self.node.name}' cannot call device-only function '{name}'"
             )
         signature = self.context.signatures[name]
-        if len(arguments) != len(signature.arguments):
+        if len(node.args) != len(signature.arguments):
             raise self.context.error(node, f"function '{name}' expects {len(signature.arguments)} arguments")
+        arguments = [
+            self._expression(argument, expected)
+            for argument, expected in zip(node.args, signature.arguments, strict=True)
+        ]
         arguments = [
             self._coerce_implicit(source, argument, expected)
             for source, argument, expected in zip(node.args, arguments, signature.arguments, strict=True)
@@ -988,7 +1376,7 @@ class _FunctionEmitter:
         elif source_scalar.is_integer and target_scalar.is_integer:
             operation = "arith.bitcast"
         else:
-            raise self.context.error(node, f"cannot convert {value.type.mlir} to {target.mlir}")
+            raise self.context.error(node, f"cannot convert {value.type.spelling} to {target.spelling}")
         result = self._fresh()
         self._line(f"{result} = {operation} {value.name} : {value.type.mlir} to {target.mlir}")
         return Value(result, target)
@@ -1009,12 +1397,22 @@ class _FunctionEmitter:
             return value
         return self._coerce_implicit(node, value, target)
 
+    def _coerce_elements(self, node: ast.Call, arguments: list[Value], element: DslType) -> list[Value]:
+        """Tensor arguments widened to the element type inference chose for the call, as numpy promotes them."""
+        coerced: list[Value] = []
+        for source, argument in zip(node.args, arguments, strict=True):
+            if argument.type.kind == "tensor" and element_type(argument.type) != element:
+                target = DslType("tensor", "Tensor", (element, *argument.type.arguments[1:]))
+                argument = self._coerce_implicit(source, argument, target)
+            coerced.append(argument)
+        return coerced
+
     def _coerce_implicit(self, node: ast.AST, value: Value, target: DslType) -> Value:
         if value.type == target:
             return value
         if can_convert(value.type, target):
             return self._cast(node, value, target)
-        raise self.context.error(node, f"unsafe implicit conversion from {value.type.mlir} to {target.mlir}")
+        raise self.context.error(node, f"unsafe implicit conversion from {value.type.spelling} to {target.spelling}")
 
     def _intrinsic(self, node: ast.AST, name: str, arguments: list[Value], result_type: DslType) -> Value:
         result = self._fresh()
@@ -1078,17 +1476,22 @@ class _FunctionEmitter:
             fields = self._tuple_fields(node, value)
             return fields[index]
         if value.type.kind == "tensor_view":
-            indices = lower_tensor_view_indices(self, node, value)
             element = value.type.arguments[0]
             assert isinstance(element, DslType)
-            result = self._fresh()
-            operands = ", ".join((value.name, *(index.name for index in indices)))
-            operand_types = ", ".join((value.abi_type.mlir, *(["index"] * len(indices))))
-            self._line(f'{result} = "vernon.load"({operands}) : ({operand_types}) -> {element.mlir}')
-            return Value(result, element)
+            shape = value.type.arguments[1]
+            assert isinstance(shape, tuple)
+            leading = list(node.slice.elts) if isinstance(node.slice, ast.Tuple) else [node.slice]
+            if len(leading) < len(shape):
+                return self._subtensor_load(node, value, leading, element)
+            indices = lower_tensor_view_indices(self, node, value)
+            return self._view_load(value, [index.name for index in indices], element)
         if value.type.kind != "tensor":
             raise self.context.error(node, "indexing requires a Tensor or Storage value")
         indices = list(node.slice.elts) if isinstance(node.slice, ast.Tuple) else [node.slice]
+        element = value.type.arguments[0]
+        assert isinstance(element, DslType)
+        if element.kind == "scalar":
+            return self._selection(node, value, indices)
         if len(indices) != len(value.type.arguments) - 1:
             raise self.context.error(node, "tensor.extract requires one index per tensor dimension")
         index_values: list[str] = []
@@ -1114,6 +1517,69 @@ class _FunctionEmitter:
             self._line(f'{result} = "vernon.tensor_get"({operands}) : ({operand_types}) -> {result_type.mlir}')
         return Value(result, result_type)
 
+    def _value_constructor(self, node: ast.Call, name: str, result_type: DslType) -> Value:
+        element = result_type.arguments[0]
+        assert isinstance(element, DslType)
+        if name == "tensor.full":
+            fill = self._coerce_implicit(node.args[2], self._expression(node.args[2]), element)
+            count = 1
+            for extent in result_type.arguments[1:]:
+                count *= int(extent)  # type: ignore[call-overload]
+            return self._intrinsic(node, "construct", [fill] * count, result_type)
+        zero, one = ("false", "true") if element.name == "bool" else ("0.0", "1.0") if element.is_float else ("0", "1")
+        if name == "tensor.zeros":
+            literal = zero
+        else:
+            size = int(result_type.arguments[1])  # type: ignore[call-overload]
+            rows = (", ".join(one if row == column else zero for column in range(size)) for row in range(size))
+            literal = "[" + ", ".join(f"[{row}]" for row in rows) + "]"
+        result = self._fresh()
+        self._line(f"{result} = arith.constant dense<{literal}> : {result_type.mlir}")
+        return Value(result, result_type)
+
+    def _view_load(self, view: Value, indices: list[str], element: DslType) -> Value:
+        result = self._fresh()
+        operands = ", ".join((view.name, *indices))
+        operand_types = ", ".join((view.abi_type.mlir, *(["index"] * len(indices))))
+        self._line(f'{result} = "vernon.load"({operands}) : ({operand_types}) -> {element.mlir}')
+        return Value(result, element)
+
+    def _subtensor_coordinates(self, view: Value, leading: list[ast.expr]) -> list[list[str]]:
+        """The full index of every element of the sub-tensor `leading` selects, in row-major order."""
+
+        shape = view.type.arguments[1]
+        assert isinstance(shape, tuple)
+        prefix = [lower_buffer_index(self, index).name for index in leading]
+        constant = self._constant_pool()
+        trailing = [int(extent) for extent in shape[len(leading) :]]
+        return [prefix + [constant(item) for item in position] for position in itertools.product(*map(range, trailing))]
+
+    def _subtensor_load(self, node: ast.Subscript, view: Value, leading: list[ast.expr], element: DslType) -> Value:
+        elements = [self._view_load(view, indices, element) for indices in self._subtensor_coordinates(view, leading)]
+        return self._intrinsic(node, "construct", elements, self._typed_expression(node).type)
+
+    def _subtensor_elements(
+        self, node: ast.Subscript, view: Value, leading: list[ast.expr], value: Value
+    ) -> list[tuple[list[str], Value]]:
+        """The element store a sub-tensor store `view[leading] = value` makes at each full index; a scalar value is
+        stored at every element."""
+
+        element = view.type.arguments[0]
+        shape = view.type.arguments[1]
+        assert isinstance(element, DslType) and isinstance(shape, tuple)
+        trailing = [int(extent) for extent in shape[len(leading) :]]
+        coordinates = self._subtensor_coordinates(view, leading)
+        if value.type.kind == "scalar":
+            scalar = self._coerce_implicit(node, value, element)
+            return [(indices, scalar) for indices in coordinates]
+        value = self._coerce_implicit(node, value, DslType("tensor", "Tensor", (element, *trailing)))
+        constant = self._constant_pool()
+        positions = itertools.product(*map(range, trailing))
+        return [
+            (indices, self._extract(value, position, constant))
+            for indices, position in zip(coordinates, positions, strict=True)
+        ]
+
     def _tuple_fields(self, node: ast.AST, value: Value) -> tuple[Value, ...]:
         if value.fields is not None:
             return value.fields
@@ -1132,4 +1598,4 @@ class _FunctionEmitter:
 
     def _require_same_type(self, node: ast.AST, expected: DslType, actual: DslType) -> None:
         if expected != actual:
-            raise self.context.error(node, f"type mismatch: expected {expected.mlir}, got {actual.mlir}")
+            raise self.context.error(node, f"type mismatch: expected {expected.spelling}, got {actual.spelling}")

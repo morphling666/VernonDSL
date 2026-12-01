@@ -82,12 +82,32 @@ $$
 t(g) = c + \sum_{a=0}^{2} \alpha_a g_a
 $$
 
-with $c, \alpha_a \in \mathbb{Z}$. Allowed constructors: constants, `gid[a]`,
-reconstructed $g_a$, `addi`/`subi`, multiplication by a **constant**. Same-width
-`bitcast` and `index_cast` of at most i32 are transparent.
+with $\alpha_a \in \mathbb{Z}$ and $c$ an integer plus launch-uniform terms.
+Allowed constructors: constants, launch-uniform values, `gid[a]`, reconstructed
+$g_a$, `addi`/`subi`, multiplication by a **constant**. Same-width `bitcast` and
+`index_cast` of at most i32 are transparent.
+
+A value is **launch-uniform** when every invocation of the launch computes it
+alike. That covers:
+- an entry argument other than a builtin;
+- a region-free pure operation of uniform values;
+- a load from a `read` device view at uniform indices. No writable view of the
+  launch may alias it (language contract, views).
+
+A loop counter is not an entry argument, so a loop-variant value is never
+uniform; `out[gid + k]` across iterations of `k` really can collide. A uniform
+term moves every invocation's index by the same amount, so injectivity is
+decided by the $\alpha_a$ alone. The terms stay symbolic as (value,
+coefficient) pairs: the barrier communication check compares normalized
+indices, and two indices agree only when their terms do. This admits the
+common `out[base + gid]`, where `base` is a slice offset read from a buffer
+or passed as a scalar.
 
 `div`, `rem`, and `trunci` are **not** affine. They abort the affine path
-(`invalidArithmetic`) rather than becoming “unknown”.
+(`invalidArithmetic`) rather than becoming “unknown”. Any other `index_cast`
+of an affine term aborts the same way, as it may wrap; of a term that is
+already unknown (a loop induction variable cast to i32), it stays unknown, so
+`output[x, 3 + axis]` inside `for axis in range(3)` is owned through `x`.
 
 ### 3.2 Unique-axis lemma
 
@@ -106,9 +126,9 @@ Let $i_0,\ldots,i_{r-1}$ be store indices. Process dimensions in order:
 
 1. If $i_d$ is affine and uses a unique axis $a_d$ that has not already been
    used, record $a_d$ as covered.
-2. If $i_d$ is not affine (and not invalid arithmetic), treat it as an
-   **unknown suffix** and ignore it, provided no later dimension returns to a
-   proven unique axis (unknown may only trail a unique-axis prefix).
+2. If $i_d$ is not affine (and not invalid arithmetic), or is affine without
+   a unique axis (a constant), treat it as **unknown** and ignore it, at any
+   position.
 3. Scalar `gid` is rejected.
 4. Duplicate unique axes are rejected (two dimensions both determined by
    $g_0$ is not a matching).
@@ -120,14 +140,12 @@ in exactly one proven coordinate, each with nonzero coefficient.
 If $A$ is a nonempty proper subset, unused axes $b \notin A$ are emitted as
 `unit_grid_axes`, and the static workgroup size on those axes must already be
 $W_b = 1$. Then every invocation is distinguished by $g|_{A}$, and the
-unique-axis prefix is injective on $\mathrm{Inv}$. The full tuple is then
-injective: distinct invocations differ on the prefix.
-
-**Trailing unknown after a complete three-axis prefix** is therefore sound:
-the prefix already separates all invocations.
-
-**Unknown in the middle** is rejected (a later unique axis after an unproven
-coordinate is not a prefix).
+sub-tuple of unique-axis coordinates is injective on $\mathrm{Inv}$. The full
+tuple is then injective: distinct invocations differ on that sub-tuple, and
+coordinates outside it only add components. Their positions do not matter, so
+`out[i, j, gid.x]` (an invocation index on the last axis) is owned as
+`out[gid.x, i, j]` is. Aliasing of distinct tuples through out-of-range
+coordinates is the bounds check's concern (§2), at any position.
 
 This is lemma `proveAffineInvocationOwnedIndex`.
 
@@ -245,7 +263,9 @@ from `output.shape`.
 
 A store is **workgroup-owned** when indices are affine in `workgroup_id`
 (unique-axis matching, unused workgroup axes listed as `unit_grid_axes`)
-rather than in $g$. Many local lanes of one workgroup then share the index,
+rather than in $g$. `gid[a] // W_a`, with $W_a$ the static workgroup extent,
+normalizes to `workgroup_id[a]` exactly, since $g_a = q_a W_a + l_a$ with
+$0 \le l_a < W_a$; any other divisor stays non-affine. Many local lanes of one workgroup then share the index,
 so the store is **not** invocation-owned unless only one lane executes it.
 
 A **leader guard** is a nest of `scf.if` whose condition is
@@ -257,6 +277,18 @@ Then at most one lane per workgroup takes the then-region.
 conjoined with a leader guard. Residual `unit_grid_axes` constrain unused
 **grid** axes of $q$, not $W$.
 
+### 5.1 Lane-strided workgroup ownership
+
+When the workgroup has one axis $a$ with $W_a > 1$, a workgroup-owned store
+(unique-axis matching on `workgroup_id`, as above) is also invocation-owned if
+another index is a **lane term**: `local_invocation_id[a]` itself, or the
+counter of an `scf.for` or `scf.while` that starts at it and only ever adds
+the constant $W_a$. Lane $l$ then writes only indices $l + W_a t$, whose
+residue mod $W_a$ is $l$, so two lanes of one workgroup never share the
+index, and the `workgroup_id` term separates workgroups. This is lemma
+`proveLaneStridedWorkgroupOwnedIndex`; it is the form of a workgroup per
+item whose lanes write the item's rows `for r in range(lane, n, W)`.
+
 ## 6. Single-invocation fallback
 
 If no lemma applies, the workgroup is already $(1,1,1)$, and the indices do
@@ -267,6 +299,16 @@ $|\mathrm{Inv}| = 1$, so $\Phi$ is vacuously injective.
 
 This is the path for constant-index ordinary writes. It is **not** used when
 mixed-radix or affine ownership already distinguishes $g_0$.
+
+## 6.1 Asserted scatter
+
+A store carrying `distinct` (`vd.scatter`) skips the lemmas: the author's
+assertion that no two invocations store the same element replaces $\Phi$'s
+injectivity, so the store adds no unit grid axis and no unit workgroup. The
+barrier communication check treats it as unproven, so a cross-lane read of it
+across workgroup barriers alone stays rejected. Across a `storage_barrier()`
+every read is accepted ([`../language/tensor_view.md`](../language/tensor_view.md)
+section 7).
 
 ## 7. What is not proved
 
@@ -292,5 +334,6 @@ form is $L = g_a \ge 0$.
 | Full three-axis affine, no residual | `proveStrictInvocationOwnedIndex` |
 | Workgroup unique-axis | `proveWorkgroupOwnedIndex` |
 | Leader-guarded workgroup | `proveLeaderGuardedWorkgroupOwnedIndex` |
+| Lane-strided workgroup | `proveLaneStridedWorkgroupOwnedIndex` |
 | Ordinary-store policy and contract | `KernelMemoryPhaseAnalysis` in `VernonValidation.cpp` |
 | Launch check | `validateDispatchContract` |

@@ -6,7 +6,7 @@ shared semantic IR into target-specific CPU, CUDA, Vulkan, OpenGL, DirectX, and
 Metal artifacts.
 
 For an end-to-end explanation of the language, compiler backends, Program
-runtime, RHI command scheduling, and offline cooking model, see
+runtime, linked schedules over the HAL, and offline cooking model, see
 [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
 ```python
@@ -122,8 +122,9 @@ Use `--preset smoke --headless` for fast acceptance checks.
 
 ## Install
 
-Published releases provide wheels for Windows x64, Linux x64, and Apple
-Silicon macOS 15 or newer for CPython 3.11 through 3.14:
+Published releases provide wheels for Windows x64, Linux x86_64 and aarch64
+(glibc 2.17 or newer, e.g. Ubuntu 18.04, RHEL/Rocky 8, Jetson JetPack 4), and
+Apple Silicon macOS 15 or newer for CPython 3.11 through 3.14:
 
 ```powershell
 py -m pip install vernon-lang
@@ -223,8 +224,10 @@ Vulkan is discovered when the Runtime creates a device. Vernon tries
 `VERNON_VULKAN_LOADER`, a loader under `VULKAN_SDK`, and the platform loader
 name.
 
-`VERNON_ENABLE_VULKAN_RUNTIME` controls whether Vulkan support is included in
-the build. It does not indicate that a loader, ICD, or usable device is present
+Builds include every backend the platform runs (`VERNON_RUNTIME_BACKENDS=ALL_AVAILABLE`);
+`-DVERNON_RUNTIME_BACKENDS=SELECTED -DVERNON_GRAPHICS_BACKEND=<VULKAN|DIRECTX12|METAL|OPENGL|OPENGLES>`
+includes one graphics backend, and `-DVERNON_COMPUTE_BACKEND=NONE` drops CUDA.
+Including Vulkan does not indicate that a loader, ICD, or usable device is present
 on the machine running Vernon. Device creation reports the attempted loader
 locations and Vulkan initialization error when runtime discovery fails.
 
@@ -463,7 +466,7 @@ More examples and their third-party attributions are documented in
 
 ## Future roadmap
 
-Current work is tracked in [`specs/roadmap.md`](specs/roadmap.md). Immediate
+Current work is tracked in [`plans/roadmap.md`](plans/roadmap.md). Immediate
 priorities are contract-driven cross-backend language coverage, the remaining
 language-v4 acceptance gates, bounded GPU tape replay, and release validation.
 
@@ -479,8 +482,8 @@ Related design and release documents:
 - [Program execution manifest](specs/program/execution_manifest.md)
 - [Autodiff contract](specs/autodiff/contract.md)
 - [Runtime design](specs/runtime/design.md)
-- [Project roadmap](https://github.com/morphling666/VernonDSL/blob/master/specs/roadmap.md)
-- [Language v4 roadmap](https://github.com/morphling666/VernonDSL/blob/master/specs/language/future_language_roadmap.md)
+- [Project roadmap](https://github.com/morphling666/VernonDSL/blob/master/plans/roadmap.md)
+- [Language v4 roadmap](https://github.com/morphling666/VernonDSL/blob/master/plans/language_v4.md)
 - [Release readiness](https://github.com/morphling666/VernonDSL/blob/master/RELEASE_READINESS.md)
 
 ## License

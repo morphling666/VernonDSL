@@ -6,10 +6,8 @@
 
 #include <cmath>
 #include <cstdint>
-#include <limits>
 #include <memory>
 #include <new>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -43,51 +41,6 @@ namespace detail {
 }
 } // namespace detail
 
-struct Float16 {
-    uint16_t bits{};
-};
-
-class Pullback {
-public:
-    Pullback() = default;
-    explicit Pullback(VernonPullback *handle) : handle_(handle) {}
-    Pullback(const Pullback &) = delete;
-    Pullback &operator=(const Pullback &) = delete;
-    Pullback(Pullback &&other) noexcept : handle_(std::exchange(other.handle_, nullptr)) {}
-    Pullback &operator=(Pullback &&other) noexcept {
-        if (this != &other) {
-            vernonProgramPullbackDestroy(handle_);
-            handle_ = std::exchange(other.handle_, nullptr);
-        }
-        return *this;
-    }
-    ~Pullback() { vernonProgramPullbackDestroy(handle_); }
-
-    [[nodiscard]] Result<void, RuntimeError> apply(const VernonProgramArgument *arguments, size_t argumentCount,
-                                                   uint64_t maximumTemporaryBytes) const noexcept {
-        if (!handle_)
-            return Result<void, RuntimeError>{err(detail::invalidArgument("ProgramPullback.apply"))};
-        const VernonPullbackApplyOptions options{
-            sizeof(VernonPullbackApplyOptions), VERNON_PULLBACK_APPLY_OPTIONS_VERSION, maximumTemporaryBytes, {}};
-        const VernonStatus status =
-            vernonProgramPullbackApplyWithOptions(handle_, arguments, argumentCount, &options, nullptr);
-        if (status != VERNON_STATUS_OK)
-            return Result<void, RuntimeError>{err(detail::runtimeError(status, "ProgramPullback.apply"))};
-        return Result<void, RuntimeError>{ok()};
-    }
-
-    [[nodiscard]] Result<void, RuntimeError> apply(const VernonProgramArgument *arguments,
-                                                   size_t argumentCount) const noexcept {
-        return apply(arguments, argumentCount, std::numeric_limits<uint64_t>::max());
-    }
-
-    explicit operator bool() const noexcept { return handle_ != nullptr; }
-    VernonPullback *get() const noexcept { return handle_; }
-
-private:
-    VernonPullback *handle_{};
-};
-
 class ProgramExecutable;
 
 class ProgramVariant {
@@ -111,9 +64,18 @@ public:
             return Result<void, RuntimeError>{err(detail::invalidArgument("ProgramVariant.set"))};
         return set(std::move(name), VERNON_PROGRAM_SPECIALIZATION_F64, value);
     }
+    // `identity` is the canonical type identity the asset was cooked with, `<module>:<Class>` or a scalar name.
+    [[nodiscard]] Result<void, RuntimeError> setType(std::string name, std::string identity) noexcept {
+        if (identity.empty())
+            return Result<void, RuntimeError>{err(detail::invalidArgument("ProgramVariant.setType"))};
+        return set(std::move(name), VERNON_PROGRAM_SPECIALIZATION_TYPE, std::move(identity));
+    }
+    [[nodiscard]] Result<void, RuntimeError> setFormat(std::string name, VernonTextureFormat format) noexcept {
+        return set(std::move(name), VERNON_PROGRAM_SPECIALIZATION_FORMAT, format);
+    }
 
 private:
-    using Value = std::variant<bool, int32_t, uint32_t, float, double>;
+    using Value = std::variant<bool, int32_t, uint32_t, float, double, std::string, VernonTextureFormat>;
     struct Entry {
         std::string name;
         VernonProgramSpecializationKind kind{};
@@ -154,8 +116,12 @@ private:
                             specialization.value.u32_value = value;
                         else if constexpr (std::is_same_v<T, float>)
                             specialization.value.f32_value = value;
-                        else
+                        else if constexpr (std::is_same_v<T, double>)
                             specialization.value.f64_value = value;
+                        else if constexpr (std::is_same_v<T, VernonTextureFormat>)
+                            specialization.value.format_value = value;
+                        else
+                            specialization.value.type_value = {value.data(), value.size()};
                     },
                     entry.value);
                 result.push_back(specialization);
@@ -213,7 +179,6 @@ struct ProgramGraphStorage {
 };
 
 class ProgramGraph;
-class ProgramInvocation;
 namespace detail {
 struct ProgramGraphState {
     explicit ProgramGraphState(VernonProgramGraph *value) noexcept : handle(value) {}
@@ -234,7 +199,6 @@ private:
     std::shared_ptr<detail::ProgramGraphState> owner_;
     VernonProgramNodeId id_{};
     friend class ProgramGraph;
-    friend class ProgramInvocation;
 };
 
 using ProgramNodeHandle = ProgramNode;
@@ -264,7 +228,6 @@ private:
     std::shared_ptr<VernonProgramExecutable> handle_;
     std::shared_ptr<detail::ProgramGraphState> graphOwner_;
     friend class ProgramAsset;
-    friend class ProgramInstance;
     friend class ProgramGraph;
 };
 
@@ -325,30 +288,33 @@ public:
     ProgramGraph(ProgramGraph &&) noexcept = default;
     ProgramGraph &operator=(ProgramGraph &&) noexcept = default;
 
-    [[nodiscard]] Result<ProgramNode, RuntimeError> add(const ProgramAsset &asset) noexcept {
-        return add(asset, nullptr);
+    // An empty `label` names the child's Nodes after its bundle id.
+    [[nodiscard]] Result<ProgramNode, RuntimeError> add(const ProgramAsset &asset,
+                                                        std::string_view label = {}) noexcept {
+        return add(asset, nullptr, label);
     }
 
-    [[nodiscard]] Result<ProgramNode, RuntimeError> add(const ProgramAsset &asset,
-                                                        const ProgramVariant &variant) noexcept {
+    [[nodiscard]] Result<ProgramNode, RuntimeError> add(const ProgramAsset &asset, const ProgramVariant &variant,
+                                                        std::string_view label = {}) noexcept {
         auto native = variant.native("ProgramGraph.add");
         if (native.isErr())
             return Result<ProgramNode, RuntimeError>{err(std::move(native).error())};
         const std::vector<VernonProgramSpecialization> specializations = std::move(native).value();
         const VernonProgramVariantSelector selector{
             sizeof(VernonProgramVariantSelector), specializations.data(), specializations.size(), {}};
-        return add(asset, &selector);
+        return add(asset, &selector, label);
     }
 
 private:
     explicit ProgramGraph(std::shared_ptr<detail::ProgramGraphState> state) : state_(std::move(state)) {}
 
-    Result<ProgramNode, RuntimeError> add(const ProgramAsset &asset,
-                                          const VernonProgramVariantSelector *selector) noexcept {
+    Result<ProgramNode, RuntimeError> add(const ProgramAsset &asset, const VernonProgramVariantSelector *selector,
+                                          std::string_view label) noexcept {
         VernonProgramNodeId id{};
         if (!state_ || !state_->handle)
             return Result<ProgramNode, RuntimeError>{err(detail::invalidArgument("ProgramGraph.add"))};
-        const VernonStatus status = vernonRuntimeProgramGraphAddProgram(state_->handle, asset.get(), selector, &id);
+        const VernonStatus status = vernonRuntimeProgramGraphAddProgram(state_->handle, asset.get(), selector,
+                                                                        {label.data(), label.size()}, &id);
         if (status != VERNON_STATUS_OK)
             return Result<ProgramNode, RuntimeError>{err(detail::runtimeError(status, "ProgramGraph.add"))};
         return Result<ProgramNode, RuntimeError>{ok(ProgramNode(state_, id))};
@@ -461,199 +427,6 @@ inline Result<ProgramNodeBinding, RuntimeError> ProgramNode::boundary(VernonProg
         return Result<ProgramNodeBinding, RuntimeError>{err(detail::runtimeError(status, "ProgramNode.boundary"))};
     return Result<ProgramNodeBinding, RuntimeError>{ok(result)};
 }
-
-class ProgramInvocation {
-public:
-    ProgramInvocation() = default;
-    explicit ProgramInvocation(VernonProgramInvocation *handle,
-                               std::shared_ptr<detail::ProgramGraphState> graphOwner = {})
-        : handle_(handle), graphOwner_(std::move(graphOwner)) {}
-    ProgramInvocation(const ProgramInvocation &) = delete;
-    ProgramInvocation &operator=(const ProgramInvocation &) = delete;
-    ProgramInvocation(ProgramInvocation &&other) noexcept
-        : handle_(std::exchange(other.handle_, nullptr)), graphOwner_(std::move(other.graphOwner_)) {}
-    ProgramInvocation &operator=(ProgramInvocation &&other) noexcept {
-        if (this != &other) {
-            vernonRuntimeProgramInvocationDestroy(handle_);
-            handle_ = std::exchange(other.handle_, nullptr);
-            graphOwner_ = std::move(other.graphOwner_);
-        }
-        return *this;
-    }
-    ~ProgramInvocation() { vernonRuntimeProgramInvocationDestroy(handle_); }
-
-    [[nodiscard]] Result<void, RuntimeError> bind(const VernonProgramBindingToken &token,
-                                                  const VernonProgramArgument &argument,
-                                                  const VernonProgramResourceLease *lease = nullptr,
-                                                  uint64_t uploadBytes = 0, uint64_t uploadRanges = 0) noexcept {
-        if (!handle_)
-            return Result<void, RuntimeError>{err(detail::invalidArgument("ProgramInvocation.bind"))};
-        const VernonStatus status =
-            vernonRuntimeProgramInvocationBind(handle_, &token, &argument, lease, uploadBytes, uploadRanges);
-        if (status != VERNON_STATUS_OK)
-            return Result<void, RuntimeError>{err(detail::runtimeError(status, "ProgramInvocation.bind"))};
-        return Result<void, RuntimeError>{ok()};
-    }
-
-    [[nodiscard]] Result<void, RuntimeError> bindRenderPass(uint32_t slot, const VernonProgramBindingToken &token,
-                                                            const VernonRenderPass &renderPass,
-                                                            const VernonProgramResourceLease *leases = nullptr,
-                                                            size_t leaseCount = 0) noexcept {
-        if (!handle_)
-            return Result<void, RuntimeError>{err(detail::invalidArgument("ProgramInvocation.bindRenderPass"))};
-        const VernonStatus status =
-            vernonRuntimeProgramInvocationBindRenderPass(handle_, slot, &token, &renderPass, leases, leaseCount);
-        if (status != VERNON_STATUS_OK)
-            return Result<void, RuntimeError>{err(detail::runtimeError(status, "ProgramInvocation.bindRenderPass"))};
-        return Result<void, RuntimeError>{ok()};
-    }
-
-    [[nodiscard]] Result<void, RuntimeError>
-    bindDrawCommand(uint32_t slot, const VernonProgramBindingToken &token, const VernonDrawCommand &draw,
-                    const VernonProgramResourceLease *lease = nullptr) noexcept {
-        if (!handle_)
-            return Result<void, RuntimeError>{err(detail::invalidArgument("ProgramInvocation.bindDrawCommand"))};
-        const VernonStatus status = vernonRuntimeProgramInvocationBindDrawCommand(handle_, slot, &token, &draw, lease);
-        if (status != VERNON_STATUS_OK)
-            return Result<void, RuntimeError>{err(detail::runtimeError(status, "ProgramInvocation.bindDrawCommand"))};
-        return Result<void, RuntimeError>{ok()};
-    }
-
-    [[nodiscard]] Result<void, RuntimeError> bindDynamicState(uint32_t slot, const VernonProgramBindingToken &token,
-                                                              const VernonDynamicState &dynamicState) noexcept {
-        if (!handle_)
-            return Result<void, RuntimeError>{err(detail::invalidArgument("ProgramInvocation.bindDynamicState"))};
-        const VernonStatus status =
-            vernonRuntimeProgramInvocationBindDynamicState(handle_, slot, &token, &dynamicState);
-        if (status != VERNON_STATUS_OK)
-            return Result<void, RuntimeError>{err(detail::runtimeError(status, "ProgramInvocation.bindDynamicState"))};
-        return Result<void, RuntimeError>{ok()};
-    }
-
-    [[nodiscard]] Result<void, RuntimeError> setAutodiffOptions(const std::optional<uint64_t> &checkpointMemoryBudget,
-                                                                std::string_view checkpointPolicy) noexcept {
-        VernonProgramAutodiffInvocationOptions options{};
-        options.struct_size = sizeof(options);
-        options.abi_version = VERNON_PROGRAM_AUTODIFF_INVOCATION_OPTIONS_VERSION;
-        options.has_checkpoint_memory_budget = checkpointMemoryBudget.has_value();
-        options.checkpoint_memory_budget = checkpointMemoryBudget.value_or(0);
-        options.checkpoint_policy = {checkpointPolicy.data(), checkpointPolicy.size()};
-        if (!handle_)
-            return Result<void, RuntimeError>{err(detail::invalidArgument("ProgramInvocation.setAutodiffOptions"))};
-        const VernonStatus status = vernonRuntimeProgramInvocationSetAutodiffOptions(handle_, &options);
-        if (status != VERNON_STATUS_OK)
-            return Result<void, RuntimeError>{
-                err(detail::runtimeError(status, "ProgramInvocation.setAutodiffOptions"))};
-        return Result<void, RuntimeError>{ok()};
-    }
-
-    [[nodiscard]] Result<void, RuntimeError> execute(bool retainPullback = true) noexcept {
-        if (!handle_)
-            return Result<void, RuntimeError>{err(detail::invalidArgument("ProgramInvocation.execute"))};
-        const VernonStatus status = vernonRuntimeProgramInvocationExecute(handle_, retainPullback, nullptr);
-        if (status != VERNON_STATUS_OK)
-            return Result<void, RuntimeError>{err(detail::runtimeError(status, "ProgramInvocation.execute"))};
-        return Result<void, RuntimeError>{ok()};
-    }
-
-    [[nodiscard]] Result<Pullback, RuntimeError> commit() noexcept {
-        if (!handle_)
-            return Result<Pullback, RuntimeError>{err(detail::invalidArgument("ProgramInvocation.commit"))};
-        VernonPullback *pullback = nullptr;
-        const VernonStatus status = vernonRuntimeProgramInvocationCommit(handle_, &pullback);
-        if (status != VERNON_STATUS_OK)
-            return Result<Pullback, RuntimeError>{err(detail::runtimeError(status, "ProgramInvocation.commit"))};
-        return Result<Pullback, RuntimeError>{ok(Pullback(pullback))};
-    }
-
-    [[nodiscard]] Result<Pullback, RuntimeError> pullback(const ProgramNodeHandle &node) noexcept {
-        if (!handle_)
-            return Result<Pullback, RuntimeError>{err(detail::invalidArgument("ProgramInvocation.pullback"))};
-        if (!graphOwner_ || graphOwner_ != node.owner_)
-            return Result<Pullback, RuntimeError>{err(detail::invalidArgument("ProgramInvocation.pullback"))};
-        VernonPullback *pullback = nullptr;
-        const VernonStatus status = vernonRuntimeProgramInvocationGetNodePullback(handle_, node.id(), &pullback);
-        if (status != VERNON_STATUS_OK)
-            return Result<Pullback, RuntimeError>{err(detail::runtimeError(status, "ProgramInvocation.pullback"))};
-        return Result<Pullback, RuntimeError>{ok(Pullback(pullback))};
-    }
-
-    void rollback() {
-        if (handle_)
-            vernonRuntimeProgramInvocationRollback(handle_);
-    }
-
-    VernonProgramInvocation *get() const noexcept { return handle_; }
-
-private:
-    VernonProgramInvocation *handle_{};
-    std::shared_ptr<detail::ProgramGraphState> graphOwner_;
-};
-
-class ProgramInstance {
-public:
-    [[nodiscard]] static Result<ProgramInstance, RuntimeError> create(const ProgramExecutable &executable) noexcept {
-        if (!executable.handle_)
-            return Result<ProgramInstance, RuntimeError>{err(detail::invalidArgument("ProgramInstance.create"))};
-        VernonProgramInstance *handle = nullptr;
-        const VernonRuntimeOperationStatus status =
-            vernonRuntimeProgramInstanceCreateResult(executable.handle_.get(), &handle);
-        if (status != VERNON_RUNTIME_OPERATION_OK)
-            return Result<ProgramInstance, RuntimeError>{err(detail::runtimeError(status, "ProgramInstance.create"))};
-        return Result<ProgramInstance, RuntimeError>{
-            ok(ProgramInstance(executable.handle_, executable.graphOwner_, handle))};
-    }
-    ProgramInstance(const ProgramInstance &) = delete;
-    ProgramInstance &operator=(const ProgramInstance &) = delete;
-    ProgramInstance(ProgramInstance &&other) noexcept
-        : executable_(std::move(other.executable_)), graphOwner_(std::move(other.graphOwner_)),
-          handle_(std::exchange(other.handle_, nullptr)) {}
-    ProgramInstance &operator=(ProgramInstance &&other) noexcept {
-        if (this != &other) {
-            vernonRuntimeProgramInstanceDestroy(handle_);
-            executable_ = std::move(other.executable_);
-            graphOwner_ = std::move(other.graphOwner_);
-            handle_ = std::exchange(other.handle_, nullptr);
-        }
-        return *this;
-    }
-    ~ProgramInstance() { vernonRuntimeProgramInstanceDestroy(handle_); }
-
-    [[nodiscard]] Result<ProgramInvocation, RuntimeError> begin() noexcept {
-        if (!handle_)
-            return Result<ProgramInvocation, RuntimeError>{err(detail::invalidArgument("ProgramInstance.begin"))};
-        VernonProgramInvocation *invocation = nullptr;
-        const VernonRuntimeOperationStatus status =
-            vernonRuntimeProgramInstanceBeginInvocationResult(handle_, &invocation);
-        if (status != VERNON_RUNTIME_OPERATION_OK)
-            return Result<ProgramInvocation, RuntimeError>{err(detail::runtimeError(status, "ProgramInstance.begin"))};
-        return Result<ProgramInvocation, RuntimeError>{ok(ProgramInvocation(invocation, graphOwner_))};
-    }
-
-    [[nodiscard]] Result<VernonProgramBindingTelemetry, RuntimeError> telemetry() const noexcept {
-        if (!handle_)
-            return Result<VernonProgramBindingTelemetry, RuntimeError>{
-                err(detail::invalidArgument("ProgramInstance.telemetry"))};
-        VernonProgramBindingTelemetry result{};
-        result.struct_size = sizeof(result);
-        const VernonStatus status = vernonRuntimeProgramInstanceGetTelemetry(handle_, &result);
-        if (status != VERNON_STATUS_OK)
-            return Result<VernonProgramBindingTelemetry, RuntimeError>{
-                err(detail::runtimeError(status, "ProgramInstance.telemetry"))};
-        return Result<VernonProgramBindingTelemetry, RuntimeError>{ok(result)};
-    }
-
-    VernonProgramInstance *get() const noexcept { return handle_; }
-
-private:
-    ProgramInstance(std::shared_ptr<VernonProgramExecutable> executable,
-                    std::shared_ptr<detail::ProgramGraphState> graphOwner, VernonProgramInstance *handle)
-        : executable_(std::move(executable)), graphOwner_(std::move(graphOwner)), handle_(handle) {}
-
-    std::shared_ptr<VernonProgramExecutable> executable_;
-    std::shared_ptr<detail::ProgramGraphState> graphOwner_;
-    VernonProgramInstance *handle_{};
-};
 
 } // namespace vernon::runtime
 

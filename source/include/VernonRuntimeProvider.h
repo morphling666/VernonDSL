@@ -9,28 +9,15 @@
 extern "C" {
 #endif
 
-enum { VERNON_RUNTIME_PROVIDER_MAX_SHADER_STAGES = 8, VERNON_RUNTIME_PROVIDER_MAX_COLOR_ATTACHMENTS = 8 };
-
-typedef enum VernonRuntimeProviderCapabilityBits {
-    VERNON_RUNTIME_PROVIDER_COMPUTE = 1u << 0,
-    VERNON_RUNTIME_PROVIDER_GRAPHICS = 1u << 1,
-    VERNON_RUNTIME_PROVIDER_NATIVE_INTEROP = 1u << 2
-} VernonRuntimeProviderCapabilityBits;
+enum {
+    VERNON_RUNTIME_PROVIDER_MAX_COLOR_ATTACHMENTS = 8,
+    VERNON_RUNTIME_PROVIDER_MAX_GROUPS = 8,
+    VERNON_RUNTIME_PROVIDER_MAX_VERTEX_BINDINGS = 16
+};
 
 typedef struct VernonRuntimeProviderObject {
     uint64_t value;
 } VernonRuntimeProviderObject;
-
-typedef struct VernonRuntimeProviderDeviceIdentity {
-    uint64_t adapter_id;
-    uint64_t device_id;
-    uint64_t driver_version;
-} VernonRuntimeProviderDeviceIdentity;
-
-typedef enum VernonRuntimeProviderPipelineKind {
-    VERNON_RUNTIME_PROVIDER_COMPUTE_PIPELINE = 0,
-    VERNON_RUNTIME_PROVIDER_GRAPHICS_PIPELINE = 1
-} VernonRuntimeProviderPipelineKind;
 
 typedef enum VernonRuntimeProviderShaderStageBits {
     VERNON_RUNTIME_PROVIDER_STAGE_COMPUTE = 1u << 0,
@@ -44,14 +31,12 @@ typedef enum VernonRuntimeProviderBindingKind {
     VERNON_RUNTIME_PROVIDER_SAMPLED_IMAGE = 2,
     VERNON_RUNTIME_PROVIDER_STORAGE_IMAGE = 3,
     VERNON_RUNTIME_PROVIDER_SAMPLER = 4,
-    VERNON_RUNTIME_PROVIDER_INLINE_VALUE = 5,
-    VERNON_RUNTIME_PROVIDER_VERTEX_BUFFER = 6
+    VERNON_RUNTIME_PROVIDER_INLINE_VALUE = 5
 } VernonRuntimeProviderBindingKind;
 
 typedef enum VernonRuntimeProviderBindingInterface {
     VERNON_RUNTIME_PROVIDER_INTERFACE_RESOURCE = 0,
-    VERNON_RUNTIME_PROVIDER_INTERFACE_UNIFORM = 1,
-    VERNON_RUNTIME_PROVIDER_INTERFACE_VERTEX_INPUT = 2
+    VERNON_RUNTIME_PROVIDER_INTERFACE_UNIFORM = 1
 } VernonRuntimeProviderBindingInterface;
 
 typedef enum VernonRuntimeProviderNumericType {
@@ -64,8 +49,7 @@ typedef enum VernonRuntimeProviderNumericType {
 
 typedef enum VernonRuntimeProviderBindingValueFlags {
     VERNON_RUNTIME_PROVIDER_BINDING_TRANSPOSE = 1u << 0,
-    VERNON_RUNTIME_PROVIDER_BINDING_DEFAULT_RESOURCE = 1u << 1,
-    VERNON_RUNTIME_PROVIDER_BINDING_HOST_STORAGE = 1u << 2
+    VERNON_RUNTIME_PROVIDER_BINDING_DEFAULT_RESOURCE = 1u << 1
 } VernonRuntimeProviderBindingValueFlags;
 
 typedef enum VernonRuntimeProviderLoadOperation {
@@ -78,17 +62,6 @@ typedef enum VernonRuntimeProviderStoreOperation {
     VERNON_RUNTIME_PROVIDER_STORE_PRESERVE = 0,
     VERNON_RUNTIME_PROVIDER_STORE_DISCARD = 1
 } VernonRuntimeProviderStoreOperation;
-
-typedef struct VernonRuntimeProviderShaderDescriptor {
-    uint32_t struct_size;
-    uint32_t stage;
-    VernonStringView format;
-    const void *data;
-    size_t size;
-    VernonStringView entry;
-    VernonStringView artifact_hash;
-    uint32_t reserved[4];
-} VernonRuntimeProviderShaderDescriptor;
 
 typedef struct VernonRuntimeProviderBindingLayoutEntry {
     uint32_t slot;
@@ -105,7 +78,6 @@ typedef struct VernonRuntimeProviderBindingLayoutEntry {
     uint32_t element_count;
     /* OpenGL native-uniform column count; zero for buffered/non-OpenGL bindings. */
     uint32_t vector_count;
-    uint32_t divisor;
     uint32_t element_alignment;
     uint32_t numeric_type;
     VernonTextureDimension image_dimension;
@@ -121,42 +93,18 @@ typedef struct VernonRuntimeProviderVertexAttribute {
     uint32_t relative_offset;
 } VernonRuntimeProviderVertexAttribute;
 
-typedef struct VernonRuntimeProviderPipelineLayoutDescriptor {
-    uint32_t struct_size;
-    const VernonRuntimeProviderBindingLayoutEntry *bindings;
-    size_t binding_count;
-    const VernonRuntimeProviderVertexAttribute *vertex_attributes;
-    size_t vertex_attribute_count;
-    uint32_t push_constant_size;
-    uint32_t reserved[4];
-} VernonRuntimeProviderPipelineLayoutDescriptor;
-
-typedef struct VernonRuntimeProviderPipelineDescriptor {
-    uint32_t struct_size;
-    VernonRuntimeProviderPipelineKind kind;
-    uint32_t required_capabilities;
-    const VernonRuntimeProviderObject *shaders;
-    size_t shader_count;
-    VernonRuntimeProviderObject layout;
-    uint32_t topology;
-    const uint32_t *color_formats;
-    size_t color_format_count;
-    uint32_t depth_stencil_format;
-    uint32_t sample_count;
-    uint32_t workgroup_size[3];
-    const uint32_t *vertex_strides;
-    size_t vertex_stride_count;
-    VernonRasterizationState rasterization;
-    VernonDepthStencilState depth_stencil;
-    const VernonColorBlendState *color_blends;
-    size_t color_blend_count;
-    uint32_t reserved[4];
-} VernonRuntimeProviderPipelineDescriptor;
+/* One vertex buffer binding of a graphics pipeline; the graphics variant gives each binding its stride. */
+typedef struct VernonRuntimeProviderVertexBinding {
+    uint32_t binding;
+    /* 0 advances per vertex; n advances once every n instances. */
+    uint32_t divisor;
+} VernonRuntimeProviderVertexBinding;
 
 typedef struct VernonRuntimeProviderResourceReference {
     uint64_t identity;
     VernonRuntimeProviderObject resource;
     uint64_t offset;
+    /* Byte length of the referenced range, which starts at `offset`. */
     uint64_t size;
 } VernonRuntimeProviderResourceReference;
 
@@ -204,98 +152,35 @@ typedef struct VernonRuntimeProviderImageDescription {
     uint32_t reserved[3];
 } VernonRuntimeProviderImageDescription;
 
-typedef struct VernonRuntimeProviderBindingSetDescriptor {
-    uint32_t struct_size;
-    VernonRuntimeProviderObject layout;
-    const VernonRuntimeProviderBindingValue *values;
-    size_t value_count;
-    uint32_t reserved[4];
-} VernonRuntimeProviderBindingSetDescriptor;
-
-typedef struct VernonRuntimeProviderDispatchDescriptor {
-    uint32_t struct_size;
-    VernonRuntimeProviderObject pipeline;
-    VernonRuntimeProviderObject bindings;
-    uint32_t group_count[3];
-    const void *push_constants;
-    size_t push_constant_size;
-    uint32_t reserved[4];
-} VernonRuntimeProviderDispatchDescriptor;
-
 typedef struct VernonRuntimeProviderColorAttachment {
     uint32_t location;
     VernonRuntimeProviderResourceReference view;
     VernonRuntimeProviderLoadOperation load_operation;
     VernonRuntimeProviderStoreOperation store_operation;
-    float clear_color[4];
+    VernonClearColor clear_color;
 } VernonRuntimeProviderColorAttachment;
 
-typedef struct VernonRuntimeProviderDrawDescriptor {
-    uint32_t struct_size;
-    VernonRuntimeProviderObject pipeline;
-    VernonRuntimeProviderObject bindings;
-    uint32_t vertex_count;
-    uint32_t instance_count;
-    uint32_t first_vertex;
-    uint32_t first_instance;
-    const VernonRuntimeProviderColorAttachment *color_attachments;
-    size_t color_attachment_count;
-    VernonRuntimeProviderResourceReference depth_stencil_view;
+typedef struct VernonRuntimeProviderDepthStencilAttachment {
+    VernonRuntimeProviderResourceReference view;
     VernonRuntimeProviderLoadOperation depth_load_operation;
     VernonRuntimeProviderStoreOperation depth_store_operation;
     float clear_depth;
-    uint32_t viewport[4];
-    uint32_t scissor[4];
-    uint32_t topology;
-    VernonRuntimeProviderResourceReference index_buffer;
-    uint32_t index_count;
-    uint32_t index_type;
     VernonRuntimeProviderLoadOperation stencil_load_operation;
     VernonRuntimeProviderStoreOperation stencil_store_operation;
     uint32_t clear_stencil;
-    uint32_t stencil_reference;
-    uint32_t render_area[4];
-} VernonRuntimeProviderDrawDescriptor;
+} VernonRuntimeProviderDepthStencilAttachment;
 
 /*
- * Preparation callbacks may allocate. encode_dispatch and encode_draw are the
- * invocation hot path and must not parse, perform name lookup, create stable
- * objects, or make unbounded heap allocations.
+ * One indexed draw of a stream, in the layout of VkDrawIndexedIndirectCommand and OpenGL's
+ * DrawElementsIndirectCommand.
  */
-typedef struct VernonRuntimeDeviceProvider {
-    uint32_t struct_size;
-    uint32_t abi_version;
-    void *user_data;
-
-    uint32_t (*get_capabilities)(void *user_data);
-    VernonRuntimeProviderDeviceIdentity (*get_device_identity)(void *user_data);
-
-    VernonStatus (*prepare_shader)(void *user_data, const VernonRuntimeProviderShaderDescriptor *descriptor,
-                                   VernonRuntimeProviderObject *shader);
-    VernonStatus (*prepare_pipeline_layout)(void *user_data,
-                                            const VernonRuntimeProviderPipelineLayoutDescriptor *descriptor,
-                                            VernonRuntimeProviderObject *layout);
-    VernonStatus (*prepare_pipeline)(void *user_data, const VernonRuntimeProviderPipelineDescriptor *descriptor,
-                                     VernonRuntimeProviderObject *pipeline);
-
-    VernonStatus (*retain_resource)(void *user_data, VernonRuntimeProviderResourceReference resource);
-    void (*release_resource)(void *user_data, VernonRuntimeProviderResourceReference resource);
-    VernonStatus (*describe_image)(void *user_data, VernonRuntimeProviderResourceReference view,
-                                   VernonRuntimeProviderImageDescription *description);
-    VernonStatus (*create_binding_set)(void *user_data, const VernonRuntimeProviderBindingSetDescriptor *descriptor,
-                                       VernonRuntimeProviderObject *bindings);
-
-    VernonStatus (*encode_dispatch)(void *user_data, VernonRuntimeProviderObject command_encoder,
-                                    const VernonRuntimeProviderDispatchDescriptor *descriptor);
-    VernonStatus (*encode_draw)(void *user_data, VernonRuntimeProviderObject command_encoder,
-                                const VernonRuntimeProviderDrawDescriptor *descriptor);
-
-    void (*destroy_shader)(void *user_data, VernonRuntimeProviderObject shader);
-    void (*destroy_pipeline_layout)(void *user_data, VernonRuntimeProviderObject layout);
-    void (*destroy_pipeline)(void *user_data, VernonRuntimeProviderObject pipeline);
-    void (*destroy_binding_set)(void *user_data, VernonRuntimeProviderObject bindings);
-    uint32_t reserved[8];
-} VernonRuntimeDeviceProvider;
+typedef struct VernonRuntimeProviderDrawRecord {
+    uint32_t index_count;
+    uint32_t instance_count;
+    uint32_t first_index;
+    int32_t base_vertex;
+    uint32_t first_instance;
+} VernonRuntimeProviderDrawRecord;
 
 #ifdef __cplusplus
 }

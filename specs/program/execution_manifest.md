@@ -50,7 +50,9 @@ and interface plans. Descriptor sets, root parameters, Metal indices, GL
 locations, register numbers, native handles, and native pipeline-state objects
 remain forbidden in Program and portable StageContract/endpoint ABI.
 
-Names are diagnostic labels and never identity. IDs, artifact keys, Parameter
+Names are diagnostic labels and never identity. A Node's `name` is also its
+debug label in GPU captures ([`../runtime/gpu_profiling.md`](../runtime/gpu_profiling.md)
+section 2). IDs, artifact keys, Parameter
 paths, ProgramABI slot IDs and paths, and array position are identity where
 this document says so.
 
@@ -213,7 +215,7 @@ A cooked deployment bundle is exactly:
 ```json
 {
   "compiler_contract_version": 1,
-  "program_version": 1,
+  "program_version": 2,
   "type": "program",
   "id": "example/program",
   "target": {"kind": "vulkan", "options": {}},
@@ -268,11 +270,33 @@ Each key entry is exactly:
 ```
 
 Entries are ordered by unique non-empty `name`. `tag` is one of `bool`, `i32`,
-`u32`, `f32`, or `f64`; `value` must have that exact finite scalar domain.
-An `f32` value is rounded to binary32 before key construction. Floating-point
-negative zero is canonicalized to positive zero.
-Boolean feature selection is represented by a typed `bool` assignment rather
-than a parallel feature-key schema. An empty key is `[]`.
+`u32`, `f32`, `f64`, `type`, or `format`. For a scalar tag, `value` must have that exact
+finite scalar domain; an `f32` value is rounded to binary32 before key
+construction, and floating-point negative zero is canonicalized to positive
+zero. For `type`, `value` is the non-empty canonical type identity of
+[`../language/contract.md`](../language/contract.md) section 6.6, a declared
+type's `<module>:<Class>` or a scalar type's name:
+
+```json
+{"name":"MATERIAL","value":{"tag":"type","value":"engine.materials.hologram:Hologram"}}
+```
+
+Runtime selects a variant by comparing a `type` selector's identity bytewise;
+an empty selector identity is an invalid argument. The C API carries it as
+`VERNON_PROGRAM_SPECIALIZATION_TYPE` with `type_value`, and
+`ProgramVariant::setType` in the C++ wrapper. For `format`, `value` is the
+name of a color texture format, section 6.6.1 of the language contract:
+
+```json
+{"name":"TARGET","value":{"tag":"format","value":"rgba8_srgb"}}
+```
+
+A loader rejects an unknown or non-color format name. The C API carries it as
+`VERNON_PROGRAM_SPECIALIZATION_FORMAT` with `format_value`, and
+`ProgramVariant::setFormat` in the C++ wrapper; a non-color selector is an
+invalid argument. Boolean feature selection is
+represented by a typed `bool` assignment rather than a parallel feature-key
+schema. An empty key is `[]`.
 
 The variant artifact system contains exactly its
 aggregate `runtime_requirements` and `artifacts`. Its StageArtifact keys are
@@ -346,10 +370,14 @@ Every version or capability pair is exactly a two-element uint32 array.
 must agree with target kind. Backend-specific values and feature names are
 defined by the same compiler and Program contract pair; unknown or extra members are
 errors. Requirements are minimum execution requirements, not compilation
-options, and Runtime validates them before loading any code.
+options. Loading checks that they are well formed and that `features` equals
+the features the StageArtifacts' reflection derives; it does not compare them
+with device capabilities. A device that cannot run an artifact fails when its
+HAL device creates the pipeline, where the native compiler or pipeline
+creation rejects it.
 Workgroup size is StageArtifact compute reflection authority and is not
-duplicated in RuntimeRequirements; Runtime compares each reflected size and
-limit directly with device capabilities.
+duplicated in the requirements object; pipeline creation enforces the device's
+workgroup limits.
 
 The cooker derives each StageArtifact requirement object from that artifact's
 modules and reflection. For a variant, it then derives one aggregate from only
@@ -425,8 +453,8 @@ Required members are `tag`, `operation`, `contract_hash`,
 `runtime_requirements`, `modules`, and `reflection`.
 The optional `implementation` member contains the selected target's compiled
 ABI. When present it contains exactly required `target`, `metadata`, and
-`endpoints`, plus `metadata_carrier` exactly when portable compute reflection
-declares one. `target` equals the enclosing ArtifactSystem backend.
+`endpoints`, plus `metadata_carriers` exactly when portable reflection
+declares them. `target` equals the enclosing ArtifactSystem backend.
 `implementation` is target-specific, hash-covered StageArtifact content; it
 does not alter the portable StageContract identified by `contract_hash`.
 `operation` is `compute` or `graphics`. Each CodeModule contains exactly
@@ -469,9 +497,9 @@ Filename suffix is diagnostic only. A text parse, binary parse, link, or
 entry-role mismatch is an artifact validation failure, not permission to try
 another module.
 
-Reflection is exactly `{required_features, endpoints, compute}` or
-`{required_features, endpoints, compute, metadata_carrier}` for compute, and
-`{required_features, endpoints, graphics}` for graphics. Endpoint and operation reflection are
+Reflection is exactly `{required_features, endpoints, <operation>}`, plus
+`metadata_carriers` when any module owns TensorView metadata, where
+`<operation>` is `compute` or `graphics`. Endpoint and operation reflection are
 defined in section 11.1. Reflection describes the complete StageArtifact,
 including all graphics modules; it is not duplicated per module.
 `required_features` is a sorted unique array from the contract pair's closed
@@ -614,6 +642,7 @@ The descriptor is exactly one of:
   "extent": [64, 32, 1],
   "format": "rgba16_float",
   "sample_count": 1,
+  "sample_result_class": "float",
   "mip_levels": 1,
   "array_layers": 1,
   "aspects": ["color"],
@@ -639,17 +668,28 @@ Python launch shape into the descriptor.
 `alignment` is a positive power of two. `memory` and `usage` use enums defined
 in Appendix B.
 
-Image `dimension` is REQUIRED and is `1d`, `2d`, `3d`, or `cube`. Owned image
+Image `dimension` is REQUIRED and is `2d`, `3d`, `cube`, `2d_array`, or
+`cube_array`. Owned image Storage is `2d` or `3d`, because Program values carry
+no layer count; layered images are borrowed. Owned image
 Storage MUST contain `extent` with exactly three positive literal or
 ControlExpr components; it is allocation authority. Borrowed image Storage
 MUST omit `extent`: its concrete extent is taken from the image view bound to
 the current invocation. Zero, negative, null, empty-array, and other
 placeholder image extents are invalid. Canonical owned static shapes are
-`1d = [W,1,1]`, `2d = [W,H,1]`, `cube = [W,H,1]` with `W = H`, and
-`3d = [W,H,D]`.
-Format, sample count, mip levels, array layers, aspects, and usage are exact
-creation or provider requirements. Opaque contract identity is exact; opaque
-storage has no byte range, image subresource, or ValueLayout.
+`2d = [W,H,1]` and `3d = [W,H,D]`.
+Format, sample count, mip levels, aspects, and usage are exact
+creation or provider requirements, except that borrowed sampled-only Storage
+may leave its format `unknown` (Appendix B). `array_layers` is exact for
+owned Storage; for borrowed Storage it is the minimum layer count of the
+bound view (6 for `cube` and `cube_array`, otherwise 1). A borrowed binding
+is checked against the bound view's dimension, so a `2d` view of one array
+layer satisfies `2d`.
+An image Storage whose usage contains `sampled` MUST contain
+`sample_result_class`, which is `float`, `sint`, or `uint`, and every other
+image Storage MUST omit it. It is the class every sampled use reads: `float`
+covers `float` and `unorm` formats. A concrete format MUST provide that class,
+and a borrowed binding's view format MUST provide it. Opaque contract identity
+is exact; opaque storage has no byte range, image subresource, or ValueLayout.
 
 For owned Storage, the descriptor is exact runtime creation authority. The
 runtime creates it at the start of its declared lifetime and MUST NOT replace
@@ -1004,7 +1044,11 @@ may select the same Value or ResourceAccess.
 Value and resource endpoints may carry `source_name`, the stage-local symbol
 identity retained from `vernon.source_name`. It is distinct from the bound
 Program Value name: an internal Value produced by one node may bind an endpoint
-with a different stage-local name in a later node.
+with a different stage-local name in a later node. A params leaf's
+`source_name` and Program Value name are its dotted path, for example
+`material.albedo`, so a name may contain `.`. Derivative and projection paths
+therefore resolve against the longest Value or parameter name that equals the
+path or is a `.`-separated prefix of it; the remainder is the projection.
 
 `transport` is `by_value`, `resource_handle`, or `device_address`; `access` is
 `read`, `write`, or `read_write`. Reflection
@@ -1022,13 +1066,18 @@ Appendix B. Capabilities are a sorted unique array that MUST include
 Device dispatch-count and invocation limits are Runtime capabilities, not
 serialized StageContract fields.
 
-A compute reflection with one or more device TensorView arguments contains
-exactly one entry-owned `metadata_carrier`. It is forbidden on graphics
-reflection and omitted when no TensorView metadata exists. The portable
-carrier contains exactly one non-empty `fields` array. Each field contains:
+`metadata_carriers` maps a module role to that module's portable carrier. It
+contains one entry for every module with one or more TensorView arguments and
+is omitted when no module has any; keys are module roles of the artifact
+(`compute`, or `vertex`/`fragment`). Compute and graphics carriers share one
+record shape and one Runtime path
+([`graphics_storage_reads.md`](graphics_storage_reads.md) section 4). The
+portable carrier contains exactly one non-empty `fields` array. Each field
+contains:
 
 - `ordinal`: its zero-based position in `fields`;
-- `argument`: the reflected compute argument index that owns the field;
+- `argument`: the argument endpoint index, within the carrier's module, that
+  owns the field;
 - `kind`: `offset`, `extent`, or `stride`;
 - `units`: exactly `logical_elements`;
 - `dimension`: required only for `extent` and `stride`.
@@ -1040,9 +1089,10 @@ integer encoding is selected once by the physical profile and is therefore not
 repeated as a field property. Endpoint ABI bindings do not redeclare metadata
 fields or allocate per-field slots.
 
-The selected target implementation contains one matching physical
-`metadata_carrier` with required `profile`, `representation`, `carrier`,
-`encoded_size`, `size`, `alignment`, `members`, and `interface_plan`, plus
+The selected target implementation contains `metadata_carriers` with the same
+module-role keys; each value is the physical carrier with required `profile`,
+`representation`, `carrier`, `encoded_size`, `size`, `alignment`, `members`,
+and `interface_plan`, plus
 one profile-specific native location: shaders use top-level `set` and
 `binding`, CUDA uses top-level `parameter_ordinal`, and CPU uses only
 `interface_plan.frame_offset`. Every
@@ -1053,6 +1103,18 @@ member byte ranges must be ordered, aligned, non-overlapping, and exactly cover
 scalar representation, member order, and canonical layout hash. Runtime
 rejects disagreement and never reconstructs this layout from endpoint order or
 neighboring bindings.
+
+The profile is selected by the backend, not by the operation: CPU uses
+`host_metadata`, CUDA uses `cuda_kernel_metadata_i64`, and every shader
+backend uses `portable_shader_metadata_i32` for compute, vertex, and fragment
+modules alike.
+
+A TensorView endpoint whose buffer layout has `descriptor = true` lists one
+`storage_leaf` binding per storage leaf of its element layout, each with its
+own `resource_slot` carrier. Its implementation endpoint records the native
+location of every leaf in `storage_leaves` as `{binding, byte_offset,
+element_size}`; Runtime checks these against the leaves it derives from the
+element layout and rejects a descriptor endpoint without them.
 
 Graphics reflection contains exactly `topology`, `vertex_inputs`,
 `fragment_outputs`, `linkage`, `attachment_constraints`, `index_formats`, and
@@ -1414,11 +1476,17 @@ outer shape, and ValueLayout when present. Category is `value`,
 `read_write`. Resource slots also contain the matching `storage_id` and
 `storage_descriptor`. `alias_owner` is exactly `value:<id>` for value slots or
 `storage:<id>` for resource slots. Every output-direction slot contains
-`publication`, either `commit_after_success` or `in_place`; input-direction
-slots never contain publication. `in_place` is valid only for a mutable
+`publication`, either `commit_after_success` or `in_place`. An input-direction
+slot contains publication only when it is writable Storage that no output slot
+shares an `alias_owner` with; its write is then the Program's caller-visible
+side effect, and it is `in_place`. `in_place` is valid only for a mutable
 Storage-backed boundary that explicitly exposes a caller-visible side effect.
 It does not promise rollback after submission. Runtime never chooses a mode
-from the concrete host/device resource kind.
+from the concrete host/device resource kind. The compiler emits `in_place`
+for an output whose borrowed Storage is written in the forward graph only by
+`attachment` accesses: render passes write the caller's attachments
+directly, so a failed submission leaves them indeterminate rather than
+unchanged. Every other output is `commit_after_success`.
 
 Each derivative slot has exactly one `derivative_projections` record containing
 `derivative:{slot,path}`, `primal:{slot,path}`, and a canonical `value_path`.
@@ -1426,7 +1494,7 @@ Cotangents project from forward outputs and gradients project from forward
 inputs. Each `!vernon.ad_tape` Value has exactly one ordered `tape_plans`
 record describing its forward producer, backward consumer, required carriers
 `["tape_data","replay_segment"]`, and optional carriers
-`["launch_metadata","replay_status"]`. The record also contains required
+`["replay_status"]`. The record also contains required
 positive `minimum_tape_stride_bytes`, equal to the tape Value field. Runtime
 uses it as the initial per-lane lower bound and may grow it only through the
 checked overflow/replay contract.
@@ -1594,7 +1662,7 @@ result resource transfers only after successful commit.
   "stages": {"fullscreen": {"operation": "graphics", "contract_hash": "0000000000000000000000000000000000000000000000000000000000000000"}},
   "parameters": [],
   "storages": [
-    {"id": 0, "name": "color", "initial_value": 2, "ownership": "owned", "lifetime": "invocation", "mutability": "mutable", "descriptor": {"tag": "image", "dimension": "2d", "extent": [{"control": {"value": 0}}, {"control": {"value": 1}}, 1], "format": "rgba16_float", "sample_count": 1, "mip_levels": 1, "array_layers": 1, "aspects": ["color"], "usage": ["color_attachment", "sampled"]}}
+    {"id": 0, "name": "color", "initial_value": 2, "ownership": "owned", "lifetime": "invocation", "mutability": "mutable", "descriptor": {"tag": "image", "dimension": "2d", "extent": [{"control": {"value": 0}}, {"control": {"value": 1}}, 1], "format": "rgba16_float", "sample_count": 1, "sample_result_class": "float", "mip_levels": 1, "array_layers": 1, "aspects": ["color"], "usage": ["color_attachment", "sampled"]}}
   ],
   "values": [
     {"id": 0, "name": "width", "type": "u32", "shape": [], "origin": {"tag": "argument", "graph": "forward", "slot": 0}, "value_layout": {"scope": "value", "layout_hash": "280f13e115d9ccfbe2a5a33aaafefb004f2ad59b8312a2807f2dfaa7b0966bc6", "byte_size": 4, "alignment": 4, "leaves": [{"path": [], "dtype": "u32", "byte_offset": 0, "scalar_count": 1, "shape": []}]}},
@@ -1629,7 +1697,7 @@ result resource transfers only after successful commit.
     "boundary_slots": [
       {"id": 0, "path": "width", "value": 0, "role": "input", "direction": "input", "category": "value", "access": "read", "logical_type": "u32", "outer_shape": [], "alias_owner": "value:0", "value_layout": {"scope": "value", "layout_hash": "280f13e115d9ccfbe2a5a33aaafefb004f2ad59b8312a2807f2dfaa7b0966bc6", "byte_size": 4, "alignment": 4, "leaves": [{"path": [], "dtype": "u32", "byte_offset": 0, "scalar_count": 1, "shape": []}]}},
       {"id": 1, "path": "height", "value": 1, "role": "input", "direction": "input", "category": "value", "access": "read", "logical_type": "u32", "outer_shape": [], "alias_owner": "value:1", "value_layout": {"scope": "value", "layout_hash": "280f13e115d9ccfbe2a5a33aaafefb004f2ad59b8312a2807f2dfaa7b0966bc6", "byte_size": 4, "alignment": 4, "leaves": [{"path": [], "dtype": "u32", "byte_offset": 0, "scalar_count": 1, "shape": []}]}},
-      {"id": 2, "path": "color", "value": 4, "role": "output", "direction": "output", "category": "texture", "access": "write", "logical_type": "image<rgba16_float>", "outer_shape": [], "alias_owner": "storage:0", "storage_id": 0, "storage_descriptor": {"tag": "image", "dimension": "2d", "extent": [{"control": {"value": 0}}, {"control": {"value": 1}}, 1], "format": "rgba16_float", "sample_count": 1, "mip_levels": 1, "array_layers": 1, "aspects": ["color"], "usage": ["color_attachment", "sampled"]}, "publication": "commit_after_success"}
+      {"id": 2, "path": "color", "value": 4, "role": "output", "direction": "output", "category": "texture", "access": "write", "logical_type": "image<rgba16_float>", "outer_shape": [], "alias_owner": "storage:0", "storage_id": 0, "storage_descriptor": {"tag": "image", "dimension": "2d", "extent": [{"control": {"value": 0}}, {"control": {"value": 1}}, 1], "format": "rgba16_float", "sample_count": 1, "sample_result_class": "float", "mip_levels": 1, "array_layers": 1, "aspects": ["color"], "usage": ["color_attachment", "sampled"]}, "publication": "commit_after_success"}
     ],
     "derivative_projections": [],
     "tape_plans": []
@@ -1696,31 +1764,33 @@ serialized.
 
 ### 15.1 Runtime composition of cooked Programs
 
-`ProgramGraph` is an in-memory pre-resolution linker. It is not serialized as
-another manifest type. Each child is one loaded, validated Program variant and
-its ArtifactSystem. All children must belong to the same Runtime context,
-target, and selected specialization key.
+`ProgramGraph` is an in-memory composition of cooked Programs. It is not
+serialized as another manifest type. Each child is one loaded, validated
+Program variant and its ArtifactSystem, resolved once as its own executable.
+All children must belong to the same Runtime context and target; each selects
+its own specialization key.
 
-Linking produces one ordinary `Program` and `ArtifactSystem`:
+Composition produces only the composite ABI; the children's fragments link
+into its schedule
+([`../runtime/architecture_v2.md`](../runtime/architecture_v2.md) section
+16.2):
 
-- child Stage, Parameter, Storage, Value, Node, graph-control, Blob, and
-  artifact identities are namespaced and deterministically remapped;
 - child boundary names remain local to an opaque Program-node identity;
 - graph Value handles retain one child output and connect it to one or more
-  compatible child inputs; linking replaces those boundaries with one
-  composite Value;
+  compatible child inputs; connected boundaries share one composite Value;
 - graph Storage handles retain an explicit ordered list of compatible child
-  output boundaries; linking forms one physical Storage alias domain while
-  preserving every logical Value version and never invents a dataflow edge;
-- the final boundary of every graph Storage remains externally bindable even
+  output boundaries, which share one composite Storage while every logical
+  Value version stays its child's; composition never invents a dataflow edge;
+- the final boundary of every graph Storage remains a composite boundary even
   when its Value also feeds a graph Value connection;
-- unconnected child boundaries remain externally bindable through node-local
-  tokens; explicit exports additionally assign graph-level names;
+- unconnected child boundaries remain composite boundaries named
+  `node/<id>/<path>`; explicit exports assign graph-level names, and only
+  exported boundaries are bindable;
 - intermediate child publications are removed, while exported publication is
-  derived and validated for the composite boundary;
-- only child forward graphs and their required tape carriers enter the linked
-  Program; backward graphs, residual contracts, derivative projections, and
-  derivative boundaries remain node-local;
+  derived for the composite boundary;
+- only child forward graphs link into the composite schedule; backward graphs,
+  residual contracts, derivative projections, and derivative boundaries remain
+  node-local;
 - artifact bytes and Stage contracts are reused without source or Stage
   recompilation.
 
@@ -1728,19 +1798,16 @@ Names are diagnostic and reflection data, not connection identity. Public
 construction APIs resolve a child name to a stable node-local token before
 finalization; duplicate names in different children are valid.
 
-The linker must reject incompatible logical types, Storage descriptors,
-ownership/lifetime, mutability, access, publication, target, specialization key,
-artifact identity, or graph directions. It must also reject unresolved
+Composition rejects incompatible logical types, shapes, layouts, Storage
+descriptors, ownership/lifetime, mutability, access, publication, target, or a
+child without a forward graph. It also rejects unresolved
 connected destinations exported as external boundaries, intermediate Storage
 versions exported as final outputs, and non-linear Storage-version chains. It
 never guesses a connection from equal names or equal runtime resource handles.
 
-The linked forward Program enters the ordinary Resolve algorithm below.
-Differentiated children also resolve immutable node-local backward plans from
-their already loaded artifacts. This does not submit a child executable or
-create a nested publication transaction during graph forward. One globally
-resolved forward schedule remains the only primal execution path; node-local
-plans are used only by explicitly retrieved pullbacks.
+Each child enters the ordinary Resolve algorithm below on its own. Graph
+forward submits no child executable separately: one linked forward schedule
+of the children's fragments is the only primal execution path.
 
 ## 16. Resolve
 
@@ -1776,45 +1843,32 @@ backend work.
 
 ## 17. Runtime
 
-Instance creation binds every parameter and creates owned instance Storage.
-Invocation entry binds arguments, creates owned invocation Storage, restores
-captured forward Values when applicable, evaluates control values, checks
-borrowed providers, and checks entry constraints before
-submitting work.
+Runtime runs a resolved Program as a linked schedule
+([`../runtime/architecture_v2.md`](../runtime/architecture_v2.md) section 4).
+Linking creates the Program's owned Storage. A call writes its argument
+record, checks its arguments, evaluates control values and checks entry
+constraints before it submits work.
 
 Before instance creation, Runtime loads or performs the target-defined JIT for
 each authenticated CodeModule and resolves every declared entry point. A load,
 JIT, link, reflection, or entry-point failure rejects the resolved Program;
 Runtime does not try another format, module, symbol, artifact, or target.
 
-Runtime executes nodes in any schedule equivalent to the canonical DAG.
-L7 follows the resolved transfer, barrier, and synchronization plan. It MUST
-NOT rescan carriers or Storage aliases to derive new physical policy, and MUST
-NOT insert an unplanned device-to-host read while materializing a later Node.
+Runtime executes nodes in any schedule equivalent to the canonical DAG. The
+linked schedule fixes transfers, barriers and synchronization when it is
+linked; a call MUST NOT rescan carriers or Storage aliases to derive new
+physical policy, and MUST NOT insert an unplanned device-to-host read.
 
-Every `commit_after_success` change is transactional. Outputs, state updates,
-and transferred ownership become visible only after every submitted operation
-completes successfully and all postconditions pass. Failure:
+Outputs are written in place, without transactions
+([`../runtime/architecture_v2.md`](../runtime/architecture_v2.md) section
+10): a call writes every output boundary, `commit_after_success` or
+`in_place`, directly into its argument or its owned Storage, and returns
+after submission. A call that fails its checks submits nothing and writes
+nothing. A failure the submission reports poisons every buffer the call
+writes; host access and later calls that read such a buffer fail until the
+host overwrites it. Nothing is rolled back.
 
-- publishes no output;
-- performs no ownership transfer;
-- preserves prior committed instance state;
-- invalidates uncommitted owned invocation resources;
-- retires submitted backend work before releasing referenced resources;
-- emits one stable diagnostic.
-
-A `commit_after_success` write to borrowed caller-visible Storage is
-transactional too. Runtime MUST execute it against a private shadow or retain
-sufficient original contents to restore the exact provider bytes/subresources
-before reporting failure. An explicitly declared `in_place` boundary may
-mutate the borrowed resource directly and does not promise rollback after
-submission; Runtime must never infer that mode from the resource being an RHI
-object. If backend failure makes committed instance Storage or ownership state
-unsafe, the Program instance enters terminal-failed state; every later
-instance bind, invocation, or pullback fails without backend execution.
-
-A borrowed output is valid only for its declared provider lifetime. A
-transferred owned output is removed from Program ownership at commit.
+A borrowed output is valid only for its declared provider lifetime.
 
 ## 18. Diagnostics
 
@@ -2131,14 +2185,11 @@ Array source annotations never introduce alternate Program type spellings;
 ranked Values serialize as `tensor`.
 Aggregate field order is semantic, field names are unique NFC identifiers,
 and nesting is recursive. Tensor/type dimensions MUST equal Value shape
-dimensions after symbol substitution. Resource formats are
-`r8_unorm`, `r8_snorm`, `r16_float`, `r32_float`, `r32_uint`, `r32_sint`,
-`rg8_unorm`, `rg16_float`, `rg32_float`, `rgba8_unorm`, `rgba8_srgb`,
-`bgra8_unorm`, `bgra8_srgb`, `rgba16_float`, `rgba32_float`,
-`depth16_unorm`, `depth24_plus`, `depth24_plus_stencil8`,
-`depth32_float`, `depth32_float_stencil8`, or `unknown`. `unknown` is allowed
-only for sampled image logical types; Storage descriptors always use concrete
-formats.
+dimensions after symbol substitution. Resource formats are the names in
+`source/include/VernonFormats.def` (listed in
+[`runtime/image_resources.md`](../runtime/image_resources.md)) or `unknown`. `unknown` is
+allowed only for sampled image logical types and the borrowed Storage they
+bind, whose `sample_result_class` then constrains the bound view's format.
 
 Buffer memory is `host`, `device`, or `shared`. Buffer usage members are
 `uniform`, `storage`, `vertex`, `index`, or `stage_binding`. Image usage
@@ -2164,8 +2215,9 @@ Hashes must be real lowercase digests; zeros above are structural
 placeholders. Buffer `view_rank` is uint32, and image fields use Storage
 descriptor vocabulary. Endpoint constraints may be less specific only by
 using image format `"any"` or sample count `0`; Storage remains the concrete
-resource authority. An image layout for role `sampled` additionally permits
-optional
+resource authority. An image layout for role `sampled` additionally requires
+the `sample_result_class` of its Storage, which every other role omits, and
+permits optional
 `sampler_endpoint:{"module":"fragment","interface":"argument","index":0}`;
 it is forbidden
 for every other role.
@@ -2206,7 +2258,7 @@ and alignment is a power of two. Endpoint transport constrains its primary
 constant region; `resource_handle` uses a resource slot; `device_address` uses
 a device-address slot or value slot. TensorView endpoint ABI lists only genuine
 value or storage-leaf carriers. Offset, extent, and stride are owned by the
-entry `metadata_carrier` semantic sequence and do not allocate per-field
+module's `metadata_carriers` semantic sequence and do not allocate per-field
 endpoint slots.
 `sampler_endpoint` is required when image and sampler are one logical combined
 binding.
@@ -2224,10 +2276,16 @@ physical ABI:
 - `endpoints` maps each compiled module interface/index to its portable
   endpoint and may include target locations such as descriptor set/binding,
   packed-frame offset, value transport, element layout, or sampled-image
-  bindings;
-- `metadata_carrier`, when required, maps the semantic metadata ordinals
-  bijectively to one physical aggregate and records its profile, layout,
-  interface plan, and target location.
+  bindings, and the `access` the compiled module declares for a resource. That
+  access may be wider than the endpoint `access`, which is the logical access
+  a node binding must match: a `read_write` TensorView may carry a logical
+  read, and a tape carrier's declared access is unrelated to the tape Value's.
+  Native binding layouts (for example D3D12 SRV versus UAV, Vulkan and Metal
+  write hazards) follow the declared access; an absent `access` equals the
+  endpoint `access`;
+- `metadata_carriers`, when required, maps each module's semantic metadata
+  ordinals bijectively to one physical aggregate and records its profile,
+  layout, interface plan, and target location.
 
 CPU, CUDA, and shader targets may select different physical carrier layouts.
 Runtime validates this hash-covered target implementation and materializes it

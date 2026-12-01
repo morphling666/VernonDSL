@@ -2,13 +2,19 @@ from __future__ import annotations
 
 import builtins
 import math
-from collections.abc import Mapping
-from dataclasses import dataclass
-from typing import Any, Self, TypeAlias
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from enum import Enum
+from pathlib import Path
+from typing import Any, NoReturn, Self, TypeAlias
 
 import numpy as np
 
 from ._dtypes import NUMPY_DTYPE_BY_SCALAR
+from ._markers import declaration_source, is_params, is_struct_class
+from ._texture_format import TextureFormat
+from .language.slicing import runtime_key
+from .source_identity import module_identity
 
 
 def _host_dtype(values: tuple[Any, ...]) -> np.dtype[Any]:
@@ -125,7 +131,29 @@ class Tensor(np.ndarray[Any, Any]):
         return result
 
     def __getitem__(self, index: Any) -> Any:
-        return super().__getitem__(index)
+        return super().__getitem__(runtime_key(index, self.shape, clamp=True))
+
+    @property
+    def at(self) -> _TensorAt:
+        """The functional update, as in JAX: `v.at[i].set(x)` is a new Tensor with element `i` replaced, and
+        `v.at[1:3, :].set(b)` one with a block replaced."""
+
+        return _TensorAt(self)
+
+    def _updated(self, index: Any, value: Any, combine: Any) -> Self:
+        result = np.array(self)
+        key = runtime_key(index, result.shape, clamp=True)
+        result[key] = combine(result[key], value)
+        return self._result(result)
+
+    def __repr__(self) -> str:
+        def components(array: np.ndarray[Any, Any]) -> str:
+            if array.ndim == 0:
+                return str(array[()])
+            return "[" + ", ".join(components(row) for row in array) + "]"
+
+        kind = next(cls for cls in type(self).__mro__ if cls.__module__ == __name__)
+        return f"{kind.__name__}({components(np.asarray(self))})"
 
     def __add__(self, other: Any) -> Any:
         return self._result(np.asarray(self) + other)
@@ -150,6 +178,36 @@ class Tensor(np.ndarray[Any, Any]):
 
     def __neg__(self) -> Any:
         return self._result(-np.asarray(self))
+
+    # A Tensor is a value: `t += x` rebinds `t` (and `s[1:3] += x` writes the sum back) instead of mutating.
+    __iadd__ = __add__
+    __isub__ = __sub__
+    __imul__ = __mul__
+    __itruediv__ = __truediv__
+
+
+class _TensorAt:
+    __slots__ = ("_tensor",)
+
+    def __init__(self, tensor: Tensor) -> None:
+        self._tensor = tensor
+
+    def __getitem__(self, index: Any) -> _TensorUpdate:
+        return _TensorUpdate(self._tensor, index)
+
+
+class _TensorUpdate:
+    __slots__ = ("_index", "_tensor")
+
+    def __init__(self, tensor: Tensor, index: Any) -> None:
+        self._tensor = tensor
+        self._index = index
+
+    def set(self, value: Any) -> Any:
+        return self._tensor._updated(self._index, value, lambda _, new: new)
+
+    def add(self, value: Any) -> Any:
+        return self._tensor._updated(self._index, value, lambda old, new: old + new)
 
 
 class Vector(Tensor):
@@ -224,7 +282,8 @@ class _Scalar(type):
         super().__init__(class_name, bases, resolved_namespace)
 
     def __call__(cls, value: Any) -> Any:
-        return NUMPY_DTYPE_BY_SCALAR[cls.name].type(value)
+        dtype = NUMPY_DTYPE_BY_SCALAR.get(cls.name)
+        return (dtype.type if dtype is not None else cls.__mro__[1])(value)
 
 
 class bool(np.bool_, metaclass=_Scalar):
@@ -251,54 +310,138 @@ class f64(np.float64, metaclass=_Scalar):
     name = "f64"
 
 
+class i64(np.int64, metaclass=_Scalar):
+    """A Host-only 64-bit signed integer."""
+
+    name = "i64"
+
+
+class u64(np.uint64, metaclass=_Scalar):
+    """A Host-only 64-bit unsigned integer, the representation of engine ids and handles."""
+
+    name = "u64"
+
+
 Sampler = TypeExpr("Sampler")
+"""A UTF-8 string literal a Host function passes to an extern, borrowed for the call."""
+
+
+class _TypeKind:
+    """The kind of a specialization whose value is a `@struct` class, a `@params` class, or a scalar type."""
+
+    name = "type"
+
+    def __repr__(self) -> str:
+        return "vernon_dsl.type"
+
+
+type_kind = _TypeKind()
+
+
+class _FormatKind:
+    """The kind of a specialization whose value is a texture format; it selects a pipeline's color target format."""
+
+    name = "format"
+
+    def __repr__(self) -> str:
+        return "vernon_dsl.format"
+
+
+format_kind = _FormatKind()
 
 
 @dataclass(frozen=True)
 class Specialization:
     name: str
-    type: _Scalar
+    type: _Scalar | _TypeKind | _FormatKind
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name:
             raise ValueError("specialization name must be a non-empty string")
-        if self.type not in {bool, i32, u32, f32, f64}:
-            raise TypeError("specialization type must be bool, i32, u32, f32, or f64")
+        if self.type not in {bool, i32, u32, f32, f64, type_kind, format_kind}:
+            raise TypeError("specialization type must be bool, i32, u32, f32, f64, vd.type, or vd.format")
 
-    def __bool__(self) -> builtins.bool:
-        raise TypeError("Vernon specializations are compile-time-only values")
+    def _compile_time_only(self, *_: object) -> NoReturn:
+        raise TypeError(
+            "Vernon specializations are compile-time-only values; a module that uses them in annotation "
+            "expressions such as When[MODE > 1, T] needs `from __future__ import annotations`"
+        )
+
+    # `==` stays the dataclass identity comparison because specializations are mapping keys.
+    __bool__ = __lt__ = __le__ = __gt__ = __ge__ = _compile_time_only
+    __add__ = __radd__ = __sub__ = __rsub__ = __mul__ = __rmul__ = _compile_time_only
+    __floordiv__ = __rfloordiv__ = __mod__ = __rmod__ = __neg__ = __pos__ = _compile_time_only
 
 
 Feature = Specialization
-SpecializationScalar: TypeAlias = builtins.bool | int | float
+SpecializationValue: TypeAlias = builtins.bool | int | float | str
 
 
 @dataclass(frozen=True, order=True)
 class SpecializationAssignment:
+    """One canonical key entry. A `type` assignment's `value` is the canonical type identity.
+
+    `type_value` is the host class or scalar type the identity names. It is absent when the assignment was read
+    statically, and it never takes part in comparison: the identity alone decides which variant a key selects.
+
+    `type_source` is the file that declares a type value. An identity names its module relative to that file's own
+    project root, which need not be the root of the program it specializes, so the module graph resolves the
+    identity through this file when it is known.
+    """
+
     name: str
     type: str
-    value: SpecializationScalar
+    value: SpecializationValue
+    type_value: Any = field(default=None, compare=False, repr=False)
+    type_source: Path | None = field(default=None, compare=False, repr=False)
 
     @property
     def manifest(self) -> dict[str, object]:
         return {"name": self.name, "value": {"tag": self.type, "value": self.value}}
+
+    @property
+    def host_value(self) -> object:
+        """The value annotations see: the class or scalar type for a `type` assignment, otherwise the scalar."""
+
+        return self.type_value if self.type == "type" else self.value
 
 
 def specialization_key_data(key: tuple[SpecializationAssignment, ...]) -> list[dict[str, object]]:
     return [assignment.manifest for assignment in key]
 
 
+def source_key(key: tuple[SpecializationAssignment, ...]) -> tuple[SpecializationAssignment, ...]:
+    """The part of a key the source module graph binds; `format` assignments select pipeline state only."""
+
+    return tuple(assignment for assignment in key if assignment.type != "format")
+
+
 def enabled_features(key: tuple[SpecializationAssignment, ...]) -> tuple[str, ...]:
     return tuple(assignment.name for assignment in key if assignment.type == "bool" and assignment.value is True)
 
 
-def specialization_constants(
-    key: tuple[SpecializationAssignment, ...],
-) -> tuple[tuple[str, int | float | builtins.bool], ...]:
-    return tuple((assignment.name, assignment.value) for assignment in key if assignment.type != "bool")
+def check_type_identity_sources(keys: Iterable[tuple[SpecializationAssignment, ...]]) -> None:
+    """Rejects one type identity naming classes from two files among a Program's variant keys.
+
+    Identities are relative to each type's own project root, so two projects with the same module path collide.
+    Variant keys are scoped to one Program, so only collisions within its keys can select the wrong variant.
+    """
+
+    sources: dict[str, Path] = {}
+    for key in keys:
+        for assignment in key:
+            if assignment.type != "type" or assignment.type_source is None:
+                continue
+            source = assignment.type_source.resolve()
+            known = sources.setdefault(str(assignment.value), source)
+            if known != source:
+                raise ValueError(
+                    f"types declared in {known.as_posix()} and {source.as_posix()} share the identity "
+                    f"'{assignment.value}'; give their modules distinct project module paths"
+                )
 
 
-def specialization(name: str, type: _Scalar) -> Specialization:
+def specialization(name: str, type: _Scalar | _TypeKind | _FormatKind) -> Specialization:
     return Specialization(name, type)
 
 
@@ -306,7 +449,36 @@ def feature(name: str) -> Feature:
     return Specialization(name, bool)
 
 
+def type_identity(value: object) -> str:
+    """The canonical identity of a type specialization value.
+
+    A declared type is `<module>:<Class>`, its defining module named relative to the nearest `pyproject.toml` the
+    way the source module graph names it, so the identity does not depend on the checkout location.
+    """
+
+    if isinstance(value, _Scalar):
+        return value.name
+    if not is_struct_class(value) and not is_params(value):
+        raise TypeError(f"type specialization requires a declared type or scalar type, not {value!r}")
+    assert isinstance(value, builtins.type)
+    source = declaration_source(value)
+    module = module_identity(source) if source is not None else None
+    if module is None or value.__qualname__ != value.__name__:
+        raise TypeError(
+            f"type value has no portable identity: '{value.__qualname__}' must be a module-level class of a regular "
+            "package or in a source file under a project root (the nearest directory containing pyproject.toml)"
+        )
+    return f"{module}:{value.__name__}"
+
+
 def specialization_assignment(parameter: Specialization, value: object) -> SpecializationAssignment:
+    if parameter.type is type_kind:
+        source = declaration_source(value) if is_struct_class(value) or is_params(value) else None
+        return SpecializationAssignment(parameter.name, "type", type_identity(value), value, source)
+    if parameter.type is format_kind:
+        if not isinstance(value, TextureFormat) or "color" not in value.aspects:
+            raise TypeError(f"specialization {parameter.name!r} requires a color texture format")
+        return SpecializationAssignment(parameter.name, "format", value.name)
     if parameter.type is bool:
         if type(value) is not builtins.bool:
             raise TypeError(f"specialization {parameter.name!r} requires a bool value")
@@ -342,7 +514,7 @@ def specialization_key(
 ) -> tuple[SpecializationAssignment, ...]:
     values = {} if supplied is None else supplied
     if not isinstance(values, Mapping) or any(not isinstance(parameter, Specialization) for parameter in values):
-        raise TypeError("specializations must map vd.specialization(...) values to scalar values")
+        raise TypeError("specializations must map vd.specialization(...) declarations to values")
     assignments = tuple(sorted(specialization_assignment(parameter, value) for parameter, value in values.items()))
     if len({assignment.name for assignment in assignments}) != len(assignments):
         raise ValueError("specializations contain duplicate names")
@@ -368,14 +540,29 @@ def builtin(name: str) -> Annotation:
 
 
 def uniform(set: int | None = None, binding: int | None = None) -> Annotation:
-    if (set is None) != (binding is None):
-        raise ValueError("uniform set and binding must be provided together")
-    return _annotation("uniform", *((set, binding) if set is not None else ()))
+    return _annotation("uniform", -1 if set is None else set, -1 if binding is None else binding)
 
 
-def varying() -> Annotation:
-    return _annotation("varying")
+class Interpolation(Enum):
+    """How a varying is interpolated across a primitive; values are the manifest spellings."""
+
+    PERSPECTIVE = "smooth"
+    LINEAR = "noperspective"
+    FLAT = "flat"
 
 
-def resource(set: int, binding: int) -> Annotation:
-    return _annotation("resource", set, binding)
+def varying(interpolation: Interpolation | None = None) -> Annotation:
+    """Mark a fragment input or vertex output field as a varying.
+
+    Without `interpolation`, integer varyings are flat and all others perspective-correct.
+    """
+
+    if interpolation is None:
+        return _annotation("varying")
+    if not isinstance(interpolation, Interpolation):
+        raise TypeError("varying interpolation must be a vd.Interpolation")
+    return _annotation("varying", interpolation.value)
+
+
+def resource(set: int | None = None, binding: int | None = None) -> Annotation:
+    return _annotation("resource", -1 if set is None else set, -1 if binding is None else binding)

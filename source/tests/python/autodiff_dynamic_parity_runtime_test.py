@@ -143,21 +143,8 @@ def main() -> None:
     direct_scatter = run_scatter(False)
     cooked_scatter = run_scatter(True)
     np.testing.assert_array_equal(cooked_scatter, direct_scatter)
-    epsilon = 1.0e-3
-    base = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
-
-    def scatter_reference(values: np.ndarray) -> float:
-        logical = values[[1, 3]]
-        return float(logical[0] * logical[0] + logical[1])
-
-    finite_scatter = np.zeros(4, dtype=np.float32)
-    for index in (1, 3):
-        positive = base.copy()
-        negative = base.copy()
-        positive[index] += epsilon
-        negative[index] -= epsilon
-        finite_scatter[index] = (scatter_reference(positive) - scatter_reference(negative)) / (2.0 * epsilon)
-    np.testing.assert_allclose(cooked_scatter, finite_scatter, rtol=2.0e-3, atol=2.0e-3)
+    # The loss reads the strided view [owner[1], owner[3]] = [2, 4] as view[0] ** 2 + view[1].
+    np.testing.assert_array_equal(cooked_scatter, np.array([0.0, 4.0, 0.0, 1.0], dtype=np.float32))
 
     def run_gather(cooked: bool) -> np.ndarray:
         values = vd.storage.from_numpy(np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32))
@@ -182,14 +169,7 @@ def main() -> None:
     direct_gather = run_gather(False)
     cooked_gather = run_gather(True)
     np.testing.assert_array_equal(cooked_gather, direct_gather)
-    finite_gather = np.empty(4, dtype=np.float32)
-    for index in range(4):
-        positive = base.copy()
-        negative = base.copy()
-        positive[index] += epsilon
-        negative[index] -= epsilon
-        finite_gather[index] = (np.dot(positive, positive) - np.dot(negative, negative)) / (2.0 * epsilon)
-    np.testing.assert_allclose(cooked_gather, finite_gather, rtol=2.0e-3, atol=2.0e-3)
+    np.testing.assert_array_equal(cooked_gather, np.array([2.0, 4.0, 6.0, 8.0], dtype=np.float32))
 
     empty = vd.storage.zeros(dtype=vd.f32, shape=(0,))
     direct_output = vd.storage.zeros(dtype=vd.f32, shape=(1,))
@@ -275,11 +255,7 @@ def main() -> None:
                 loss,
                 grid=(2, 1, 1),
             )
-        cotangent = (
-            np.array([1.0, 3.0], dtype=np.float32)
-            if cooked
-            else np.array([[[[1.0, 0.0], [0.0, 3.0]]]], dtype=np.float32)
-        )
+        cotangent = np.array([1.0, 3.0], dtype=np.float32)
         first = pullback(cotangent)
         second = pullback(cotangent)
         if first["left"] is not first["right"] or second["left"] is not second["right"]:

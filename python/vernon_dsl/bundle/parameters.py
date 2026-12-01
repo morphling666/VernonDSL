@@ -38,18 +38,13 @@ def _physical_value_profile(target: object, transport: object) -> tuple[str, str
         raise ProgramCompileError("packed value argument is missing its reflected transport")
     if transport == "storage_buffer":
         return "vulkan_std430_storage_buffer", transport
-    if target == "vulkan":
-        if transport == "uniform_buffer":
-            return "vulkan_std140_uniform_buffer", transport
-        if transport == "push_constant":
+    if target in {"vulkan", "directx", "opengl", "opengles"} and transport == "uniform_buffer":
+        return "vulkan_std140_uniform_buffer", transport
+    if transport == "push_constant":
+        if target in {"vulkan", "directx"}:
             return "vulkan_push_constant", transport
-    if target in {"opengl", "opengles"}:
-        if transport == "uniform_buffer":
-            return "vulkan_std140_uniform_buffer", transport
-        if transport == "push_constant":
+        if target in {"opengl", "opengles"}:
             return "opengl_native_uniform", "native_uniform"
-    if target == "directx" and transport in {"uniform_buffer", "push_constant"}:
-        return "directx_constant_buffer", transport
     raise ProgramCompileError(f"unsupported physical value transport {transport!r} for target {target!r}")
 
 
@@ -120,7 +115,6 @@ def reflected_parameters(
                 "binding_role": row.get("binding_role"),
                 "autodiff_role": row.get("vernon.autodiff_role"),
                 "autodiff_source": row.get("vernon.autodiff_source"),
-                "autodiff_carrier": row.get("vernon.autodiff_carrier"),
                 "sample_result_class": row.get("sample_result_class"),
                 "exact_storage_format": row.get("exact_storage_format"),
             }
@@ -191,7 +185,7 @@ def reflected_parameters(
             )
             if descriptor_required and ("vernon.set" not in use or "vernon.binding" not in use):
                 raise ProgramCompileError(f"{stage} descriptor-backed argument is missing reflected set/binding")
-            if row.get("kind") == "sampler" and not use.get("sampled_image_bindings"):
+            if internal_source is not None and row.get("kind") == "sampler" and not use.get("sampled_image_bindings"):
                 raise ProgramCompileError(f"{stage} sampler argument has no reflected sampled image binding")
             backend_name = _backend_name(name)
             if interface_name == "uniform":
@@ -298,7 +292,6 @@ def merge_parameter_uses(name: str, uses: Sequence[Mapping[str, Any]]) -> dict[s
             "element_layout",
             "autodiff_role",
             "autodiff_source",
-            "autodiff_carrier",
         ):
             use.pop(key, None)
     return {key: value for key, value in parameter.items() if value is not None}

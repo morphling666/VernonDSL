@@ -4,7 +4,7 @@ import ast
 import hashlib
 import itertools
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..ad import ProgramTransformSpec
 from ..bundle import canonical_json
@@ -14,7 +14,12 @@ from .autodiff_types import (
     AccumulationPlan,
     LaunchPlan,
 )
+from .locations import without_locations
 from .model import ConcreteType, TypedFunctionInstance
+from .parameter_paths import split_parameter_path
+
+if TYPE_CHECKING:
+    from .request import FrontendEntry
 
 
 @dataclass(frozen=True)
@@ -32,10 +37,6 @@ class DerivativeGroup:
     role: str
     declared_path: str
     leaf_paths: tuple[str, ...]
-
-    @property
-    def parameter_root(self) -> str:
-        return self.declared_path.split(".", 1)[0]
 
 
 def derivative_groups_from_paths(
@@ -124,7 +125,7 @@ class AutodiffProfilePlan:
 def _gradient_type(value_type: ConcreteType) -> ConcreteType:
     if value_type.kind == "scalar":
         if not value_type.is_float:
-            raise ValueError(f"{value_type.mlir} is not differentiable")
+            raise ValueError(f"{value_type.spelling} is not differentiable")
         return ConcreteType("scalar", "f64" if value_type.name == "f64" else "f32")
     if value_type.kind == "tensor":
         element = value_type.arguments[0]
@@ -138,7 +139,7 @@ def _gradient_type(value_type: ConcreteType) -> ConcreteType:
         if any(not isinstance(extent, int) or extent <= 0 for extent in shape):
             raise ValueError("initial TensorView gradients require a positive static shape")
         return ConcreteType("tensor", "Tensor", (_gradient_type(element), *shape))
-    raise ValueError(f"{value_type.mlir} is not one differentiable ABI leaf")
+    raise ValueError(f"{value_type.spelling} is not one differentiable ABI leaf")
 
 
 def _structured_derivative_type(value_type: ConcreteType, access: str) -> ConcreteType:
@@ -234,15 +235,15 @@ def _resolve_path(
     parameters: dict[str, ConcreteType],
     structs: dict[str, tuple[tuple[str, ConcreteType], ...]],
 ) -> ConcreteType:
-    components = path.split(".")
-    value_type = parameters[components[0]]
+    root, projection = split_parameter_path(path, parameters)
+    value_type = parameters[root]
     view_arguments = value_type.arguments[1:] if value_type.kind == "tensor_view" else None
-    if view_arguments is not None and len(components) > 1:
+    if view_arguments is not None and projection:
         element = value_type.arguments[0]
         if not isinstance(element, ConcreteType):
             raise ValueError(f"unresolved TensorView path {path!r}")
         value_type = element
-    for component in components[1:]:
+    for component in projection:
         if value_type.kind == "struct":
             value_type = dict(structs[value_type.name])[component]
         elif value_type.kind == "tuple":
@@ -252,9 +253,20 @@ def _resolve_path(
             value_type = nested
         else:
             raise ValueError(f"path {path!r} does not resolve to an aggregate Value")
-    if view_arguments is not None and len(components) > 1:
+    if view_arguments is not None and projection:
         value_type = ConcreteType("tensor_view", "TensorView", (value_type, *view_arguments))
     return value_type
+
+
+def tensor_view_access_evidence(
+    entry: TypedFunctionInstance,
+) -> tuple[tuple[str, tuple[AccessPatternEvidence, ...], tuple[int, ...]], ...]:
+    """Each TensorView parameter's access evidence and the invocation axes that index it."""
+    return tuple(
+        (parameter.name, *_tensor_view_evidence(entry, parameter.name))
+        for parameter in entry.parameters
+        if parameter.type.kind == "tensor_view"
+    )
 
 
 def _tensor_view_evidence(
@@ -331,7 +343,7 @@ def _tensor_view_evidence(
 
 def build_structured_profile_plan(
     transform: ProgramTransformSpec,
-    entry: TypedFunctionInstance,
+    entry: FrontendEntry,
     structs: dict[str, tuple[tuple[str, ConcreteType], ...]],
     primal_mlir: str,
     tape_bytes: int,
@@ -342,6 +354,7 @@ def build_structured_profile_plan(
     selected_policy: str,
     whole_dispatch_retention_permitted: bool,
     workgroup_size: tuple[int, int, int],
+    overwritten_arguments: frozenset[str],
 ) -> AutodiffProfilePlan:
     """Build profile metadata without constructing the legacy AD program graph."""
     parameters = {parameter.name: parameter.type for parameter in entry.parameters}
@@ -357,8 +370,14 @@ def build_structured_profile_plan(
         for path in transform.output_cotangents
     )
     cotangents = tuple(
-        AutodiffBinding(leaf_path, _structured_derivative_type(leaf_type, "read").mlir, "cotangent")
-        for _, leaves in cotangent_leaves
+        AutodiffBinding(
+            leaf_path,
+            _structured_derivative_type(
+                leaf_type, "read_write" if path.split(".")[0] in overwritten_arguments else "read"
+            ).mlir,
+            "cotangent",
+        )
+        for path, leaves in cotangent_leaves
         for leaf_path, leaf_type in leaves
     )
     gradient_leaves = tuple(
@@ -403,13 +422,16 @@ def build_structured_profile_plan(
 
     storage_gradients = tuple(binding for binding in gradients if gradient_source(binding.path).kind == "tensor_view")
     value_gradients = tuple(binding for binding in gradients if gradient_source(binding.path).kind != "tensor_view")
+    if entry.access_evidence is None:
+        raise ValueError(f"entry '{entry.symbol}' was compiled without autodiff planning")
+    access_evidence = {name: (evidence, axes) for name, evidence, axes in entry.access_evidence}
 
     def gradient_evidence(path: str) -> tuple[tuple[AccessPatternEvidence, ...], tuple[int, ...]]:
         source = gradient_source(path)
         if source.kind != "tensor_view":
             return (AccessPatternEvidence.SHARED_VALUE,), ()
         wrt_path = gradient_group_by_leaf[path]
-        return _tensor_view_evidence(entry, wrt_path.split(".", 1)[0])
+        return access_evidence[split_parameter_path(wrt_path, parameters)[0]]
 
     def accumulation_plan(wrt_path: str) -> AccumulationPlan:
         source = _resolve_path(wrt_path, parameters, structs)
@@ -504,10 +526,10 @@ def build_structured_profile_plan(
 
 def structured_profile_symbols(
     transform: ProgramTransformSpec,
-    entry: TypedFunctionInstance,
+    entry: FrontendEntry,
     primal_mlir: str,
 ) -> tuple[str, str, str]:
-    program_identity = hashlib.sha256(primal_mlir.encode("utf-8")).hexdigest()
+    program_identity = hashlib.sha256(without_locations(primal_mlir).encode("utf-8")).hexdigest()
     prefix = hashlib.sha256(f"{transform.identity}:{program_identity}".encode("utf-8")).hexdigest()[:20]
     return entry.symbol, f"vernon_ad_{prefix}_forward", f"vernon_ad_{prefix}_backward"
 

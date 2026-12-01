@@ -1,6 +1,7 @@
 #include "prepared_binding_plan.h"
 
 #include "runtime/autodiff/tape_allocator_abi.h"
+#include "runtime/interface_names.h"
 
 #include <algorithm>
 #include <cstring>
@@ -16,19 +17,21 @@ bool isOpenGLBackend(VernonRuntimeBackend backend) {
     return backend == VERNON_RUNTIME_OPENGL || backend == VERNON_RUNTIME_OPENGL_ES;
 }
 
-uint32_t accessMask(const Parameter &parameter) {
-    return parameter.access == "read" ? 1u : parameter.access == "write" ? 2u : 3u;
-}
+uint32_t accessMask(const std::string &access) { return access == "read" ? 1u : access == "write" ? 2u : 3u; }
 
 bool appendBinding(PreparedComputeBindingPlan &plan, VernonRuntimeProviderBindingLayoutEntry layout,
-                   uint32_t argumentIndex, uint64_t resourceOffset, std::string &error) {
+                   uint32_t argumentIndex, uint32_t parameter, std::string &error) {
     if (!layout.element_size) {
         error = "prepared compute binding has zero element size";
         return false;
     }
     plan.layouts.push_back(layout);
-    plan.sources.push_back({argumentIndex, resourceOffset, false});
+    plan.sources.push_back({argumentIndex, 0, false, parameter});
     return true;
+}
+
+uint32_t parameterIndex(const StageBindingPlan &stagePlan, const Parameter &parameter) {
+    return static_cast<uint32_t>(&parameter - stagePlan.parameters.data());
 }
 
 std::optional<VernonRuntimeProviderBindingKind> graphicsProviderKind(std::string_view transport) {
@@ -79,19 +82,15 @@ bool hostSize(uint64_t value, size_t &result) {
 bool resolveOpenGLNativeUniformShape(std::string_view dtype, const std::vector<uint64_t> &shape,
                                      OpenGLNativeUniformShape &result) {
     result = {};
-    if (shape.empty()) {
-        result.scalarCount = 1;
-        return dtype == "f32" || dtype == "i32" || dtype == "u32";
-    }
-    if (shape.size() == 1 && shape[0] >= 1 && shape[0] <= 4) {
-        result.scalarCount = static_cast<uint32_t>(shape[0]);
-        return dtype == "f32" || dtype == "i32" || dtype == "u32";
-    }
-    if (dtype != "f32" || shape.size() != 2 || shape[0] < 2 || shape[0] > 4 || shape[1] < 2 || shape[1] > 4)
+    if (!isNativeUniformShape(shape.data(), shape.size(), dtype == "f32"))
         return false;
-    result.scalarCount = static_cast<uint32_t>(shape[0] * shape[1]);
-    result.matrixColumns = static_cast<uint32_t>(shape[1]);
-    return true;
+    if (shape.size() == 2) {
+        result.scalarCount = static_cast<uint32_t>(shape[0] * shape[1]);
+        result.matrixColumns = static_cast<uint32_t>(shape[1]);
+        return true;
+    }
+    result.scalarCount = shape.empty() ? 1 : static_cast<uint32_t>(shape[0]);
+    return dtype == "f32" || dtype == "i32" || dtype == "u32";
 }
 
 bool buildPreparedComputeBindingPlan(const StageBindingPlan &stagePlan, const ReflectedEntry &reflection,
@@ -181,10 +180,8 @@ bool buildPreparedComputeBindingPlan(const StageBindingPlan &stagePlan, const Re
     }
 
     for (const Parameter &parameter : stagePlan.parameters) {
-        if (isOpenGLBackend(backend) && parameter.kind == "image" && parameter.bindingRole == "sampled") {
-            error = "OpenGL compute pipelines do not support sampled textures in the current language contract";
-            return false;
-        }
+        if (parameter.kind == "sampler")
+            continue;
         for (const ParameterUse &use : parameter.uses) {
             if (use.stage != "compute" && use.stage != stagePlan.compute)
                 continue;
@@ -219,7 +216,7 @@ bool buildPreparedComputeBindingPlan(const StageBindingPlan &stagePlan, const Re
 
                 if (backend == VERNON_RUNTIME_CUDA)
                     layout.kind =
-                        use.interfaceKind == "storage" || (use.transport == "storage_buffer" && !use.shape.empty())
+                        use.interfaceKind == "storage" || (use.transport == "storage_buffer" && use.bufferValue)
                             ? VERNON_RUNTIME_PROVIDER_STORAGE_BUFFER
                             : VERNON_RUNTIME_PROVIDER_INLINE_VALUE;
                 else
@@ -231,7 +228,7 @@ bool buildPreparedComputeBindingPlan(const StageBindingPlan &stagePlan, const Re
                 if (layout.kind == VERNON_RUNTIME_PROVIDER_STORAGE_BUFFER && use.interfaceKind == "value")
                     layout.interface_kind = VERNON_RUNTIME_PROVIDER_INTERFACE_UNIFORM;
                 layout.stage_mask = VERNON_RUNTIME_PROVIDER_STAGE_COMPUTE;
-                layout.access = accessMask(parameter);
+                layout.access = accessMask(argument.access);
                 layout.array_count = 1;
                 layout.argument_index = use.index;
                 layout.element_size = static_cast<uint32_t>(
@@ -248,14 +245,53 @@ bool buildPreparedComputeBindingPlan(const StageBindingPlan &stagePlan, const Re
                     error = "prepared compute native binding is incomplete";
                     return false;
                 }
-                if (!appendBinding(output, layout, use.index, 0, error))
+                if (!appendBinding(output, layout, use.index, parameterIndex(stagePlan, parameter), error))
                     return false;
             }
         }
     }
 
-    if (stagePlan.metadataCarrier) {
-        const MetadataCarrier &carrier = *stagePlan.metadataCarrier;
+    // A sampler has no descriptor of its own: it binds at the native descriptor of each image it samples, where the
+    // provider merges both into one combined image-sampler, so image layouts must exist first.
+    for (const Parameter &parameter : stagePlan.parameters) {
+        if (parameter.kind != "sampler")
+            continue;
+        bool firstLayout = true;
+        for (const ParameterUse &use : parameter.uses) {
+            if (use.stage != "compute" && use.stage != stagePlan.compute)
+                continue;
+            for (const SampledImageBinding &sampled : use.sampledImageBindings) {
+                const auto image = std::find_if(output.layouts.begin(), output.layouts.end(), [&](const auto &layout) {
+                    if (layout.kind != VERNON_RUNTIME_PROVIDER_SAMPLED_IMAGE ||
+                        layout.argument_index >= reflection.arguments.size())
+                        return false;
+                    const ReflectedArgument &argument = reflection.arguments[layout.argument_index];
+                    return argument.descriptorSet == sampled.descriptorSet && argument.binding == sampled.binding;
+                });
+                if (image == output.layouts.end()) {
+                    error = "prepared compute sampler pairs with no prepared sampled image";
+                    return false;
+                }
+                VernonRuntimeProviderBindingLayoutEntry layout{};
+                layout.slot = firstLayout ? parameter.slot : ++internalSlot;
+                layout.set = image->set;
+                layout.binding = image->binding;
+                layout.kind = VERNON_RUNTIME_PROVIDER_SAMPLER;
+                layout.interface_kind = VERNON_RUNTIME_PROVIDER_INTERFACE_RESOURCE;
+                layout.stage_mask = VERNON_RUNTIME_PROVIDER_STAGE_COMPUTE;
+                layout.access = 1;
+                layout.array_count = 1;
+                layout.argument_index = use.index;
+                layout.element_size = 1;
+                if (!appendBinding(output, layout, use.index, parameterIndex(stagePlan, parameter), error))
+                    return false;
+                firstLayout = false;
+            }
+        }
+    }
+
+    if (const MetadataCarrier *computeCarrier = stageMetadataCarrier(stagePlan, "compute")) {
+        const MetadataCarrier &carrier = *computeCarrier;
         if (carrier.size > UINT32_MAX || carrier.alignment > UINT32_MAX || output.layouts.size() > UINT32_MAX) {
             error = "prepared metadata carrier exceeds provider layout limits";
             return false;
@@ -268,7 +304,8 @@ bool buildPreparedComputeBindingPlan(const StageBindingPlan &stagePlan, const Re
                 nativeOrdinal +=
                     existing.kind == VERNON_RUNTIME_PROVIDER_STORAGE_BUFFER ? kCudaRankOneMemRefParameterCount : 1;
             if (nativeOrdinal != carrier.parameterOrdinal) {
-                error = "CUDA metadata carrier parameter ordinal does not match the native kernel ABI";
+                error = "CUDA metadata carrier parameter ordinal " + std::to_string(carrier.parameterOrdinal) +
+                        " does not match the native kernel ABI ordinal " + std::to_string(nativeOrdinal);
                 return false;
             }
         }
@@ -302,6 +339,112 @@ bool buildPreparedComputeBindingPlan(const StageBindingPlan &stagePlan, const Re
         output.sources.push_back(sources[index]);
     }
     return validatePreparedComputeBindingPlan(output, error);
+}
+
+bool bindComputeMetadataCarrier(const VernonRuntimeProviderBindingLayoutEntry &layout,
+                                const PreparedBindingSource &source, const PlannedComputeLaunch &launch,
+                                VernonRuntimeProviderBindingValue &value) {
+    if (!source.metadataCarrier || launch.metadataPayload.empty() ||
+        launch.metadataPayload.size() != layout.element_size || launch.metadataAlignment != layout.element_alignment)
+        return false;
+    value.payload.inline_value.data = launch.metadataPayload.data();
+    value.payload.inline_value.size = launch.metadataPayload.size();
+    return true;
+}
+
+bool fillPreparedComputeBindingValue(const PreparedComputeBindingPlan &prepared, const StageBindingPlan &projection,
+                                     const PlannedComputeLaunch &launch, size_t slot,
+                                     VernonRuntimeProviderBindingValue &value, std::string &error) {
+    const VernonRuntimeProviderBindingLayoutEntry &layout = prepared.layouts[slot];
+    const PreparedBindingSource &source = prepared.sources[slot];
+    value = {};
+    value.slot = layout.slot;
+    value.kind = layout.kind;
+    if (source.metadataCarrier) {
+        if (!bindComputeMetadataCarrier(layout, source, launch, value)) {
+            error = "metadata carrier payload does not match its compiled ABI";
+            return false;
+        }
+        return true;
+    }
+    if (source.argumentIndex >= launch.arguments.size()) {
+        error = "prepared argument index is invalid";
+        return false;
+    }
+    const ComputeLaunchArgument &argument = launch.arguments[source.argumentIndex];
+    if (layout.kind == VERNON_RUNTIME_PROVIDER_STORAGE_BUFFER &&
+        layout.interface_kind != VERNON_RUNTIME_PROVIDER_INTERFACE_UNIFORM) {
+        const auto *tensor = std::get_if<ComputeTensorArgument>(&argument);
+        if (!tensor || !tensor->resource.resource.value) {
+            error = "prepared storage binding requires a device Tensor";
+            return false;
+        }
+        value.payload.buffer.resource = tensor->resource;
+        VernonRuntimeProviderResourceReference &resource = value.payload.buffer.resource;
+        if (source.resourceOffset >= resource.size) {
+            error = "aggregate storage leaf exceeds its Tensor resource";
+            return false;
+        }
+        resource.offset += source.resourceOffset;
+        resource.size -= source.resourceOffset;
+    } else if (layout.kind == VERNON_RUNTIME_PROVIDER_STORAGE_IMAGE ||
+               layout.kind == VERNON_RUNTIME_PROVIDER_SAMPLED_IMAGE) {
+        const auto *image = std::get_if<ComputeImageArgument>(&argument);
+        if (!image || !image->view.resource.value) {
+            error = "prepared image binding requires a device Texture";
+            return false;
+        }
+        value.payload.image.view = image->view;
+    } else if (layout.kind == VERNON_RUNTIME_PROVIDER_SAMPLER) {
+        const auto *sampler = std::get_if<ComputeSamplerArgument>(&argument);
+        if (!sampler || !sampler->resource.resource.value) {
+            error = "prepared sampler binding requires a device Sampler";
+            return false;
+        }
+        value.payload.sampler.resource = sampler->resource;
+    } else {
+        // A Value-storage buffer carries its packed bytes inline, exactly like an inline value.
+        const bool valueStorage = layout.kind == VERNON_RUNTIME_PROVIDER_STORAGE_BUFFER;
+        const auto *scalar = std::get_if<ComputeScalarArgument>(&argument);
+        if (!scalar || !scalar->data || !scalar->size || (valueStorage && scalar->size != layout.element_size)) {
+            error = "prepared inline binding requires host data at argument " + std::to_string(layout.argument_index) +
+                    " (kind " + std::to_string(argument.index()) + ", size " +
+                    std::to_string(scalar ? scalar->size : 0) + ")";
+            for (const Parameter &parameter : projection.parameters)
+                for (const ParameterUse &use : parameter.uses)
+                    if (use.index == layout.argument_index)
+                        error += " for parameter '" + parameter.name + "' (interface " + use.interfaceKind +
+                                 ", transport " + use.transport + ")";
+            return false;
+        }
+        value.payload.inline_value.data = scalar->data;
+        value.payload.inline_value.size = scalar->size;
+    }
+    return true;
+}
+
+std::vector<SlotDependencies> preparedComputeSlotDependencies(const PreparedComputeBindingPlan &prepared,
+                                                              const StageBindingPlan &stagePlan) {
+    std::vector<SlotDependencies> result(prepared.size());
+    for (size_t index = 0; index < prepared.size(); ++index) {
+        const PreparedBindingSource &source = prepared.sources[index];
+        SlotDependencies &dependencies = result[index];
+        if (source.parameter != UINT32_MAX) {
+            dependencies.parameters.push_back(source.parameter);
+        } else if (source.metadataCarrier && prepared.metadataCarrier) {
+            for (const MetadataFieldIdentity &field : prepared.metadataCarrier->plan.fields) {
+                const size_t known = dependencies.parameters.size();
+                for (size_t parameter = 0; parameter < stagePlan.parameters.size(); ++parameter)
+                    for (const ParameterUse &use : stagePlan.parameters[parameter].uses)
+                        if ((use.stage == "compute" || use.stage == stagePlan.compute) && use.index == field.argument)
+                            dependencies.parameters.push_back(static_cast<uint32_t>(parameter));
+                dependencies.command = dependencies.command || dependencies.parameters.size() == known;
+            }
+        } else {
+            dependencies.command = true;
+        }
+    }
+    return result;
 }
 
 bool validatePreparedComputeBindingPlan(const PreparedComputeBindingPlan &plan, std::string &error) {
@@ -377,61 +520,102 @@ bool buildPreparedGraphicsBindingPlan(const StageBindingPlan &stagePlan, const P
 
     uint32_t nextProviderSlot = 0;
     uint32_t maximumExternalSlot = 0;
-    uint32_t vertexBinding = 0;
     for (const Parameter &parameter : stagePlan.parameters)
         maximumExternalSlot = std::max(maximumExternalSlot, parameter.slot);
     uint32_t nextInternalSlot = maximumExternalSlot;
 
-    const auto append = [&](VernonRuntimeProviderBindingLayoutEntry layout, PreparedGraphicsBindingSource source,
-                            std::vector<VernonRuntimeProviderVertexAttribute> attributes) {
+    // D3D12 places external parameters at their parameter slot, so every additional provider slot must come after
+    // the highest parameter slot; sequential backends number every layout entry in order.
+    const auto allocateSlot = [&](uint32_t &slot) {
+        uint32_t &next = usesSequentialGraphicsSlots(options.backend) ? nextProviderSlot : nextInternalSlot;
+        if (next == UINT32_MAX) {
+            error = "graphics binding layout exceeds the provider slot range";
+            return false;
+        }
+        slot = usesSequentialGraphicsSlots(options.backend) ? next++ : ++next;
+        return true;
+    };
+    const auto append = [&](VernonRuntimeProviderBindingLayoutEntry layout, PreparedGraphicsBindingSource source) {
+        // D3D12 builds one root signature per pipeline, so a descriptor that both stages use is one range visible
+        // to both. The link gives equal (kind, set, binding) only to the same Program Value. Inline root constants
+        // are per-stage root parameters and stay separate.
+        if (directX12 && layout.kind != VERNON_RUNTIME_PROVIDER_INLINE_VALUE) {
+            const auto shared = std::find_if(output.layouts.begin(), output.layouts.end(), [&](const auto &existing) {
+                return existing.kind == layout.kind && existing.set == layout.set && existing.binding == layout.binding;
+            });
+            if (shared != output.layouts.end()) {
+                shared->stage_mask |= layout.stage_mask;
+                return true;
+            }
+        }
+        // OpenGL ignores the set, so a binding point names one descriptor across every set of the pipeline.
+        if (openGL && layout.kind != VERNON_RUNTIME_PROVIDER_INLINE_VALUE &&
+            std::any_of(output.layouts.begin(), output.layouts.end(), [&](const auto &existing) {
+                return existing.kind == layout.kind && existing.binding == layout.binding && existing.set != layout.set;
+            })) {
+            error = "OpenGL binding " + std::to_string(layout.binding) + " is used by several descriptor sets";
+            return false;
+        }
+        if (std::any_of(output.layouts.begin(), output.layouts.end(),
+                        [&](const auto &existing) { return existing.slot == layout.slot; }) &&
+            !allocateSlot(layout.slot))
+            return false;
         output.layouts.push_back(layout);
         output.sources.push_back(std::move(source));
-        output.vertexAttributes.insert(output.vertexAttributes.end(), attributes.begin(), attributes.end());
+        return true;
     };
 
     const auto addUse = [&](const Parameter &parameter, const ParameterUse &use, bool internal) {
+        // An explicit sampler binds through the images it samples; a stage that never samples with it has no slot.
+        if (!internal && parameter.kind == "sampler" && use.sampledImageBindings.empty())
+            return true;
         const uint32_t stageMask = graphicsStageMask(use.stage);
         if (!stageMask) {
             error = "graphics parameter references an unsupported stage";
             return false;
         }
-        if ((openGL || directX12) &&
-            ((use.binding != UINT32_MAX && use.descriptorSet != 0) ||
-             std::any_of(use.sampledImageBindings.begin(), use.sampledImageBindings.end(),
-                         [](const SampledImageBinding &binding) { return binding.descriptorSet != 0; }))) {
-            error = openGL ? "OpenGL supports reflected resources only in descriptor set 0"
-                           : "D3D12 graphics resources must use descriptor set 0";
-            return false;
-        }
-
-        VernonRuntimeProviderBindingLayoutEntry layout{};
-        if (usesSequentialGraphicsSlots(options.backend)) {
-            if (nextProviderSlot == UINT32_MAX) {
-                error = "graphics binding layout exceeds the provider slot range";
+        if (!internal && parameter.kind == "tensor" && use.interfaceKind == "input" && use.stage == "vertex" &&
+            use.location != UINT32_MAX && !use.attributeLeaves.empty()) {
+            const auto binding = static_cast<uint32_t>(output.vertexBindings.size());
+            if (binding >= VERNON_RUNTIME_PROVIDER_MAX_VERTEX_BINDINGS) {
+                error = "graphics vertex binding limit is exceeded";
                 return false;
             }
-            layout.slot = nextProviderSlot++;
-        } else {
-            if (internal) {
-                if (nextInternalSlot == UINT32_MAX) {
-                    error = "D3D12 graphics binding layout exceeds the provider slot range";
+            if (!parameter.elementLayout.byteSize) {
+                error = "graphics vertex element size is zero";
+                return false;
+            }
+            for (const AttributeLeaf &leaf : use.attributeLeaves) {
+                const auto dtype = pipelineDataType(leaf.dtype);
+                if (!dtype) {
+                    error = "graphics vertex attribute dtype is unsupported";
                     return false;
                 }
-                layout.slot = ++nextInternalSlot;
-            } else {
-                layout.slot = parameter.slot;
+                output.vertexAttributes.push_back({binding, use.location + leaf.locationOffset,
+                                                   static_cast<uint32_t>(*dtype), leaf.componentCount,
+                                                   leaf.byteOffset});
             }
+            output.vertexBindings.push_back({binding, use.divisor});
+            output.vertexInputs.push_back(parameterIndex(stagePlan, parameter));
+            return true;
+        }
+        VernonRuntimeProviderBindingLayoutEntry layout{};
+        if (usesSequentialGraphicsSlots(options.backend) || internal) {
+            if (!allocateSlot(layout.slot))
+                return false;
+        } else {
+            layout.slot = parameter.slot;
         }
         layout.argument_index = use.index;
         layout.stage_mask = stageMask;
         layout.array_count = 1;
         PreparedGraphicsBindingSource source;
-        source.externalSlot = parameter.slot;
+        source.parameter = internal ? UINT32_MAX : parameterIndex(stagePlan, parameter);
         source.descriptorSet = use.descriptorSet;
         source.descriptorBinding = use.binding;
 
         if (parameter.kind == "sampler") {
-            if (use.sampledImageBindings.empty() || (directX12 && use.sampledImageBindings.size() != 1)) {
+            if (use.sampledImageBindings.empty()) {
                 error = "graphics sampler has no reflected image binding";
                 return false;
             }
@@ -443,13 +627,8 @@ bool buildPreparedGraphicsBindingPlan(const StageBindingPlan &stagePlan, const P
                 }
                 auto samplerLayout = layout;
                 auto samplerSource = source;
-                if (index != 0) {
-                    if (!usesSequentialGraphicsSlots(options.backend) || nextProviderSlot == UINT32_MAX) {
-                        error = "graphics sampler expansion exceeds the provider slot range";
-                        return false;
-                    }
-                    samplerLayout.slot = nextProviderSlot++;
-                }
+                if (index != 0 && !allocateSlot(samplerLayout.slot))
+                    return false;
                 samplerLayout.kind = VERNON_RUNTIME_PROVIDER_SAMPLER;
                 samplerLayout.interface_kind = VERNON_RUNTIME_PROVIDER_INTERFACE_RESOURCE;
                 samplerLayout.set = sampledBinding.descriptorSet;
@@ -462,7 +641,8 @@ bool buildPreparedGraphicsBindingPlan(const StageBindingPlan &stagePlan, const P
                                                            sampledBinding.descriptorSet, sampledBinding.binding,
                                                            nullptr, samplerLayout, error))
                     return false;
-                append(samplerLayout, std::move(samplerSource), {});
+                if (!append(samplerLayout, std::move(samplerSource)))
+                    return false;
             }
             return true;
         }
@@ -503,9 +683,7 @@ bool buildPreparedGraphicsBindingPlan(const StageBindingPlan &stagePlan, const P
                 layout.set = use.descriptorSet;
                 layout.binding = use.binding;
             }
-            source.storage.resize(layout.element_size);
-            append(layout, std::move(source), {});
-            return true;
+            return append(layout, std::move(source));
         }
 
         if (parameter.kind == "tensor" && use.interfaceKind == "uniform") {
@@ -556,57 +734,20 @@ bool buildPreparedGraphicsBindingPlan(const StageBindingPlan &stagePlan, const P
                 return false;
             }
             source.packing = std::move(packing).value();
-            source.storage.resize(layout.element_size);
             if (metal) {
                 const char *kind = layout.kind == VERNON_RUNTIME_PROVIDER_UNIFORM_BUFFER   ? "uniform_buffer"
                                    : layout.kind == VERNON_RUNTIME_PROVIDER_STORAGE_BUFFER ? "storage_buffer"
                                                                                            : "inline_constant";
-                const uint32_t set =
-                    layout.kind == VERNON_RUNTIME_PROVIDER_INLINE_VALUE ? UINT32_MAX : use.descriptorSet;
-                const uint32_t binding = layout.kind == VERNON_RUNTIME_PROVIDER_INLINE_VALUE ? UINT32_MAX : use.binding;
-                const std::string inlineName = use.uniformName.empty() ? parameter.name : use.uniformName;
-                const std::string *name = layout.kind == VERNON_RUNTIME_PROVIDER_INLINE_VALUE ? &inlineName : nullptr;
-                if (!options.resolveNativeBinding(options.nativeBindingUserData, use.stage, kind, set, binding, name,
-                                                  layout, error))
+                const bool inlineValue = layout.kind == VERNON_RUNTIME_PROVIDER_INLINE_VALUE;
+                const uint32_t set = inlineValue ? UINT32_MAX : use.descriptorSet;
+                const uint32_t binding = inlineValue ? UINT32_MAX : use.binding;
+                if (inlineValue && source.nativeName.empty())
+                    source.nativeName = parameter.name;
+                if (!options.resolveNativeBinding(options.nativeBindingUserData, use.stage, kind, set, binding,
+                                                  inlineValue ? &source.nativeName : nullptr, layout, error))
                     return false;
             }
-            append(layout, std::move(source), {});
-            return true;
-        }
-
-        if (!internal && parameter.kind == "tensor" && use.interfaceKind == "input" && use.stage == "vertex" &&
-            use.location != UINT32_MAX && !use.attributeLeaves.empty()) {
-            layout.kind = VERNON_RUNTIME_PROVIDER_VERTEX_BUFFER;
-            layout.element_size = parameter.elementLayout.byteSize;
-            layout.interface_kind = VERNON_RUNTIME_PROVIDER_INTERFACE_VERTEX_INPUT;
-            if (!layout.element_size) {
-                error = "graphics vertex element size is zero";
-                return false;
-            }
-            if (openGL)
-                layout.binding = parameter.slot;
-            else if (metal) {
-                if (vertexBinding >= 15) {
-                    error = "Metal graphics vertex binding limit is exceeded";
-                    return false;
-                }
-                layout.binding = 16 + vertexBinding++;
-            } else
-                layout.binding = vertexBinding++;
-            layout.divisor = use.divisor;
-            std::vector<VernonRuntimeProviderVertexAttribute> attributes;
-            for (const AttributeLeaf &leaf : use.attributeLeaves) {
-                const auto dtype = pipelineDataType(leaf.dtype);
-                if (!dtype) {
-                    error = "graphics vertex attribute dtype is unsupported";
-                    return false;
-                }
-                attributes.push_back({layout.binding, use.location + leaf.locationOffset, static_cast<uint32_t>(*dtype),
-                                      leaf.componentCount, leaf.byteOffset});
-            }
-            source.kind = PreparedGraphicsBindingSourceKind::ExternalVertex;
-            append(layout, std::move(source), std::move(attributes));
-            return true;
+            return append(layout, std::move(source));
         }
 
         if (!internal && parameter.kind == "image" && use.interfaceKind == "resource" && use.binding != UINT32_MAX) {
@@ -630,7 +771,31 @@ bool buildPreparedGraphicsBindingPlan(const StageBindingPlan &stagePlan, const P
                                                   use.binding, nullptr, layout, error))
                     return false;
             }
-            append(layout, std::move(source), {});
+            return append(layout, std::move(source));
+        }
+
+        if (!internal && parameter.kind == "tensor" && use.interfaceKind == "resource" && !use.storageLeaves.empty()) {
+            for (size_t leafIndex = 0; leafIndex < use.storageLeaves.size(); ++leafIndex) {
+                const ReflectedStorageLeaf &leaf = use.storageLeaves[leafIndex];
+                if (leaf.binding == UINT32_MAX || !leaf.elementSize || leaf.elementSize > UINT32_MAX) {
+                    error = "graphics TensorView storage leaf reflection is incomplete";
+                    return false;
+                }
+                auto leafLayout = layout;
+                if (leafIndex != 0 && !allocateSlot(leafLayout.slot))
+                    return false;
+                leafLayout.kind = VERNON_RUNTIME_PROVIDER_STORAGE_BUFFER;
+                leafLayout.interface_kind = VERNON_RUNTIME_PROVIDER_INTERFACE_RESOURCE;
+                leafLayout.set = use.descriptorSet;
+                leafLayout.binding = leaf.binding;
+                leafLayout.element_size = static_cast<uint32_t>(leaf.elementSize);
+                leafLayout.access = 1;
+                auto leafSource = source;
+                leafSource.kind = PreparedGraphicsBindingSourceKind::ExternalStorage;
+                leafSource.descriptorBinding = leaf.binding;
+                if (!append(leafLayout, std::move(leafSource)))
+                    return false;
+            }
             return true;
         }
 
@@ -638,20 +803,11 @@ bool buildPreparedGraphicsBindingPlan(const StageBindingPlan &stagePlan, const P
         return false;
     };
 
-    for (const Parameter &parameter : stagePlan.parameters) {
-        if (directX12 && parameter.uses.size() != 1) {
-            error = "D3D12 graphics parameters must have exactly one stage use";
-            return false;
-        }
+    for (const Parameter &parameter : stagePlan.parameters)
         for (const ParameterUse &use : parameter.uses)
             if (!addUse(parameter, use, false))
                 return false;
-    }
     for (const Parameter &parameter : stagePlan.runtimeParameters) {
-        if (directX12 && parameter.uses.size() != 1) {
-            error = "D3D12 internal graphics parameters must have exactly one stage use";
-            return false;
-        }
         for (const ParameterUse &use : parameter.uses) {
             if (parameter.source == StageParameterSource::ImplicitSampler) {
                 if (parameter.kind != "sampler" || !addUse(parameter, use, true))
@@ -665,6 +821,50 @@ bool buildPreparedGraphicsBindingPlan(const StageBindingPlan &stagePlan, const P
             }
         }
     }
+    for (const auto &[stage, carrier] : stagePlan.metadataCarriers) {
+        const uint32_t stageMask = graphicsStageMask(stage);
+        if (!stageMask || output.metadataCarriers.size() >= UINT32_MAX) {
+            error = "graphics module metadata carrier cannot be assigned a provider slot";
+            return false;
+        }
+        PreparedGraphicsMetadataCarrier prepared;
+        prepared.plan = carrier;
+        for (const MetadataFieldIdentity &field : carrier.fields) {
+            uint32_t found = UINT32_MAX;
+            for (const Parameter &parameter : stagePlan.parameters)
+                for (const ParameterUse &use : parameter.uses)
+                    if (parameter.kind == "tensor" && use.stage == stage && use.index == field.argument)
+                        found = parameterIndex(stagePlan, parameter);
+            if (found == UINT32_MAX) {
+                error = "graphics module metadata field does not name a Tensor use of its module";
+                return false;
+            }
+            if (prepared.argumentParameters.size() <= field.argument)
+                prepared.argumentParameters.resize(static_cast<size_t>(field.argument) + 1, UINT32_MAX);
+            prepared.argumentParameters[field.argument] = found;
+        }
+        VernonRuntimeProviderBindingLayoutEntry layout{};
+        if (!allocateSlot(layout.slot))
+            return false;
+        layout.kind = VERNON_RUNTIME_PROVIDER_UNIFORM_BUFFER;
+        layout.interface_kind = VERNON_RUNTIME_PROVIDER_INTERFACE_UNIFORM;
+        layout.stage_mask = stageMask;
+        layout.set = carrier.descriptorSet;
+        layout.binding = carrier.binding;
+        layout.access = 1;
+        layout.array_count = 1;
+        layout.argument_index = UINT32_MAX;
+        if (!setMetadataLayoutSize(carrier, layout, error))
+            return false;
+        PreparedGraphicsBindingSource source;
+        source.kind = PreparedGraphicsBindingSourceKind::ModuleMetadata;
+        source.metadataCarrier = static_cast<uint32_t>(output.metadataCarriers.size());
+        source.descriptorSet = carrier.descriptorSet;
+        source.descriptorBinding = carrier.binding;
+        output.metadataCarriers.push_back(std::move(prepared));
+        if (!append(layout, std::move(source)))
+            return false;
+    }
 
     std::vector<size_t> order(output.layouts.size());
     for (size_t index = 0; index < order.size(); ++index)
@@ -673,7 +873,10 @@ bool buildPreparedGraphicsBindingPlan(const StageBindingPlan &stagePlan, const P
               [&](size_t left, size_t right) { return output.layouts[left].slot < output.layouts[right].slot; });
     PreparedGraphicsBindingPlan sorted;
     sorted.backend = options.backend;
+    sorted.vertexBindings = std::move(output.vertexBindings);
+    sorted.vertexInputs = std::move(output.vertexInputs);
     sorted.vertexAttributes = std::move(output.vertexAttributes);
+    sorted.metadataCarriers = std::move(output.metadataCarriers);
     sorted.layouts.reserve(order.size());
     sorted.sources.reserve(order.size());
     for (size_t index : order) {
@@ -707,8 +910,15 @@ bool validatePreparedGraphicsBindingPlan(const PreparedGraphicsBindingPlan &plan
         }
         if ((source.kind == PreparedGraphicsBindingSourceKind::ExternalUniform ||
              source.kind == PreparedGraphicsBindingSourceKind::Resolution) &&
-            (!layout.element_size || source.storage.size() != layout.element_size)) {
+            !layout.element_size) {
             error = "prepared graphics inline storage disagrees with its provider layout";
+            return false;
+        }
+        const bool external = source.kind != PreparedGraphicsBindingSourceKind::ImplicitSampler &&
+                              source.kind != PreparedGraphicsBindingSourceKind::Resolution &&
+                              source.kind != PreparedGraphicsBindingSourceKind::ModuleMetadata;
+        if (external != (source.parameter != UINT32_MAX)) {
+            error = "prepared graphics binding source has no Stage parameter";
             return false;
         }
         if ((source.kind == PreparedGraphicsBindingSourceKind::ImplicitSampler ||
@@ -718,91 +928,148 @@ bool validatePreparedGraphicsBindingPlan(const PreparedGraphicsBindingPlan &plan
             error = "prepared graphics resource has no canonical descriptor identity";
             return false;
         }
+        if (source.kind == PreparedGraphicsBindingSourceKind::ExternalStorage &&
+            (layout.kind != VERNON_RUNTIME_PROVIDER_STORAGE_BUFFER || !layout.element_size ||
+             source.descriptorBinding != layout.binding)) {
+            error = "prepared graphics storage leaf disagrees with its provider layout";
+            return false;
+        }
+        if (source.kind == PreparedGraphicsBindingSourceKind::ModuleMetadata &&
+            (layout.kind != VERNON_RUNTIME_PROVIDER_UNIFORM_BUFFER ||
+             source.metadataCarrier >= plan.metadataCarriers.size() || !layout.element_size ||
+             plan.metadataCarriers[source.metadataCarrier].plan.size != layout.element_size)) {
+            error = "prepared graphics metadata carrier disagrees with its provider layout";
+            return false;
+        }
     }
     return true;
 }
 
-bool fillPreparedGraphicsBindingValues(PreparedGraphicsBindingPlan &prepared,
-                                       const PlannedGraphicsInvocation &invocation,
-                                       std::vector<VernonRuntimeProviderBindingValue> &values, std::string &error) {
-    if (values.size() != prepared.size()) {
-        error = "prepared graphics value array has the wrong length";
-        return false;
-    }
-    for (size_t index = 0; index < prepared.size(); ++index) {
-        const auto &layout = prepared.layouts[index];
-        auto &source = prepared.sources[index];
-        auto &value = values[index];
-        value = {};
-        value.slot = layout.slot;
-        value.kind = layout.kind;
-        if (source.kind == PreparedGraphicsBindingSourceKind::ExternalVertex) {
-            const auto found = invocation.arguments.find(source.externalSlot);
-            if (found == invocation.arguments.end() || found->second->kind != VERNON_PROGRAM_TENSOR ||
-                found->second->tensor.storage != VERNON_TENSOR_RHI_RESOURCE ||
-                !found->second->tensor.resource.resource.value || !found->second->tensor.byte_strides ||
-                found->second->tensor.byte_strides[0] <= 0 ||
-                static_cast<uint64_t>(found->second->tensor.byte_strides[0]) > UINT32_MAX) {
-                error = "graphics vertex argument is missing or invalid";
-                return false;
-            }
-            const VernonTensorView &tensor = found->second->tensor;
-            value.payload.buffer.resource = tensor.resource;
-            value.payload.buffer.resource.offset += tensor.byte_offset;
-            value.payload.buffer.stride = static_cast<uint32_t>(tensor.byte_strides[0]);
-        } else if (source.kind == PreparedGraphicsBindingSourceKind::ExternalImage) {
-            const auto found = invocation.arguments.find(source.externalSlot);
-            if (found == invocation.arguments.end() || found->second->kind != VERNON_PROGRAM_IMAGE ||
-                !found->second->image.view.resource.value) {
-                error = "graphics image argument is missing";
-                return false;
-            }
-            value.payload.image.view = found->second->image.view;
-        } else if (source.kind == PreparedGraphicsBindingSourceKind::ExternalSampler) {
-            const auto found = invocation.arguments.find(source.externalSlot);
-            if (found == invocation.arguments.end() || found->second->kind != VERNON_PROGRAM_SAMPLER ||
-                !found->second->resource.resource.value) {
-                error = "graphics sampler argument is missing";
-                return false;
-            }
-            value.payload.sampler.resource = found->second->resource;
-        } else if (source.kind == PreparedGraphicsBindingSourceKind::ImplicitSampler) {
-            const auto sampled = invocation.sampledResources.find({source.descriptorSet, source.descriptorBinding});
-            if (sampled == invocation.sampledResources.end()) {
-                error = "graphics implicit sampler binding is missing";
-                return false;
-            }
-            if (sampled->second.samplerResource.resource.value)
-                value.payload.sampler.resource = sampled->second.samplerResource;
-            else
-                value.flags = VERNON_RUNTIME_PROVIDER_BINDING_DEFAULT_RESOURCE;
-        } else if (source.kind == PreparedGraphicsBindingSourceKind::Resolution) {
-            if (source.storage.size() < sizeof(invocation.resolution)) {
-                error = "graphics resolution storage is too small";
-                return false;
-            }
-            std::memcpy(source.storage.data(), invocation.resolution.data(), sizeof(invocation.resolution));
-            value.payload.inline_value.data = source.storage.data();
-            value.payload.inline_value.size = source.storage.size();
-        } else if (source.kind == PreparedGraphicsBindingSourceKind::ExternalUniform) {
-            const auto found = invocation.arguments.find(source.externalSlot);
-            if (found == invocation.arguments.end() || found->second->kind != VERNON_PROGRAM_TENSOR) {
-                error = "graphics uniform argument is missing";
-                return false;
-            }
-            auto packed = packTensor(found->second->tensor, source.packing);
-            if (packed.isErr() || packed.value().size() != source.storage.size()) {
-                error = "graphics uniform Tensor does not satisfy its prepared packing plan";
-                return false;
-            }
-            source.storage = std::move(packed).value();
-            value.payload.inline_value.data = source.storage.data();
-            value.payload.inline_value.size = source.storage.size();
-        } else {
-            error = "prepared graphics binding source is invalid";
+bool fillPreparedGraphicsBindingValue(const PreparedGraphicsBindingPlan &prepared, const GraphicsSlotInputs &inputs,
+                                      size_t slot, VernonRuntimeProviderBindingValue &value,
+                                      std::vector<uint8_t> &storage, std::string &error) {
+    const auto &layout = prepared.layouts[slot];
+    const auto &source = prepared.sources[slot];
+    value = {};
+    value.slot = layout.slot;
+    value.kind = layout.kind;
+    const VernonProgramArgument *argument =
+        source.parameter == UINT32_MAX ? nullptr : inputs.arguments[source.parameter];
+    const auto setInline = [&]() {
+        value.payload.inline_value.data = storage.data();
+        value.payload.inline_value.size = storage.size();
+    };
+    switch (source.kind) {
+    case PreparedGraphicsBindingSourceKind::ExternalImage:
+        if (!argument || argument->kind != VERNON_PROGRAM_IMAGE || !argument->image.view.resource.value) {
+            error = "graphics image argument is missing";
             return false;
         }
+        value.payload.image.view = argument->image.view;
+        return true;
+    case PreparedGraphicsBindingSourceKind::ExternalSampler:
+        if (!argument || argument->kind != VERNON_PROGRAM_SAMPLER || !argument->resource.resource.value) {
+            error = "graphics sampler argument is missing";
+            return false;
+        }
+        value.payload.sampler.resource = argument->resource;
+        return true;
+    // An implicit sampler never shares its image with an explicit one, so it always binds the default sampler.
+    case PreparedGraphicsBindingSourceKind::ImplicitSampler:
+        value.flags = VERNON_RUNTIME_PROVIDER_BINDING_DEFAULT_RESOURCE;
+        return true;
+    case PreparedGraphicsBindingSourceKind::Resolution:
+        storage.assign(layout.element_size, 0);
+        if (storage.size() < sizeof(inputs.resolution)) {
+            error = "graphics resolution storage is too small";
+            return false;
+        }
+        std::memcpy(storage.data(), inputs.resolution.data(), sizeof(inputs.resolution));
+        setInline();
+        return true;
+    case PreparedGraphicsBindingSourceKind::ExternalUniform: {
+        if (!argument || argument->kind != VERNON_PROGRAM_TENSOR) {
+            error = "graphics uniform argument is missing";
+            return false;
+        }
+        auto packed = packTensor(argument->tensor, source.packing);
+        if (packed.isErr() || packed.value().size() != layout.element_size) {
+            error = "graphics uniform Tensor does not satisfy its prepared packing plan";
+            return false;
+        }
+        storage = std::move(packed).value();
+        setInline();
+        return true;
     }
+    case PreparedGraphicsBindingSourceKind::ExternalStorage:
+        if (!argument || argument->kind != VERNON_PROGRAM_TENSOR ||
+            argument->tensor.storage != VERNON_TENSOR_DEVICE_RESOURCE || !argument->tensor.resource.resource.value ||
+            argument->tensor.byte_size > argument->tensor.resource.size) {
+            error = "graphics TensorView storage argument must be a device Tensor within its resource";
+            return false;
+        }
+        // The view offset travels in the metadata carrier, so every leaf
+        // binds the base of the record buffer.
+        value.payload.buffer.resource = argument->tensor.resource;
+        return true;
+    case PreparedGraphicsBindingSourceKind::ModuleMetadata: {
+        const PreparedGraphicsMetadataCarrier &carrier = prepared.metadataCarriers[source.metadataCarrier];
+        std::vector<const VernonTensorView *> views(carrier.argumentParameters.size());
+        for (size_t endpoint = 0; endpoint < carrier.argumentParameters.size(); ++endpoint) {
+            if (carrier.argumentParameters[endpoint] == UINT32_MAX)
+                continue;
+            const VernonProgramArgument *viewed = inputs.arguments[carrier.argumentParameters[endpoint]];
+            if (!viewed || viewed->kind != VERNON_PROGRAM_TENSOR) {
+                error = "graphics metadata carrier source is not a TensorView argument";
+                return false;
+            }
+            views[endpoint] = &viewed->tensor;
+        }
+        storage.resize(layout.element_size);
+        if (!materializeTensorViewMetadata(carrier.plan, views, storage, error))
+            return false;
+        setInline();
+        return true;
+    }
+    }
+    error = "prepared graphics binding source is invalid";
+    return false;
+}
+
+std::vector<SlotDependencies> preparedGraphicsSlotDependencies(const PreparedGraphicsBindingPlan &prepared) {
+    std::vector<SlotDependencies> result(prepared.size());
+    for (size_t index = 0; index < prepared.size(); ++index) {
+        const PreparedGraphicsBindingSource &source = prepared.sources[index];
+        SlotDependencies &dependencies = result[index];
+        if (source.parameter != UINT32_MAX)
+            dependencies.parameters.push_back(source.parameter);
+        else if (source.kind == PreparedGraphicsBindingSourceKind::ModuleMetadata)
+            for (uint32_t parameter : prepared.metadataCarriers[source.metadataCarrier].argumentParameters)
+                if (parameter != UINT32_MAX)
+                    dependencies.parameters.push_back(parameter);
+        // The resolution follows the command's viewport.
+        dependencies.command = source.kind == PreparedGraphicsBindingSourceKind::Resolution;
+    }
+    return result;
+}
+
+bool preparedGraphicsVertexBuffer(const PreparedGraphicsBindingPlan &prepared, const GraphicsSlotInputs &inputs,
+                                  size_t binding, VernonRuntimeProviderResourceReference &buffer, uint32_t &stride,
+                                  std::string &error) {
+    const VernonProgramArgument *argument = inputs.arguments[prepared.vertexInputs[binding]];
+    if (!argument || argument->kind != VERNON_PROGRAM_TENSOR ||
+        argument->tensor.storage != VERNON_TENSOR_DEVICE_RESOURCE || !argument->tensor.resource.resource.value ||
+        !argument->tensor.byte_strides || argument->tensor.byte_strides[0] <= 0 ||
+        static_cast<uint64_t>(argument->tensor.byte_strides[0]) > UINT32_MAX ||
+        argument->tensor.byte_offset >= argument->tensor.resource.size) {
+        error = "graphics vertex argument is missing or invalid";
+        return false;
+    }
+    const VernonTensorView &tensor = argument->tensor;
+    buffer = tensor.resource;
+    buffer.offset += tensor.byte_offset;
+    buffer.size -= tensor.byte_offset;
+    stride = static_cast<uint32_t>(tensor.byte_strides[0]);
     return true;
 }
 

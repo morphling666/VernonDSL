@@ -14,7 +14,7 @@ TensorView load/store/atomic operations, workgroup address space, and
 `workgroup_storage`. The Runtime descriptor ABI accepts dynamic shape,
 signed stride, and offset as invocation data without layout-specific
 recompilation. Broader language-v4 parity and validation remain tracked in
-the [language roadmap](future_language_roadmap.md). Serialized reflection,
+the [language roadmap](../../plans/language_v4.md). Serialized reflection,
 Program, and invocation ABI versions are changed only through their
 authoritative contract version sources.
 
@@ -163,7 +163,9 @@ particles: Annotated[
 A host vertex buffer supplies many `position` records, but each vertex
 invocation receives one immutable Tensor Value. A uniform is also a Value even
 when a backend physically spills it to a buffer. Only TensorView exposes
-addressable Storage operations to shader code.
+addressable Storage operations to shader code. Vertex and fragment
+TensorView parameters are read-only; their binding and descriptor contract is
+[`program/graphics_storage_reads.md`](../program/graphics_storage_reads.md).
 
 ## 5. Owners, subviews, and layout
 
@@ -233,8 +235,17 @@ workgroup. Rules:
 - every workgroup receives an independent allocation for its execution;
 - all recursively ABI-stable Value elements are accepted and lower through
   canonical ABI leaves;
-- the initial portable allocation limit is 16 KiB after ABI layout;
-- CUDA-only dynamic shared memory is not part of the core language.
+- an entry's combined allocations fit the target's limit after ABI layout
+  (64 KiB CPU, 48 KiB CUDA, 32 KiB Vulkan/OpenGL/Metal/DirectX, 16 KiB OpenGL
+  ES); Vulkan's limit is what desktop devices report, above the specification's
+  16 KiB minimum;
+- CUDA-only dynamic shared memory is not part of the core language;
+- a compute entry may pass the TensorView to an unannotated parameter of a
+  `@vd.func` helper, which is specialized for the workgroup address space and
+  may load, store, and forward it to further helpers; the helper's effects
+  belong to the entry's allocation. An annotated TensorView parameter is
+  device memory, since source spells no address space, and refuses it.
+  Barriers stay in the entry, since helpers cannot synchronize.
 
 No `workgroup_array` alias remains.
 
@@ -277,11 +288,38 @@ device TensorView    -> device scope
 Atomic scope is not a public argument. Atomic ordering remains represented in
 typed effects; initial public operations request `relaxed`, and a backend may
 strengthen but not weaken it. Barrier scope remains explicit because a barrier
-has no storage operand. `vd.workgroup_barrier()` requests an acquire-release
-workgroup-scope barrier; `vd.storage_barrier()` requests an acquire-release
-device-scope barrier. Both are compute-only and accept no arguments. A target
-without a legal requested scope rejects the operation during capability
-validation.
+has no storage operand. Both barriers are compute-only, accept no arguments,
+and synchronize the invocations of one workgroup with acquire-release
+ordering; they differ in the memory they order:
+
+- `vd.workgroup_barrier()` orders workgroup storage. A device TensorView read
+  after it must be of an element the same invocation wrote, or validation
+  rejects it.
+- `vd.storage_barrier()`, WGSL's `storageBarrier`, also orders device
+  TensorViews: the device writes of a workgroup's invocations before it are
+  visible to that workgroup's invocations after it. Validation then accepts a
+  read of another invocation's element, and the author asserts it was written
+  by the same workgroup.
+
+Writes of other workgroups are never visible within a launch; communicating
+them takes a multi-kernel graph. Every target implements both barriers:
+SPIR-V lowers `storage_barrier` to one `OpControlBarrier` at workgroup scope
+with uniform and workgroup memory semantics, which D3D12, OpenGL and Metal
+take through their translators, and a CUDA or CPU workgroup barrier already
+orders device memory within the workgroup.
+
+A workgroup barrier may sit only under conditions and loop bounds that every
+invocation of the workgroup evaluates alike. Validation proves this from the
+values' definitions: constants, parameters, `workgroup_id`, loop counters
+and carried values that only combine such values, and a `@vd.func` helper's
+result when the helper computes it only from such values and from those of its
+arguments that are uniform at the call. Validation runs before helpers are
+inlined, so it judges a result inside the helper. Anything loaded from storage
+or computed from a lane id counts as lane-varying. `vd.workgroup_uniform(x)`
+asserts that `x` is the same in every invocation, so a total read back from
+workgroup storage after a barrier can bound a loop that contains barriers. A
+value that does differ makes those barriers undefined. The analysis memoizes
+per value and per loop, so a long chain of unrolled branches costs linear time.
 
 ## 8. Vernon IR contract
 
@@ -338,4 +376,4 @@ backend/device capability validation needs them.
 ## 10. Conformance
 
 Tensor-family compile and runtime coverage is tracked by
-[`../testing/cross_backend_language_testing_plan.md`](../testing/cross_backend_language_testing_plan.md).
+[`../../plans/cross_backend_language_testing.md`](../../plans/cross_backend_language_testing.md).

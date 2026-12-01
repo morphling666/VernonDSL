@@ -60,7 +60,7 @@ bool canonicalComputeClosure(const llvm::json::Array &rawValues, const llvm::jso
             resultIds.insert(*after);
             const llvm::json::Object *storageRow = storages[static_cast<size_t>(*storage)].getAsObject();
             const std::optional<int64_t> initial = storageRow ? storageRow->getInteger("initial_value") : std::nullopt;
-            const llvm::json::Object *initialValue = initial ? findJsonObjectByIntegerId(rawValues, *initial) : nullptr;
+            const llvm::json::Object *initialValue = initial ? programValueById(rawValues, *initial) : nullptr;
             const llvm::json::Object *origin = initialValue ? initialValue->getObject("origin") : nullptr;
             if (initial && origin && origin->getString("tag") == "allocation")
                 operandIds.insert(*initial);
@@ -80,6 +80,45 @@ bool canonicalComputeClosure(const llvm::json::Array &rawValues, const llvm::jso
     for (int64_t value : resultIds)
         results.emplace_back(value);
     return true;
+}
+
+// The node's read access of the Value its dispatch reads its workgroup counts from, added unless a kernel argument
+// already reads it. A write of the Value by the same node would race the dispatch's read of its counts.
+std::optional<int64_t> countsAccess(int64_t counts, const std::map<int64_t, ProgramLogicalResource> &resources,
+                                    llvm::json::Array &accesses, std::optional<llvm::StringRef> node,
+                                    std::string &error) {
+    const std::string name = "compute node '" + node.value_or("").str() + "'";
+    for (auto [index, accessValue] : llvm::enumerate(accesses)) {
+        const llvm::json::Object *access = accessValue.getAsObject();
+        if (!access)
+            continue;
+        if (access->getString("tag") == "read" && access->getInteger("value") == counts)
+            return static_cast<int64_t>(index);
+        if (access->getInteger("before") == counts) {
+            error = name + " writes the Value it reads its workgroup counts from";
+            return std::nullopt;
+        }
+    }
+    const auto resource = resources.find(counts);
+    if (resource == resources.end() || resource->second.access != "read" || resource->second.storage < 0) {
+        error = name + " reads its workgroup counts from no read-only Storage";
+        return std::nullopt;
+    }
+    accesses.emplace_back(
+        llvm::json::Object{{"tag", "read"}, {"storage", resource->second.storage}, {"value", counts}});
+    return static_cast<int64_t>(accesses.size() - 1);
+}
+
+llvm::json::Object programTargetImplementation(const CanonicalProgramStage &compiled, llvm::json::Array endpoints,
+                                               const ProgramModuleMetadataCarriers &metadataCarriers) {
+    llvm::json::Object implementation{
+        {"target", compiled.targetImplementation.target},
+        {"metadata", copyJsonObject(compiled.targetImplementation.metadata)},
+        {"endpoints", std::move(endpoints)},
+    };
+    if (!metadataCarriers.empty())
+        implementation["metadata_carriers"] = physicalProgramMetadataCarriers(metadataCarriers);
+    return implementation;
 }
 
 } // namespace
@@ -128,14 +167,10 @@ bool lowerCanonicalProgramStages(const llvm::json::Array &rawValues, const std::
                     return false;
                 const std::string contractHash = canonicalJsonSha256(llvm::json::Value(copyJsonObject(stageContract)));
                 plan.stageContracts[requestId] = std::move(stageContract);
-                if (!graphicsPlan.implementationEndpoints.empty() || !compiled.targetImplementation.metadata.empty()) {
-                    llvm::json::Object implementation{
-                        {"target", compiled.targetImplementation.target},
-                        {"metadata", copyJsonObject(compiled.targetImplementation.metadata)},
-                    };
-                    implementation["endpoints"] = graphicsPlan.implementationEndpoints.take();
-                    plan.targetImplementations[requestId] = std::move(implementation);
-                }
+                if (!graphicsPlan.implementationEndpoints.empty() || !compiled.targetImplementation.metadata.empty() ||
+                    !graphicsPlan.metadataCarriers.empty())
+                    plan.targetImplementations[requestId] = programTargetImplementation(
+                        compiled, graphicsPlan.implementationEndpoints.take(), graphicsPlan.metadataCarriers);
                 plan.stages[requestId] = llvm::json::Object{{"operation", "graphics"}, {"contract_hash", contractHash}};
 
                 llvm::json::Array operands;
@@ -165,42 +200,42 @@ bool lowerCanonicalProgramStages(const llvm::json::Array &rawValues, const std::
             if (!prepareCanonicalComputeInterface(compiledEntry, rawValues, boundValues, nextSlot, error))
                 return false;
             ProgramComputeEndpointPlan computePlan;
-            if (!buildCanonicalComputeEndpoints(compiledEntry, rawValues, boundValues, resources, nextSlot, computePlan,
-                                                error))
+            if (!buildCanonicalComputeEndpoints(compiledEntry, rawValues, storages, boundValues, resources, nextSlot,
+                                                computePlan, error) ||
+                !applyProgramStorageUsageRequirements(storages, computePlan.storageUsageRequirements, error))
                 return false;
             llvm::json::Object stageContract;
             if (!buildCanonicalComputeStageContract(compiledEntry, compiledReflection, computePlan.endpoints.take(),
-                                                    std::move(computePlan.semanticMetadataCarrier), stageContract,
-                                                    error))
+                                                    computePlan.metadataCarriers, stageContract, error))
                 return false;
             const std::string contractHash = canonicalJsonSha256(llvm::json::Value(copyJsonObject(stageContract)));
             plan.stageContracts[requestId] = std::move(stageContract);
             if (!computePlan.implementationEndpoints.empty() || !compiled.targetImplementation.metadata.empty() ||
-                computePlan.physicalMetadataCarrier) {
-                llvm::json::Object implementation{
-                    {"target", compiled.targetImplementation.target},
-                    {"metadata", copyJsonObject(compiled.targetImplementation.metadata)},
-                };
-                implementation["endpoints"] = computePlan.implementationEndpoints.take();
-                if (computePlan.physicalMetadataCarrier)
-                    implementation["metadata_carrier"] = std::move(*computePlan.physicalMetadataCarrier);
-                plan.targetImplementations[requestId] = std::move(implementation);
-            }
+                !computePlan.metadataCarriers.empty())
+                plan.targetImplementations[requestId] = programTargetImplementation(
+                    compiled, computePlan.implementationEndpoints.take(), computePlan.metadataCarriers);
             plan.stages[requestId] = llvm::json::Object{{"operation", "compute"}, {"contract_hash", contractHash}};
+            llvm::json::Object operation{{"tag", "compute"}, {"workgroups", copyJsonArray(*workgroups)}};
+            if (std::optional<int64_t> counts = node->getInteger("workgroup_counts")) {
+                std::optional<int64_t> access =
+                    countsAccess(*counts, resources, computePlan.accesses.json(), node->getString("name"), error);
+                if (!access)
+                    return false;
+                operation["workgroup_counts"] = *access;
+            }
             llvm::json::Array operands;
             llvm::json::Array results;
             if (!canonicalComputeClosure(rawValues, storages, computePlan.endpointBindings.json(),
                                          computePlan.accesses.json(), *workgroups, operands, results, error))
                 return false;
-            canonicalNodes.emplace_back(llvm::json::Object{
-                {"id", node->getInteger("id").value_or(0)},
-                {"name", node->getString("name").value_or("").str()},
-                {"stage", requestId.str()},
-                {"operands", std::move(operands)},
-                {"results", std::move(results)},
-                {"bindings", computePlan.endpointBindings.take()},
-                {"accesses", computePlan.accesses.take()},
-                {"operation", llvm::json::Object{{"tag", "compute"}, {"workgroups", copyJsonArray(*workgroups)}}}});
+            canonicalNodes.emplace_back(llvm::json::Object{{"id", node->getInteger("id").value_or(0)},
+                                                           {"name", node->getString("name").value_or("").str()},
+                                                           {"stage", requestId.str()},
+                                                           {"operands", std::move(operands)},
+                                                           {"results", std::move(results)},
+                                                           {"bindings", computePlan.endpointBindings.take()},
+                                                           {"accesses", computePlan.accesses.take()},
+                                                           {"operation", std::move(operation)}});
         }
     }
     return true;

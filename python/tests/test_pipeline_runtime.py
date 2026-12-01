@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import dataclasses
 import gc
+import importlib.util
 import types
 import unittest
 import weakref
+from pathlib import Path
 from unittest import mock
 
 import numpy as np
@@ -27,8 +29,14 @@ from aggregate_vertex_shader import (
 from backend_test_matrix import BackendRequirements, backend_row, probe_backend, require_available
 from pipeline_shader import (
     OPTIONAL_IMAGE,
+    CascadeTable,
+    Placement,
+    array_layer_fragment,
+    array_uniform_fragment,
     colored_fragment,
+    coordinate_fragment,
     copy_static_tensor_value,
+    cube_array_fragment,
     cube_direction_fragment,
     depth_fragment,
     depth_vertex,
@@ -36,13 +44,23 @@ from pipeline_shader import (
     f16_attribute_vertex,
     f32_attribute_vertex,
     f64_attribute_vertex,
+    first_varying_fragment,
+    flat_coordinate_fragment,
+    half_pair_fragment,
     heightmap_fragment,
     heightmap_vertex,
     i32_attribute_vertex,
+    identifier_fetch_fragment,
+    identifier_mrt_fragment,
+    identifier_pair_fragment,
+    identifier_vertex,
     instanced_tensor_transform_vertex,
+    interpolation_fragment,
+    interpolation_vertex,
     mat2_vertex,
     matrix_elementwise_fragment,
     matrix_vertex,
+    mixed_inline_uniform_fragment,
     mixed_uniform_fragment,
     non_square_attribute_vertex,
     numpy_tensor_fragment,
@@ -50,12 +68,17 @@ from pipeline_shader import (
     optional_texture_fragment,
     oversized_tensor_attribute_vertex,
     rank_three_tensor_attribute_vertex,
+    runtime_indexed_uniform_fragment,
+    shared_sampler_fragment,
     solid_fragment,
+    spilled_matrix_vertex,
     static_tensor_fragment,
+    struct_matrix_vertex,
     translate_vertices,
     translated_vertex,
     triangle_vertex,
     u32_attribute_vertex,
+    unread_varying_fragment,
     volume_coordinate_fragment,
 )
 from vernon_dsl.diagnostics import ProgramCompileError
@@ -100,6 +123,22 @@ class RenderTargetTests(unittest.TestCase):
         self.assertFalse(hasattr(target, "attach_depth"))
         with self.assertRaisesRegex(TypeError, "either color or colors"):
             vd.render_pass(target, color=vd.load(), colors={0: vd.load()})
+
+    def test_color_clear_values_follow_the_target_component_class(self) -> None:
+        target = vd.RenderTarget.create(shape=(4, 4), color_formats={0: vd.rgba8_unorm, 1: vd.r32_uint})
+        identifiers = (0xFFFFFFFF, 2**24 + 1, np.uint32(7), 0)
+        use = vd.render_pass(target, colors={0: vd.clear((0.0, 0.0, 0.0, 1.0)), 1: vd.clear(identifiers)})
+        self.assertEqual(use.colors[1][1].clear_value, identifiers)
+        for invalid in ((0.5, 0, 0, 0), (2**32, 0, 0, 0), (-1, 0, 0, 0), (True, 0, 0, 0), (0, 0, 0)):
+            with (
+                self.subTest(invalid=invalid),
+                self.assertRaisesRegex(
+                    ValueError, r"r32_uint clear values must contain four integers in \[0, 4294967295\]"
+                ),
+            ):
+                vd.render_pass(target, colors={1: vd.clear(invalid)})
+        with self.assertRaisesRegex(ValueError, "four finite numbers"):
+            vd.render_pass(target, colors={0: vd.clear((float("nan"), 0.0, 0.0, 1.0))})
 
     def test_graphics_values_are_typed_and_immutable(self) -> None:
         state = vd.graphics_state(
@@ -287,6 +326,49 @@ def assert_depth_attachment_selects_nearest(test: unittest.TestCase) -> None:
     test.assertLess(int(pixel[1]), 10)
 
 
+def _fragment_discard_fixture() -> types.ModuleType:
+    path = Path(__file__).parents[2] / "source" / "tests" / "fixtures" / "fragment_discard_asset.py"
+    spec = importlib.util.spec_from_file_location("fragment_discard_asset", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def assert_fragment_discard_keeps_cleared_attachments(test: unittest.TestCase) -> None:
+    """Backends differ in framebuffer row origin, which flips the (x + y) parity of a downloaded row, so the dropped
+    pixels must form an exact checkerboard of either phase."""
+    fixture = _fragment_discard_fixture()
+    for name in ("checker_asset", "loop_and_helper_asset", "unreachable_asset"):
+        with test.subTest(asset=name):
+            color = vd.Texture.zeros(shape=(32, 32))
+            depth = vd.Texture.device(
+                shape=(32, 32),
+                format=vd.d32_float_s8_uint,
+                usage=("depth_stencil_attachment", "transfer_source"),
+            )
+            getattr(fixture, name).program(
+                render_pass=vd.render_pass(
+                    vd.RenderTarget.from_attachments(colors={0: color}, depth=depth),
+                    color=vd.clear((0.0, 0.0, 0.0, 0.0)),
+                    depth=vd.clear_depth(1.0),
+                ),
+                draw=vd.draw(vertex_count=3),
+                dynamic_state=vd.dynamic_state(stencil_reference=7),
+            )
+            pixels = color.to_numpy()
+            depth_stencil = depth.to_numpy()
+            rows, columns = np.indices((32, 32))
+            kept_parity = 1 if pixels[0, 0, 3] == 0 else 0
+            kept = (rows + columns) % 2 == kept_parity
+            np.testing.assert_array_equal(pixels[kept], np.broadcast_to((255, 64, 0, 255), (512, 4)))
+            np.testing.assert_array_equal(pixels[~kept], np.zeros((512, 4), dtype=np.uint8))
+            test.assertTrue(np.all(depth_stencil["depth"][kept] < 1.0))
+            np.testing.assert_array_equal(depth_stencil["depth"][~kept], np.ones(512, dtype=np.float32))
+            np.testing.assert_array_equal(depth_stencil["stencil"][kept], np.full(512, 7, dtype=np.uint8))
+            np.testing.assert_array_equal(depth_stencil["stencil"][~kept], np.zeros(512, dtype=np.uint8))
+
+
 def assert_rank_three_tensor_attribute_renders(test: unittest.TestCase) -> None:
     values = np.zeros((3, 2, 2, 3), dtype=np.float32)
     values[:, 0, 0, :2] = np.array(((-0.75, -0.75), (0.75, -0.75), (0.0, 0.75)), dtype=np.float32)
@@ -389,7 +471,7 @@ def assert_oversized_aggregate_attribute_reports_location_limit(test: unittest.T
         dtype=ComplexAggregateVertex,
     )
     target = vd.Texture.zeros(shape=(8, 8))
-    with test.assertRaisesRegex(RuntimeError, "location or format capabilities"):
+    with test.assertRaisesRegex(ValueError, "location or format capabilities"):
         vd.pipeline(oversized_aggregate_attribute_vertex, solid_fragment)(
             values=values, render_pass=render_target(target)
         )
@@ -474,6 +556,44 @@ def assert_matrix_uniform_transforms_vertices(test: unittest.TestCase) -> None:
 
     pixels = target.to_numpy()
     test.assertGreater(int(pixels[32, 48, 0]), 240)
+    test.assertEqual(tuple(pixels[32, 16]), (0, 0, 0, 0))
+
+
+def assert_spilled_matrix_uniform_transforms_vertices(test: unittest.TestCase) -> None:
+    positions = vd.storage.from_numpy(np.array(((-0.75, -0.75), (0.75, -0.75), (0.0, 0.75)), dtype=np.float32))
+    model = np.eye(4, dtype=np.float32)
+    model[0, 3] = 0.65
+    target = vd.Texture.zeros(shape=(64, 64))
+
+    vd.pipeline(spilled_matrix_vertex, solid_fragment)(
+        position=positions,
+        projection=np.eye(4, dtype=np.float32),
+        view=np.eye(4, dtype=np.float32),
+        model=model,
+        render_pass=render_target(target),
+    )
+
+    pixels = target.to_numpy()
+    test.assertGreater(int(pixels[32, 48, 0]), 240)
+    test.assertEqual(tuple(pixels[32, 16]), (0, 0, 0, 0))
+
+
+def assert_struct_matrix_uniform_transforms_vertices(test: unittest.TestCase) -> None:
+    positions = vd.storage.from_numpy(np.array(((-0.75, -0.75), (0.75, -0.75), (0.0, 0.75)), dtype=np.float32))
+    transform = np.eye(4, dtype=np.float32)
+    transform[0, 3] = 0.65
+    target = vd.Texture.zeros(shape=(64, 64))
+
+    vd.pipeline(struct_matrix_vertex, solid_fragment)(
+        position=positions,
+        placement=Placement(vd.f32(0.5), transform),
+        render_pass=render_target(target),
+    )
+
+    # The halved triangle spans x in [0.275, 1.025] only when the translation is read from row 0, column 3.
+    pixels = target.to_numpy()
+    test.assertGreater(int(pixels[32, 48, 0]), 240)
+    test.assertEqual(tuple(pixels[32, 36]), (0, 0, 0, 0))
     test.assertEqual(tuple(pixels[32, 16]), (0, 0, 0, 0))
 
 
@@ -582,6 +702,60 @@ def assert_three_dimensional_texture_samples(test: unittest.TestCase) -> None:
         np.testing.assert_allclose(target.to_numpy()[4, 4], color, atol=1)
 
 
+def assert_array_textures_sample_layers(test: unittest.TestCase) -> None:
+    positions = vd.storage.from_numpy(np.array(((-0.75, -0.75), (0.75, -0.75), (0.0, 0.75)), dtype=np.float32))
+    sampler = vd.sampler(address="clamp_to_edge")
+    colors = np.array(((255, 32, 16, 255), (24, 64, 255, 255), (16, 200, 40, 255)), dtype=np.uint8)
+    layers = np.broadcast_to(colors[:, None, None, :], (3, 2, 2, 4)).copy()
+    image = vd.Texture.array(layers)
+    test.assertEqual((image.shape, image.array_layers), ((2, 2), 3))
+    np.testing.assert_array_equal(image.to_numpy(), layers)
+
+    render_array = vd.pipeline(triangle_vertex, array_layer_fragment)
+    render_flat = vd.pipeline(triangle_vertex, flat_coordinate_fragment)
+    for layer, color in enumerate(colors):
+        target = vd.Texture.zeros(shape=(8, 8))
+        render_array(
+            position=positions,
+            coordinate=np.array((0.5, 0.5, float(layer)), dtype=np.float32),
+            image=image,
+            sampler=sampler,
+            render_pass=render_target(target),
+        )
+        np.testing.assert_array_equal(target.to_numpy()[4, 4], color)
+
+        target = vd.Texture.zeros(shape=(8, 8))
+        render_flat(
+            position=positions,
+            uv=np.array((0.5, 0.5), dtype=np.float32),
+            image=image.view(dimension="2d", base_array_layer=layer, array_layer_count=1),
+            sampler=sampler,
+            render_pass=render_target(target),
+        )
+        np.testing.assert_array_equal(target.to_numpy()[4, 4], color)
+
+    # Face 0 is +X; cube c owns layers 6c..6c+5.
+    faces = np.zeros((12, 2, 2, 4), dtype=np.uint8)
+    faces[0] = colors[0]
+    faces[6] = colors[1]
+    cubes = vd.Texture.cube_array(faces)
+    test.assertEqual((cubes.shape, cubes.array_layers), ((2, 2), 12))
+    render_cubes = vd.pipeline(triangle_vertex, cube_array_fragment)
+    for cube, color in enumerate(colors[:2]):
+        target = vd.Texture.zeros(shape=(8, 8))
+        render_cubes(
+            position=positions,
+            direction=np.array((1.0, 0.0, 0.0, float(cube)), dtype=np.float32),
+            image=cubes,
+            sampler=sampler,
+            render_pass=render_target(target),
+        )
+        np.testing.assert_array_equal(target.to_numpy()[4, 4], color)
+
+    with test.assertRaisesRegex(ValueError, r"\(6 \* cubes, size, size, 4\)"):
+        vd.Texture.cube_array(np.zeros((7, 2, 2, 4), dtype=np.uint8))
+
+
 def assert_vertex_heightmap_sampling(test: unittest.TestCase) -> None:
     positions = vd.storage.from_numpy(np.array(((-0.75, -0.75), (0.75, -0.75), (0.0, 0.75)), dtype=np.float32))
     coordinates = vd.storage.from_numpy(np.array(((0.0, 0.0), (1.0, 0.0), (0.5, 1.0)), dtype=np.float32))
@@ -598,6 +772,192 @@ def assert_vertex_heightmap_sampling(test: unittest.TestCase) -> None:
     )
 
     np.testing.assert_allclose(target.to_numpy()[8, 8], texel, atol=1)
+
+
+def assert_one_sampler_samples_two_textures(test: unittest.TestCase) -> None:
+    positions = vd.storage.from_numpy(np.array(((-0.75, -0.75), (0.75, -0.75), (0.0, 0.75)), dtype=np.float32))
+    base = vd.Texture.from_numpy(np.full((2, 2, 4), (100, 20, 0, 255), dtype=np.uint8))
+    detail = vd.Texture.from_numpy(np.full((2, 2, 4), (20, 100, 60, 0), dtype=np.uint8))
+    target = vd.Texture.zeros(shape=(8, 8))
+    vd.pipeline(triangle_vertex, shared_sampler_fragment)(
+        position=positions,
+        uv=np.array((0.5, 0.5), dtype=np.float32),
+        base=base,
+        detail=detail,
+        sampler=vd.sampler(address="clamp_to_edge"),
+        render_pass=render_target(target),
+    )
+    np.testing.assert_allclose(target.to_numpy()[4, 4], (120, 120, 60, 255), atol=1)
+
+
+def assert_sampled_identifiers_are_fetched_exactly(test: unittest.TestCase) -> None:
+    covering = vd.storage.from_numpy(np.array(((-1.0, -1.0), (3.0, -1.0), (-1.0, 3.0)), dtype=np.float32))
+    texels = np.array(
+        (0xFFFFFFFF, 2**24 + 1, 0x89ABCDEF, 0x80000000, 0, 1, 2**24, 2**31 - 1)
+        + tuple(0x01000000 + 0x00F0F0F1 * index for index in range(8)),
+        dtype=np.uint32,
+    ).reshape(4, 4)
+    target = vd.Texture.zeros(shape=(4, 4), format=vd.r32_uint)
+    render_pass = vd.render_pass(vd.RenderTarget.from_attachments(colors={0: target}), color=vd.clear((0, 0, 0, 0)))
+    render = vd.pipeline(triangle_vertex, identifier_fetch_fragment)
+
+    render(
+        position=covering,
+        identifiers=vd.Texture.from_numpy(texels, format=vd.r32_uint),
+        render_pass=render_pass,
+    )
+    np.testing.assert_array_equal(target.to_numpy().reshape(4, 4), texels // 7 + texels % 7 * np.uint32(0x20000000))
+
+    with test.assertRaisesRegex(ValueError, "does not provide the uint sample result class of its sampled Texture"):
+        render(position=covering, identifiers=vd.Texture.zeros(shape=(4, 4)), render_pass=render_pass)
+
+
+IDENTIFIER_BASE = (1 << 24) + 1
+ALL_BITS = 0xFFFFFFFF
+
+
+def _identifier_draw_inputs(covered: bool) -> tuple[vd.TensorStorage, vd.TensorStorage]:
+    corners = ((-1.0, -1.0), (3.0, -1.0), (-1.0, 3.0)) if covered else ((2.0, 2.0), (3.0, 2.0), (2.0, 3.0))
+    positions = vd.storage.from_numpy(np.array(corners, dtype=np.float32))
+    return positions, vd.storage.from_numpy(np.full(3, IDENTIFIER_BASE, dtype=np.uint32))
+
+
+def _expected_identifiers(shape: tuple[int, int]) -> np.ndarray:
+    rows, columns = np.indices(shape, dtype=np.uint64)
+    return (IDENTIFIER_BASE + columns * 0x40000000 + rows).astype(np.uint32)
+
+
+def assert_mrt_writes_exact_identifiers(test: unittest.TestCase) -> None:
+    color = vd.Texture.zeros(shape=(4, 4))
+    identifiers = vd.Texture.zeros(shape=(4, 4), format=vd.r32_uint)
+    target = vd.RenderTarget.from_attachments(colors={0: color, 1: identifiers})
+    render = vd.pipeline(identifier_vertex, identifier_mrt_fragment)
+
+    position, base = _identifier_draw_inputs(covered=True)
+    render(
+        position=position,
+        base=base,
+        render_pass=vd.render_pass(target, colors={0: vd.clear((0.0, 0.0, 0.0, 0.0)), 1: vd.clear((0, 0, 0, 0))}),
+    )
+    np.testing.assert_array_equal(identifiers.to_numpy().reshape(4, 4), _expected_identifiers((4, 4)))
+    np.testing.assert_array_equal(color.to_numpy(), np.broadcast_to(np.array((255, 64, 0, 255), np.uint8), (4, 4, 4)))
+
+    position, base = _identifier_draw_inputs(covered=False)
+    render(
+        position=position,
+        base=base,
+        render_pass=vd.render_pass(
+            target, colors={0: vd.clear((0.0, 0.0, 0.0, 0.0)), 1: vd.clear((ALL_BITS, 0, 0, 0))}
+        ),
+    )
+    np.testing.assert_array_equal(identifiers.to_numpy().reshape(4, 4), np.full((4, 4), ALL_BITS, np.uint32))
+
+
+def assert_identifier_pairs_round_trip(test: unittest.TestCase) -> None:
+    pairs = vd.Texture.zeros(shape=(4, 4), format=vd.rg32_uint)
+    target = vd.RenderTarget.from_attachments(colors={0: pairs})
+    render = vd.pipeline(identifier_vertex, identifier_pair_fragment)
+
+    position, base = _identifier_draw_inputs(covered=True)
+    render(position=position, base=base, render_pass=vd.render_pass(target, color=vd.clear((0, 0, 0, 0))))
+    rows, columns = np.indices((4, 4), dtype=np.uint64)
+    expected = np.stack(
+        (_expected_identifiers((4, 4)), (ALL_BITS - columns * 0x01010101 - rows).astype(np.uint32)), axis=-1
+    )
+    np.testing.assert_array_equal(pairs.to_numpy().reshape(4, 4, 2), expected)
+
+    position, base = _identifier_draw_inputs(covered=False)
+    render(
+        position=position,
+        base=base,
+        render_pass=vd.render_pass(target, color=vd.clear((ALL_BITS, 0x89ABCDEF, 0, 0))),
+    )
+    np.testing.assert_array_equal(
+        pairs.to_numpy().reshape(4, 4, 2),
+        np.broadcast_to(np.array((ALL_BITS, 0x89ABCDEF), np.uint32), (4, 4, 2)),
+    )
+
+
+def assert_half_pairs_round_trip(test: unittest.TestCase) -> None:
+    pairs = vd.Texture.zeros(shape=(4, 4), format=vd.rg16_float)
+    position, base = _identifier_draw_inputs(covered=True)
+    vd.pipeline(identifier_vertex, half_pair_fragment)(
+        position=position,
+        base=base,
+        render_pass=vd.render_pass(vd.RenderTarget.from_attachments(colors={0: pairs}), color=vd.clear((0, 0, 0, 0))),
+    )
+    rows, columns = np.indices((4, 4), dtype=np.float32) + 0.5
+    expected = np.stack(((columns - 2.0) * 0.001, rows * -0.25), axis=-1)
+    # Render targets may convert to half-float by truncation as well as by rounding.
+    np.testing.assert_allclose(pairs.to_numpy().reshape(4, 4, 2), expected, rtol=2.0**-10)
+
+
+def assert_varyings_follow_their_interpolation(test: unittest.TestCase) -> None:
+    size = 16
+    corners = np.array(((-0.9, -0.9), (0.9, -0.9), (-0.9, 0.9)), dtype=np.float64)
+    depth = np.array((1.0, 4.0, 2.0))
+    # The provoking vertex is the first one on Vulkan, D3D12 and Metal but the last one on OpenGL.
+    values = np.array((0.75, 0.25, 0.75))
+    clip = np.concatenate((corners * depth[:, None], np.zeros((3, 1)), depth[:, None]), axis=1)
+    target = vd.Texture.zeros(shape=(size, size), format=vd.rgba32_float)
+
+    vd.pipeline(interpolation_vertex, interpolation_fragment)(
+        position=vd.storage.from_numpy(clip.astype(np.float32)),
+        value=vd.storage.from_numpy(values.astype(np.float32)),
+        render_pass=render_target(target),
+    )
+
+    # Row 0 of a readback is the top of the target, at normalized device y = +1.
+    rows, columns = np.indices((size, size))
+    centers = np.stack((2.0 * (columns + 0.5) / size - 1.0, 1.0 - 2.0 * (rows + 0.5) / size), axis=-1)
+    edges = corners[1:] - corners[0]
+    screen = np.linalg.solve(edges.T, (centers - corners[0]).reshape(-1, 2).T).T.reshape(size, size, 2)
+    weights = np.concatenate((1.0 - screen.sum(axis=-1, keepdims=True), screen), axis=-1)
+    interior = (weights > 0.05).all(axis=-1)
+    linear = weights @ values
+    perspective = (weights / depth) @ values / (weights / depth).sum(axis=-1)
+
+    pixels = target.to_numpy()[interior]
+    test.assertGreater(int(interior.sum()), 20)
+    test.assertGreater(float(np.abs(perspective - linear)[interior].max()), 0.05)
+    np.testing.assert_allclose(pixels[:, 0], perspective[interior], atol=1e-4)
+    np.testing.assert_allclose(pixels[:, 1], linear[interior], atol=1e-4)
+    np.testing.assert_array_equal(pixels[:, 2], np.full(pixels.shape[0], 0.75, np.float32))
+
+
+def assert_fragments_link_with_varyings_they_do_not_read(test: unittest.TestCase) -> None:
+    # A fragment may leave vertex outputs unread: one it declares, every one while it reads only the position, or
+    # those after the ones it declares.
+    position, base = _identifier_draw_inputs(covered=True)
+    rows, columns = np.indices((4, 4), dtype=np.float32) + 0.5
+    for fragment in (unread_varying_fragment, coordinate_fragment):
+        unread = vd.Texture.zeros(shape=(4, 4), format=vd.rgba32_float)
+        vd.pipeline(identifier_vertex, fragment)(position=position, base=base, render_pass=render_target(unread))
+        np.testing.assert_array_equal(unread.to_numpy()[..., 0], columns)
+        np.testing.assert_array_equal(unread.to_numpy()[..., 1], rows)
+
+    clip = np.array(((-1.0, -1.0, 0.0, 1.0), (3.0, -1.0, 0.0, 1.0), (-1.0, 3.0, 0.0, 1.0)), np.float32)
+    first = vd.Texture.zeros(shape=(4, 4), format=vd.rgba32_float)
+    vd.pipeline(interpolation_vertex, first_varying_fragment)(
+        position=vd.storage.from_numpy(clip),
+        value=vd.storage.from_numpy(np.full(3, 0.5, np.float32)),
+        render_pass=render_target(first),
+    )
+    np.testing.assert_array_equal(first.to_numpy()[..., 0], np.full((4, 4), 0.5, np.float32))
+
+
+def assert_front_face_follows_normalized_device_winding(test: unittest.TestCase) -> None:
+    counter_clockwise = vd.storage.from_numpy(np.array(((-0.75, -0.75), (0.75, -0.75), (0.0, 0.75)), np.float32))
+    for front_face, drawn in ((vd.FrontFace.COUNTER_CLOCKWISE, True), (vd.FrontFace.CLOCKWISE, False)):
+        target = vd.Texture.zeros(shape=(8, 8))
+        state = vd.graphics_state(
+            rasterization=vd.RasterizationState(cull_mode=vd.CullMode.BACK, front_face=front_face)
+        )
+        vd.pipeline(triangle_vertex, solid_fragment, state=state)(
+            position=counter_clockwise, render_pass=render_target(target)
+        )
+        with test.subTest(front_face=front_face):
+            test.assertEqual(int(target.to_numpy()[4, 4, 3]), 255 if drawn else 0)
 
 
 def assert_inactive_texture_binding_renders(test: unittest.TestCase) -> None:
@@ -738,6 +1098,88 @@ def assert_numpy_tensor_fragment_renders(test: unittest.TestCase) -> None:
     )
 
 
+def assert_array_uniform_fragment_renders(test: unittest.TestCase) -> None:
+    positions = vd.storage.from_numpy(np.array(((-0.75, -0.75), (0.75, -0.75), (0.0, 0.75)), dtype=np.float32))
+    grid = np.linspace(0.1, 0.9, 30, dtype=np.float32).reshape(5, 6)
+    ramp = np.linspace(0.2, 0.6, 8, dtype=np.float32)
+    scale = np.float32(0.5)
+    target = vd.Texture.zeros(shape=(32, 32))
+
+    vd.pipeline(triangle_vertex, array_uniform_fragment)(
+        position=positions,
+        grid=grid,
+        ramp=ramp,
+        scale=scale,
+        render_pass=render_target(target),
+    )
+
+    expected = np.array((grid[0, 1] * scale, grid[4, 5], ramp[6], ramp[7]), dtype=np.float32)
+    np.testing.assert_allclose(
+        target.to_numpy()[16, 16],
+        np.rint(expected * 255.0).astype(np.uint8),
+        rtol=0.0,
+        atol=1,
+    )
+
+
+def assert_runtime_indexed_uniform_renders(test: unittest.TestCase) -> None:
+    positions = vd.storage.from_numpy(np.array(((-0.75, -0.75), (0.75, -0.75), (0.0, 0.75)), dtype=np.float32))
+    matrices = np.linspace(0.05, 0.95, 32, dtype=np.float32).reshape(2, 4, 4)
+    splits = np.array((0.15, 0.35, 0.55, 0.75), dtype=np.float32)
+    bias = np.float32(0.25)
+    weights = np.array((0.1, 0.3, 0.6, 0.9), dtype=np.float32)
+    selector = 1
+    target = vd.Texture.zeros(shape=(32, 32))
+
+    vd.pipeline(triangle_vertex, runtime_indexed_uniform_fragment)(
+        position=positions,
+        table=CascadeTable(matrices, splits, vd.f32(bias), weights, vd.u32(selector)),
+        render_pass=render_target(target),
+    )
+
+    local = np.array((bias, splits[0], splits[3]), dtype=np.float32)
+    expected = np.array(
+        (matrices[selector, 2, 3], splits[selector + 1], weights[selector + 2], local[selector]),
+        dtype=np.float32,
+    )
+    np.testing.assert_allclose(
+        target.to_numpy()[16, 16],
+        np.rint(expected * 255.0).astype(np.uint8),
+        rtol=0.0,
+        atol=1,
+    )
+
+
+def assert_mixed_inline_uniforms_render(test: unittest.TestCase) -> None:
+    positions = vd.storage.from_numpy(np.array(((-0.75, -0.75), (0.75, -0.75), (0.0, 0.75)), dtype=np.float32))
+    bias = np.float32(0.1)
+    tint = np.array((0.2, 0.9, 0.3), dtype=np.float32)
+    basis = np.array(((0.5, 0.1), (0.2, 0.4)), dtype=np.float32)
+    gain = np.float32(2.0)
+    shift = np.array((0.6, 0.8), dtype=np.float32)
+    target = vd.Texture.zeros(shape=(32, 32))
+
+    vd.pipeline(triangle_vertex, mixed_inline_uniform_fragment)(
+        position=positions,
+        bias=bias,
+        tint=tint,
+        basis=basis,
+        gain=gain,
+        shift=shift,
+        render_pass=render_target(target),
+    )
+
+    # The 2x2 matrix needs 16-byte columns and the vec3 starts a new 16-byte register, so loose HLSL packing,
+    # tight std430 matrix columns, or a transposed matrix each change at least one channel.
+    expected = np.concatenate(((bias + tint[0], tint[2] * gain), basis @ shift)).astype(np.float32)
+    np.testing.assert_allclose(
+        target.to_numpy()[16, 16],
+        np.rint(expected * 255.0).astype(np.uint8),
+        rtol=0.0,
+        atol=1,
+    )
+
+
 def assert_static_tensor_compute_argument(test: unittest.TestCase) -> None:
     output = vd.storage.from_numpy(np.full(12, -99.0, dtype=np.float32))
     singleton = np.array((0.125,), dtype=np.float32)
@@ -819,25 +1261,24 @@ class PipelineContractTests(unittest.TestCase):
     def test_owned_gl_context_is_selected_and_retained(self) -> None:
         runtime_calls: list[tuple[object, ...]] = []
 
-        class FakeRhiHost:
+        class FakeHalDevice:
             def create_runtime(self) -> object:
                 return types.SimpleNamespace(capabilities={"available": True})
 
             @staticmethod
             def create_owned_opengl(*arguments: object) -> object:
                 runtime_calls.append(arguments)
-                return FakeRhiHost()
+                return FakeHalDevice()
 
         fake_native = types.SimpleNamespace(
-            RhiHost=FakeRhiHost,
-            RhiBackend=types.SimpleNamespace(OPENGL=3, OPENGL_ES=4),
+            HalDevice=FakeHalDevice,
             RuntimeBackend=types.SimpleNamespace(CPU=0, CUDA=1, VULKAN=2, OPENGL=3, OPENGL_ES=4),
         )
         previous_default = runtime_module._registry._default
         try:
             with mock.patch.object(runtime_module, "_native", fake_native):
                 session = vd.init(arch=vd.opengl)
-                self.assertIsNotNone(session.rhi_host)
+                self.assertIsInstance(session.device, FakeHalDevice)
                 self.assertEqual(runtime_calls[-1], (3, 4, 3))
                 vd.init(arch=vd.opengles)
                 self.assertEqual(runtime_calls[-1], (4, 3, 1))
@@ -845,7 +1286,7 @@ class PipelineContractTests(unittest.TestCase):
             runtime_module._registry._default = previous_default
 
     def test_registered_context_takes_priority_over_owned_factory(self) -> None:
-        class FakeRhiHost:
+        class FakeHalDevice:
             calls: list[tuple[object, ...]] = []
 
             def create_runtime(self) -> object:
@@ -853,12 +1294,11 @@ class PipelineContractTests(unittest.TestCase):
 
             @staticmethod
             def create_external_opengl(*arguments: object) -> object:
-                FakeRhiHost.calls.append(arguments)
-                return FakeRhiHost()
+                FakeHalDevice.calls.append(arguments)
+                return FakeHalDevice()
 
         fake_native = types.SimpleNamespace(
-            RhiHost=FakeRhiHost,
-            RhiBackend=types.SimpleNamespace(OPENGL=3, OPENGL_ES=4),
+            HalDevice=FakeHalDevice,
             RuntimeBackend=types.SimpleNamespace(CPU=0, CUDA=1, VULKAN=2, OPENGL=3, OPENGL_ES=4),
         )
         registry = runtime_module._registry
@@ -875,7 +1315,7 @@ class PipelineContractTests(unittest.TestCase):
             )
             with mock.patch.object(runtime_module, "_native", fake_native):
                 vd.init(arch=vd.opengl)
-                self.assertEqual(FakeRhiHost.calls[-1], (3, 21, 22, 23, 3, 3))
+                self.assertEqual(FakeHalDevice.calls[-1], (3, 21, 22, 23, 3, 3))
         finally:
             with registry._lock:
                 registry._default = previous_default
@@ -909,7 +1349,7 @@ class OpenGLPipelineTests(unittest.TestCase):
     def test_oversized_tensor_attribute_reports_device_location_limit(self) -> None:
         values = vd.storage.from_numpy(np.zeros((3, 8, 8, 4), dtype=np.float32))
         target = vd.Texture.zeros(shape=(8, 8))
-        with self.assertRaisesRegex(RuntimeError, "location or format capabilities"):
+        with self.assertRaisesRegex(ValueError, "location or format capabilities"):
             vd.pipeline(oversized_tensor_attribute_vertex, solid_fragment)(
                 value=values, render_pass=render_target(target)
             )
@@ -962,13 +1402,10 @@ class OpenGLPipelineTests(unittest.TestCase):
             render_pass=render_pass,
             dynamic_state=dynamic_state,
         )
-        compiled = next(iter(render._cache._partition(vd.current_session()).snapshot.values()))
-        initial_telemetry = dict(compiled.specialization.binding_telemetry)
+        specializations = dict(render._cache._partition(vd.current_session()).snapshot)
         target.upload(np.zeros((32, 32, 4), dtype=np.uint8))
         render(position=positions, render_pass=render_pass, dynamic_state=dynamic_state)
-        reused_telemetry = dict(compiled.specialization.binding_telemetry)
-        self.assertEqual(reused_telemetry["prepare_count"], initial_telemetry["prepare_count"])
-        self.assertEqual(reused_telemetry["upload_bytes"], initial_telemetry["upload_bytes"])
+        self.assertEqual(dict(render._cache._partition(vd.current_session()).snapshot), specializations)
         self.assertGreater(int(target.to_numpy()[16, 16, 0]), 240)
 
         invalid = vd.RenderTarget.from_attachments(
@@ -992,8 +1429,17 @@ class OpenGLPipelineTests(unittest.TestCase):
     def test_depth_attachment_selects_nearest_fragment(self) -> None:
         assert_depth_attachment_selects_nearest(self)
 
+    def test_fragment_discard_keeps_cleared_attachments(self) -> None:
+        assert_fragment_discard_keeps_cleared_attachments(self)
+
     def test_matrix_uniform_transforms_vertices(self) -> None:
         assert_matrix_uniform_transforms_vertices(self)
+
+    def test_spilled_matrix_uniform_transforms_vertices(self) -> None:
+        assert_spilled_matrix_uniform_transforms_vertices(self)
+
+    def test_struct_matrix_uniform_transforms_vertices(self) -> None:
+        assert_struct_matrix_uniform_transforms_vertices(self)
 
     def test_mixed_uniform_layout_renders(self) -> None:
         assert_mixed_uniform_layout_renders(self)
@@ -1004,8 +1450,35 @@ class OpenGLPipelineTests(unittest.TestCase):
     def test_three_dimensional_texture_samples(self) -> None:
         assert_three_dimensional_texture_samples(self)
 
+    def test_array_textures_sample_layers(self) -> None:
+        assert_array_textures_sample_layers(self)
+
     def test_vertex_shader_samples_heightmap_with_explicit_lod(self) -> None:
         assert_vertex_heightmap_sampling(self)
+
+    def test_one_sampler_samples_two_textures(self) -> None:
+        assert_one_sampler_samples_two_textures(self)
+
+    def test_sampled_identifiers_are_fetched_exactly(self) -> None:
+        assert_sampled_identifiers_are_fetched_exactly(self)
+
+    def test_mrt_writes_exact_identifiers(self) -> None:
+        assert_mrt_writes_exact_identifiers(self)
+
+    def test_identifier_pairs_round_trip(self) -> None:
+        assert_identifier_pairs_round_trip(self)
+
+    def test_half_pairs_round_trip(self) -> None:
+        assert_half_pairs_round_trip(self)
+
+    def test_varyings_follow_their_interpolation(self) -> None:
+        assert_varyings_follow_their_interpolation(self)
+
+    def test_fragments_link_with_varyings_they_do_not_read(self) -> None:
+        assert_fragments_link_with_varyings_they_do_not_read(self)
+
+    def test_front_face_follows_normalized_device_winding(self) -> None:
+        assert_front_face_follows_normalized_device_winding(self)
 
     def test_inactive_texture_binding_renders(self) -> None:
         assert_inactive_texture_binding_renders(self)
@@ -1024,6 +1497,15 @@ class OpenGLPipelineTests(unittest.TestCase):
 
     def test_numpy_tensor_fragment_renders(self) -> None:
         assert_numpy_tensor_fragment_renders(self)
+
+    def test_array_uniform_fragment_renders(self) -> None:
+        assert_array_uniform_fragment_renders(self)
+
+    def test_runtime_indexed_uniform_renders(self) -> None:
+        assert_runtime_indexed_uniform_renders(self)
+
+    def test_mixed_inline_uniforms_render(self) -> None:
+        assert_mixed_inline_uniforms_render(self)
 
     def test_static_tensor_compute_argument(self) -> None:
         assert_static_tensor_compute_argument(self)
@@ -1065,7 +1547,7 @@ class OpenGLPipelineTests(unittest.TestCase):
         self.assertGreater(int(target.to_numpy()[8, 8, 0]), 240)
 
     @staticmethod
-    def _advanced_inputs() -> tuple[vd.Tensor, vd.Tensor, vd.Tensor]:
+    def _advanced_inputs() -> tuple[vd.TensorStorage, vd.TensorStorage, vd.TensorStorage]:
         positions = vd.storage.from_numpy(
             np.array(
                 ((-0.25, -0.25), (0.25, -0.25), (0.25, 0.25), (-0.25, 0.25)),
@@ -1128,7 +1610,7 @@ class OpenGLPipelineTests(unittest.TestCase):
             advanced_fragment,
             specializations={vd.feature("UNKNOWN"): True},
         )
-        with self.assertRaisesRegex(vd.CompileError, "undeclared feature"):
+        with self.assertRaisesRegex(vd.CompileError, "undeclared specialization"):
             unknown(
                 position=positions,
                 offset=offsets,
@@ -1149,7 +1631,7 @@ class OpenGLPipelineTests(unittest.TestCase):
         )
         self.assertGreater(int(target.to_numpy()[16, 16, 0]), 240)
 
-        vertices = vd.TensorStorage.zeros(dtype=InterleavedVertex, shape=(3,))
+        vertices = vd.storage.zeros(dtype=InterleavedVertex, shape=(3,))
         vertices.field("position").copy_from_numpy(
             np.array(((-0.75, -0.75), (0.75, -0.75), (0.0, 0.75)), dtype=np.float32)
         )
@@ -1180,6 +1662,9 @@ class OpenGLESPipelineTests(unittest.TestCase):
             )
         )
 
+    def test_fragment_discard_keeps_cleared_attachments(self) -> None:
+        assert_fragment_discard_keeps_cleared_attachments(self)
+
     def test_rank_three_tensor_attribute_arithmetic_renders(self) -> None:
         assert_rank_three_tensor_attribute_renders(self)
 
@@ -1198,6 +1683,30 @@ class OpenGLESPipelineTests(unittest.TestCase):
     def test_vertex_shader_samples_heightmap_with_explicit_lod(self) -> None:
         assert_vertex_heightmap_sampling(self)
 
+    def test_one_sampler_samples_two_textures(self) -> None:
+        assert_one_sampler_samples_two_textures(self)
+
+    def test_sampled_identifiers_are_fetched_exactly(self) -> None:
+        assert_sampled_identifiers_are_fetched_exactly(self)
+
+    def test_mrt_writes_exact_identifiers(self) -> None:
+        assert_mrt_writes_exact_identifiers(self)
+
+    def test_identifier_pairs_round_trip(self) -> None:
+        assert_identifier_pairs_round_trip(self)
+
+    def test_half_pairs_round_trip(self) -> None:
+        assert_half_pairs_round_trip(self)
+
+    def test_varyings_follow_their_interpolation(self) -> None:
+        assert_varyings_follow_their_interpolation(self)
+
+    def test_fragments_link_with_varyings_they_do_not_read(self) -> None:
+        assert_fragments_link_with_varyings_they_do_not_read(self)
+
+    def test_front_face_follows_normalized_device_winding(self) -> None:
+        assert_front_face_follows_normalized_device_winding(self)
+
 
 class VulkanPipelineTests(unittest.TestCase):
     def test_aggregate_attribute_renders(self) -> None:
@@ -1209,12 +1718,12 @@ class VulkanPipelineTests(unittest.TestCase):
         render = vd.pipeline(triangle_vertex, solid_fragment)
         positions = vd.storage.from_numpy(np.array(((-0.75, -0.75), (0.75, -0.75), (0.0, 0.75)), dtype=np.float32))
         target = vd.Texture.zeros(shape=(16, 16))
-        _native._testing_set_program_failure("completion")
+        _native._testing_fail_schedule_waits(1)
         try:
             with self.assertRaisesRegex(RuntimeError, "wait failure"):
                 render(position=positions, render_pass=render_target(target))
         finally:
-            _native._testing_set_program_failure("")
+            _native._testing_fail_schedule_waits(0)
         with self.assertRaisesRegex(RuntimeError, "poisoned"):
             target.to_numpy()
         replacement = np.zeros((16, 16, 4), dtype=np.uint8)
@@ -1256,8 +1765,17 @@ class VulkanPipelineTests(unittest.TestCase):
     def test_depth_attachment_selects_nearest_fragment(self) -> None:
         assert_depth_attachment_selects_nearest(self)
 
+    def test_fragment_discard_keeps_cleared_attachments(self) -> None:
+        assert_fragment_discard_keeps_cleared_attachments(self)
+
     def test_matrix_uniform_transforms_vertices(self) -> None:
         assert_matrix_uniform_transforms_vertices(self)
+
+    def test_spilled_matrix_uniform_transforms_vertices(self) -> None:
+        assert_spilled_matrix_uniform_transforms_vertices(self)
+
+    def test_struct_matrix_uniform_transforms_vertices(self) -> None:
+        assert_struct_matrix_uniform_transforms_vertices(self)
 
     def test_mixed_uniform_layout_renders(self) -> None:
         assert_mixed_uniform_layout_renders(self)
@@ -1268,8 +1786,35 @@ class VulkanPipelineTests(unittest.TestCase):
     def test_three_dimensional_texture_samples(self) -> None:
         assert_three_dimensional_texture_samples(self)
 
+    def test_array_textures_sample_layers(self) -> None:
+        assert_array_textures_sample_layers(self)
+
     def test_vertex_shader_samples_heightmap_with_explicit_lod(self) -> None:
         assert_vertex_heightmap_sampling(self)
+
+    def test_one_sampler_samples_two_textures(self) -> None:
+        assert_one_sampler_samples_two_textures(self)
+
+    def test_sampled_identifiers_are_fetched_exactly(self) -> None:
+        assert_sampled_identifiers_are_fetched_exactly(self)
+
+    def test_mrt_writes_exact_identifiers(self) -> None:
+        assert_mrt_writes_exact_identifiers(self)
+
+    def test_identifier_pairs_round_trip(self) -> None:
+        assert_identifier_pairs_round_trip(self)
+
+    def test_half_pairs_round_trip(self) -> None:
+        assert_half_pairs_round_trip(self)
+
+    def test_varyings_follow_their_interpolation(self) -> None:
+        assert_varyings_follow_their_interpolation(self)
+
+    def test_fragments_link_with_varyings_they_do_not_read(self) -> None:
+        assert_fragments_link_with_varyings_they_do_not_read(self)
+
+    def test_front_face_follows_normalized_device_winding(self) -> None:
+        assert_front_face_follows_normalized_device_winding(self)
 
     def test_inactive_texture_binding_renders(self) -> None:
         assert_inactive_texture_binding_renders(self)
@@ -1288,6 +1833,15 @@ class VulkanPipelineTests(unittest.TestCase):
 
     def test_numpy_tensor_fragment_renders(self) -> None:
         assert_numpy_tensor_fragment_renders(self)
+
+    def test_array_uniform_fragment_renders(self) -> None:
+        assert_array_uniform_fragment_renders(self)
+
+    def test_runtime_indexed_uniform_renders(self) -> None:
+        assert_runtime_indexed_uniform_renders(self)
+
+    def test_mixed_inline_uniforms_render(self) -> None:
+        assert_mixed_inline_uniforms_render(self)
 
     def test_static_tensor_compute_argument(self) -> None:
         assert_static_tensor_compute_argument(self)
@@ -1389,8 +1943,17 @@ class DirectXPipelineTests(unittest.TestCase):
     def setUp(self) -> None:
         require_available(probe_backend(backend_row(vd.directx), BackendRequirements(graphics=True)))
 
+    def test_fragment_discard_keeps_cleared_attachments(self) -> None:
+        assert_fragment_discard_keeps_cleared_attachments(self)
+
     def test_matrix_uniform_transforms_vertices(self) -> None:
         assert_matrix_uniform_transforms_vertices(self)
+
+    def test_spilled_matrix_uniform_transforms_vertices(self) -> None:
+        assert_spilled_matrix_uniform_transforms_vertices(self)
+
+    def test_struct_matrix_uniform_transforms_vertices(self) -> None:
+        assert_struct_matrix_uniform_transforms_vertices(self)
 
     def test_mixed_uniform_layout_renders(self) -> None:
         assert_mixed_uniform_layout_renders(self)
@@ -1401,8 +1964,35 @@ class DirectXPipelineTests(unittest.TestCase):
     def test_three_dimensional_texture_samples(self) -> None:
         assert_three_dimensional_texture_samples(self)
 
+    def test_array_textures_sample_layers(self) -> None:
+        assert_array_textures_sample_layers(self)
+
     def test_vertex_shader_samples_heightmap_with_explicit_lod(self) -> None:
         assert_vertex_heightmap_sampling(self)
+
+    def test_one_sampler_samples_two_textures(self) -> None:
+        assert_one_sampler_samples_two_textures(self)
+
+    def test_sampled_identifiers_are_fetched_exactly(self) -> None:
+        assert_sampled_identifiers_are_fetched_exactly(self)
+
+    def test_mrt_writes_exact_identifiers(self) -> None:
+        assert_mrt_writes_exact_identifiers(self)
+
+    def test_identifier_pairs_round_trip(self) -> None:
+        assert_identifier_pairs_round_trip(self)
+
+    def test_half_pairs_round_trip(self) -> None:
+        assert_half_pairs_round_trip(self)
+
+    def test_varyings_follow_their_interpolation(self) -> None:
+        assert_varyings_follow_their_interpolation(self)
+
+    def test_fragments_link_with_varyings_they_do_not_read(self) -> None:
+        assert_fragments_link_with_varyings_they_do_not_read(self)
+
+    def test_front_face_follows_normalized_device_winding(self) -> None:
+        assert_front_face_follows_normalized_device_winding(self)
 
     def test_inactive_texture_binding_renders(self) -> None:
         assert_inactive_texture_binding_renders(self)
@@ -1421,6 +2011,15 @@ class DirectXPipelineTests(unittest.TestCase):
 
     def test_numpy_tensor_fragment_renders(self) -> None:
         assert_numpy_tensor_fragment_renders(self)
+
+    def test_array_uniform_fragment_renders(self) -> None:
+        assert_array_uniform_fragment_renders(self)
+
+    def test_runtime_indexed_uniform_renders(self) -> None:
+        assert_runtime_indexed_uniform_renders(self)
+
+    def test_mixed_inline_uniforms_render(self) -> None:
+        assert_mixed_inline_uniforms_render(self)
 
     def test_static_tensor_compute_argument(self) -> None:
         assert_static_tensor_compute_argument(self)

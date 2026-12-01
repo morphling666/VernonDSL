@@ -11,8 +11,11 @@ from typing import Annotated, Any, get_args, get_origin, get_type_hints
 import numpy as np
 
 from ._dtypes import NUMPY_DTYPE_BY_SCALAR
-from .language.scalar_types import SCALAR_TYPES
-from .types import TypeExpr, _Scalar
+from ._markers import dsl_kind, dsl_options, is_struct_class
+from .language.scalar_types import ALL_SCALAR_TYPES, SCALAR_TYPES
+from .types import Matrix, Tensor, TypeExpr, Vector, _Scalar
+
+_TENSOR_CLASSES = {"Vector": Vector, "Matrix": Matrix, "Tensor": Tensor}
 
 
 @dataclass(frozen=True)
@@ -180,13 +183,13 @@ def tangent_schema(annotation: Any, active_structs: frozenset[type[Any]] = froze
         if any(not isinstance(extent, int) or extent <= 0 for extent in shape):
             raise TypeError("Tensor tangent requires static positive extents")
         return TangentTensor(shape, tangent_schema(element, active_structs))
-    if isinstance(annotation, type) and getattr(annotation, "__vernon_dsl__", (None, {}))[0] == "struct":
+    if is_struct_class(annotation):
         if annotation in active_structs:
             raise TypeError(f"recursive Struct '{annotation.__name__}' has no finite tangent")
         return TangentProduct(
             tuple(
                 (name, tangent_schema(field, active_structs | {annotation}))
-                for name, field in _struct_fields(annotation).items()
+                for name, field in declared_fields(annotation).items()
             )
         )
     raise TypeError(f"{annotation!r} has no tangent schema")
@@ -339,7 +342,12 @@ def unpack_tangent_value(schema: TangentSchema, value: Any) -> Any:
     return TangentValue(MappingProxyType(fields))
 
 
-def _struct_fields(cls: type[Any]) -> MappingProxyType[str, Any]:
+def declared_fields(cls: type[Any]) -> MappingProxyType[str, Any]:
+    """Field annotations of a `@struct` or `@params` class, resolved once at its decoration.
+
+    Resolution must happen while the defining module is importable: a file-loaded Program Asset module leaves
+    `sys.modules` once its source has been evaluated.
+    """
     existing = getattr(cls, "__vernon_fields__", None)
     if existing is not None:
         return existing
@@ -432,12 +440,12 @@ def _consume_native_layout(
         if dtype.itemsize != node.size:
             raise RuntimeError("NumPy cannot represent the native canonical Tensor Value ABI")
         return HostAbiLayout(dtype, node.size, node.alignment)
-    if isinstance(annotation, type) and getattr(annotation, "__vernon_dsl__", (None, {}))[0] == "struct":
+    if is_struct_class(annotation):
         if annotation in active_structs:
             raise TypeError(f"recursive Struct '{annotation.__name__}' has no finite host ABI")
         return _product_abi_layout(
             node,
-            tuple(_struct_fields(annotation).items()),
+            tuple(declared_fields(annotation).items()),
             active_structs | {annotation},
             nodes,
         )
@@ -482,11 +490,11 @@ def _native_value_abi_plan(annotation: Any) -> tuple[_NativeLayoutNode, ...]:
                 f"!vernon.tensor<{element_spelling}, [{shape_text}]>",
                 element_dtypes * int(np.prod(shape, dtype=np.int64)),
             )
-        if isinstance(value, type) and getattr(value, "__vernon_dsl__", (None, {}))[0] == "struct":
+        if is_struct_class(value):
             if value in active:
                 raise TypeError(f"recursive Struct '{value.__name__}' has no finite host ABI")
             field_descriptions = tuple(
-                (name, *describe(field, active | {value})) for name, field in _struct_fields(value).items()
+                (name, *describe(field, active | {value})) for name, field in declared_fields(value).items()
             )
             fields = tuple((name, field_spelling) for name, field_spelling, _ in field_descriptions)
             previous = declarations.setdefault(value.__name__, fields)
@@ -570,8 +578,8 @@ def pack_host_value(annotation: Any, value: Any, field_name: str = "value") -> A
                 for index, (element_type, element) in enumerate(zip(annotation.arguments, value, strict=True))
             )
         return coerce_host_value(annotation, value, field_name)
-    if isinstance(annotation, type) and getattr(annotation, "__vernon_dsl__", (None, {}))[0] == "struct":
-        fields = _struct_fields(annotation)
+    if is_struct_class(annotation):
+        fields = declared_fields(annotation)
         mapping = value if isinstance(value, Mapping) else None
         if mapping is not None:
             unknown = set(value) - set(fields)
@@ -612,11 +620,11 @@ def unpack_host_value(annotation: Any, value: Any) -> Any:
         result = np.array(value, copy=True)
         result.setflags(write=False)
         return result
-    if isinstance(annotation, type) and getattr(annotation, "__vernon_dsl__", (None, {}))[0] == "struct":
-        if not getattr(annotation, "__vernon_dsl__", (None, {}))[1].get("shared", False):
+    if is_struct_class(annotation):
+        if not dsl_options(annotation).get("shared", False):
             raise TypeError(f"device-only Struct '{annotation.__name__}' cannot materialize as a host Value")
         return annotation(
-            *(unpack_host_value(field_type, value[name]) for name, field_type in _struct_fields(annotation).items())
+            *(unpack_host_value(field_type, value[name]) for name, field_type in declared_fields(annotation).items())
         )
     raise TypeError(f"{annotation!r} has no host Value representation")
 
@@ -637,7 +645,7 @@ def _shape_and_dtype(annotation: TypeExpr) -> tuple[tuple[int, ...], Any] | None
             and isinstance(shape, tuple)
             and all(isinstance(dimension, int) and dimension > 0 for dimension in shape)
         ):
-            return (shape, NUMPY_DTYPE_BY_SCALAR[scalar.name].type)
+            return (shape, np.dtype(ALL_SCALAR_TYPES[scalar.name].numpy).type)
     if name in {"Vector", "Matrix"}:
         rank = 1 if name == "Vector" else 2
         if (
@@ -645,17 +653,21 @@ def _shape_and_dtype(annotation: TypeExpr) -> tuple[tuple[int, ...], Any] | None
             and isinstance(arguments[0], _Scalar)
             and all(isinstance(dimension, int) and dimension > 0 for dimension in arguments[1:])
         ):
-            return (tuple(arguments[1:]), NUMPY_DTYPE_BY_SCALAR[arguments[0].name].type)
+            return (tuple(arguments[1:]), np.dtype(ALL_SCALAR_TYPES[arguments[0].name].numpy).type)
     return None
+
+
+_SCALAR_ALIASES = {bool: "bool", int: "i32", float: "f32"}
 
 
 def coerce_host_value(annotation: Any, value: Any, field_name: str) -> Any:
     annotation = _base_annotation(annotation)
-    if isinstance(annotation, _Scalar):
+    scalar = annotation.name if isinstance(annotation, _Scalar) else _SCALAR_ALIASES.get(annotation)
+    if scalar is not None:
         try:
-            return NUMPY_DTYPE_BY_SCALAR[annotation.name].type(value)
+            return np.dtype(ALL_SCALAR_TYPES[scalar].numpy).type(value)
         except (TypeError, ValueError, OverflowError) as error:
-            raise TypeError(f"field '{field_name}' requires {annotation.name}") from error
+            raise TypeError(f"field '{field_name}' requires {scalar}") from error
     if isinstance(annotation, TypeExpr):
         if annotation.name == "Tuple":
             if not isinstance(value, tuple) or len(value) != len(annotation.arguments):
@@ -671,19 +683,62 @@ def coerce_host_value(annotation: Any, value: Any, field_name: str) -> Any:
         result = np.array(value, dtype=dtype, copy=True)
         if result.shape != shape:
             raise TypeError(f"field '{field_name}' requires shape {shape}, got {result.shape}")
+        result = result.view(_TENSOR_CLASSES[annotation.name])
         result.setflags(write=False)
         return result
-    if isinstance(annotation, type) and getattr(annotation, "__vernon_dsl__", (None, {}))[0] == "struct":
+    if is_struct_class(annotation):
         if not isinstance(value, annotation):
             raise TypeError(f"field '{field_name}' requires {annotation.__name__}")
         return value
+    if dsl_kind(annotation) == "enum":
+        if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or not -(2**31) <= value < 2**31:
+            raise TypeError(f"field '{field_name}' requires a {annotation.__name__} or an i32")
+        # A value no member has stays a plain int, the way it crosses the C boundary.
+        return annotation._value2member_map_.get(int(value), int(value))
+    if dsl_kind(annotation) == "handle":
+        try:
+            return annotation(value)
+        except (TypeError, ValueError, OverflowError):
+            raise TypeError(f"field '{field_name}' requires a {annotation.__name__}") from None
     raise TypeError(f"field '{field_name}' has unsupported host annotation {annotation!r}")
+
+
+def make_handle(cls: type[Any]) -> type[Any]:
+    """Makes a `@handle` class a value of its 64 bits: `Handle()` is the null handle, `Handle(bits)` takes an int or
+    any object with `.bits` (a binding's handle), handles compare and hash by class and bits, and an f-string formats
+    one as its bits, as compiled code does."""
+
+    if cls.__bases__ != (object,):
+        raise TypeError("@handle classes do not support inheritance")
+    name = cls.__name__
+
+    def __init__(self: Any, bits: Any = 0) -> None:
+        bits = getattr(bits, "bits", bits)
+        if isinstance(bits, bool) or not isinstance(bits, (int, np.integer)) or not 0 <= bits < 2**64:
+            raise TypeError(f"{name} takes the 64 bits of a handle, not {bits!r}")
+        self.bits = int(bits)
+
+    def __eq__(self: Any, other: object) -> bool:
+        # A binding's handle class of the same name is the same handle, so Python callers may mix the two.
+        if isinstance(other, cls) or type(other).__name__ == name:
+            return self.bits == getattr(other, "bits", None)
+        return NotImplemented
+
+    cls.__init__ = __init__  # type: ignore[misc]
+    cls.__eq__ = __eq__  # type: ignore[method-assign]
+    cls.__hash__ = lambda self: hash((name, self.bits))  # type: ignore[method-assign]
+    cls.__int__ = cls.__index__ = lambda self: self.bits  # type: ignore[attr-defined]
+    cls.__bool__ = lambda self: self.bits != 0  # type: ignore[attr-defined]
+    cls.__repr__ = lambda self: f"{name}({self.bits})"  # type: ignore[method-assign]
+    cls.__str__ = lambda self: str(self.bits)  # type: ignore[method-assign]
+    cls.__format__ = lambda self, spec: format(self.bits, spec)  # type: ignore[method-assign]
+    return cls
 
 
 def make_shared_struct(cls: type[Any]) -> type[Any]:
     if cls.__bases__ != (object,):
         raise TypeError("@struct classes do not support inheritance")
-    annotations = _struct_fields(cls)
+    annotations = declared_fields(cls)
     field_names = tuple(annotations)
     cls.__vernon_fields__ = MappingProxyType(dict(annotations))
 
@@ -710,13 +765,33 @@ def make_shared_struct(cls: type[Any]) -> type[Any]:
             raise AttributeError(f"{cls.__name__} values are immutable; cannot assign '{name}'")
         raise AttributeError(f"{cls.__name__} fields are initialized by its constructor")
 
+    def __repr__(self: Any) -> str:
+        return f"{cls.__name__}(" + ", ".join(f"{name}={getattr(self, name)!r}" for name in field_names) + ")"
+
     cls.__init__ = __init__  # type: ignore[method-assign]
     cls.__setattr__ = __setattr__  # type: ignore[method-assign]
+    if "__repr__" not in cls.__dict__:
+        cls.__repr__ = __repr__  # type: ignore[method-assign]
     return cls
 
 
+def replace(value: Any, /, **changes: Any) -> Any:
+    """A new Struct value with the named fields changed, as `dataclasses.replace` gives: `replace(p, x=1.0)`."""
+
+    struct = type(value)
+    if not is_struct_class(struct) or not hasattr(struct, "__vernon_fields__"):
+        raise TypeError(f"replace takes a Struct value, not {struct.__name__}")
+    if not changes:
+        raise TypeError("replace requires at least one field to change")
+    fields = struct.__vernon_fields__
+    for name in changes:
+        if name not in fields:
+            raise TypeError(f"{struct.__name__} has no field named '{name}'")
+    return struct(*(changes[name] if name in changes else getattr(value, name) for name in fields))
+
+
 def forbid_struct_construction(cls: type[Any]) -> type[Any]:
-    _struct_fields(cls)
+    declared_fields(cls)
 
     def __init__(self: Any, *args: Any, **kwargs: Any) -> None:
         del self, args, kwargs

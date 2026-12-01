@@ -8,13 +8,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, cast, get_args, get_origin
 
+from .._markers import dsl_kind, is_struct_class
+from .._params import expand_params_arguments
 from ..bundle import canonical_json, make_target_options
 from ..compiler import Compiler, FrontendCompileRequest
+from ..frontend.interfaces import read_sampled_textures, unread_sampled_textures
 from ..frontend.runtime_types import (
     RuntimeParameterDescriptor,
+    resolved_leaf_annotations,
     runtime_parameter_descriptor,
 )
 from ..language.stage_registry import validate_graphics_topology
+from ..module_graph import project_declared_specializations
 from ..operation_graph import ProgramControlDescriptor
 from ..render import (
     DrawCommand,
@@ -31,7 +36,9 @@ from ..render import (
 from ..types import (
     Specialization,
     SpecializationAssignment,
+    _Scalar,
     dyn,
+    source_key,
     specialization_key,
     specialization_key_data,
 )
@@ -56,13 +63,7 @@ def _fragment_output_count(stages: tuple[Any, ...], frontends: tuple[Any, ...]) 
     for stage, frontend in zip(stages, frontends, strict=True):
         if stage.kind != "fragment":
             continue
-        entry = next(
-            (function for function in frontend.typed_functions if function.source.name == stage.function.__name__),
-            None,
-        )
-        if entry is None:
-            raise RuntimeError(f"compiled graphics stage {stage.function.__name__!r} has no typed entry")
-        result = entry.result_type
+        result = frontend.entry.result_type
         if result is None or result.kind == "void":
             return 0
         if result.kind == "struct":
@@ -110,12 +111,10 @@ class Pipeline:
     ):
         kinds = cast(
             tuple[str, ...],
-            tuple(getattr(stage, "__vernon_dsl__", (None,))[0] for stage in stages),
+            tuple(dsl_kind(stage) for stage in stages),
         )
         validate_graphics_topology(kinds)
         self._variant = specialization_key(specializations)
-        if any(assignment.type != "bool" for assignment in self._variant):
-            raise TypeError("graphics pipeline specializations must be Boolean")
         self._graphics_state = graphics_state() if state is None else state
         if not isinstance(self._graphics_state, GraphicsPipelineState):
             raise TypeError("state must be a GraphicsPipelineState")
@@ -134,23 +133,48 @@ class Pipeline:
         self,
         specializations: tuple[SpecializationAssignment, ...] | None = None,
     ) -> tuple[Any, ...]:
-        selected = self._variant if specializations is None else specializations
+        selected = source_key(self._variant if specializations is None else specializations)
         return self._frontend_cache.get_or_create(
             selected,
             lambda: self._compile_frontends(selected),
             self._frontends_current,
         )
 
+    def _target_formats(self, specializations: tuple[SpecializationAssignment, ...]) -> GraphicsTargetFormats | None:
+        return None if self._targets is None else self._targets.resolved(specializations)
+
     def _compile_frontends(
         self,
         specializations: tuple[SpecializationAssignment, ...],
     ) -> tuple[Any, ...]:
         compiler = Compiler()
+        entries = [
+            (Path(inspect.getsourcefile(stage.function) or "").resolve(), stage.function.__name__)
+            for stage in self._stages
+        ]
+        # The stages share one key, but each module graph knows only its own declarations. A name no stage declares
+        # stays in every request, so the frontend still rejects it as undeclared.
+        declared = [set(project_declared_specializations(source, specializations, entry)) for source, entry in entries]
+        anywhere = set().union(*declared)
         result = []
-        for stage in self._stages:
-            function = stage.function
-            source = Path(inspect.getsourcefile(function) or "").resolve()
-            result.append(compiler.compile_request(FrontendCompileRequest(source, function.__name__, specializations)))
+        for (source, entry), names in zip(entries, declared, strict=True):
+            selected = tuple(
+                assignment
+                for assignment in specializations
+                if assignment.name in names or assignment.name not in anywhere
+            )
+            result.append(compiler.compile_request(FrontendCompileRequest(source, entry, selected)))
+        # A stage plans an implicit sampler for each sampled texture it leaves unread, so the combined image-sampler
+        # binding has one; when another stage reads that texture, that stage pairs it instead, so this one is
+        # recompiled without it.
+        typed_entries = [frontend.entry for frontend in result]
+        read = [read_sampled_textures(typed) for typed in typed_entries]
+        for index, typed in enumerate(typed_entries):
+            read_elsewhere = frozenset().union(*(textures for other, textures in enumerate(read) if other != index))
+            paired = unread_sampled_textures(typed) & read_elsewhere
+            if paired:
+                request = dataclasses.replace(result[index].request, textures_read_elsewhere=tuple(paired))
+                result[index] = compiler.compile_request(request)
         return tuple(result)
 
     @staticmethod
@@ -163,6 +187,40 @@ class Pipeline:
             )
         except OSError:
             return False
+
+    @staticmethod
+    def _stage_parameters(stage: Any, frontend: Any) -> tuple[Any, ...]:
+        """The typed parameters a stage takes from the pipeline's arguments, without builtins, implicit values
+        and fragment varyings."""
+        parameters = []
+        for parameter in frontend.entry.parameters:
+            interface = {item.kind for item in parameter.interface}
+            if parameter.builtin is not None or "implicit" in interface:
+                continue
+            if stage.kind == "fragment" and "varying" in interface:
+                continue
+            parameters.append(parameter)
+        return tuple(parameters)
+
+    def _reflected_parameters(self, frontends: tuple[Any, ...]) -> tuple[dict[str, tuple[Any, Any]], dict[str, Any]]:
+        """The pipeline's parameters, each with the last stage declaring it, and their annotations, merged over the
+        stages that declare them; stages must agree on both."""
+        reflected: dict[str, tuple[Any, Any]] = {}
+        annotations: dict[str, Any] = {}
+        for stage, frontend in zip(self._stages, frontends, strict=True):
+            stage_annotations = resolved_leaf_annotations(stage.function, frontend.request.specializations)
+            for parameter in self._stage_parameters(stage, frontend):
+                previous = reflected.get(parameter.name)
+                if previous is not None and previous[0].type != parameter.type:
+                    raise TypeError(f"graphics stages disagree on parameter {parameter.name!r}")
+                reflected[parameter.name] = (parameter, stage)
+                annotation = stage_annotations.get(parameter.name)
+                if annotation is not None:
+                    previous_annotation = annotations.get(parameter.name)
+                    if previous_annotation is not None and previous_annotation != annotation:
+                        raise TypeError(f"graphics stages disagree on annotation for {parameter.name!r}")
+                    annotations[parameter.name] = annotation
+        return reflected, annotations
 
     def _parameter_types(
         self,
@@ -185,33 +243,7 @@ class Pipeline:
             if fragment_outputs != color_attachments:
                 raise ValueError("compiled fragment outputs must exactly match the color attachments")
 
-        reflected: dict[str, tuple[Any, Any]] = {}
-        annotations: dict[str, Any] = {}
-        for stage, frontend in zip(self._stages, frontends, strict=True):
-            function = stage.function
-            entry = next(
-                (typed for typed in frontend.typed_functions if typed.source.name == function.__name__),
-                None,
-            )
-            if entry is None:
-                raise RuntimeError(f"compiled graphics stage {function.__name__!r} has no typed entry")
-            stage_annotations = inspect.get_annotations(function, eval_str=True)
-            for parameter in entry.parameters:
-                interface = {item.kind for item in parameter.interface}
-                if parameter.builtin is not None or "implicit" in interface:
-                    continue
-                if stage.kind == "fragment" and "varying" in interface:
-                    continue
-                previous = reflected.get(parameter.name)
-                if previous is not None and previous[0].type != parameter.type:
-                    raise TypeError(f"graphics stages disagree on parameter {parameter.name!r}")
-                reflected[parameter.name] = (parameter, stage)
-                annotation = stage_annotations.get(parameter.name)
-                if annotation is not None:
-                    previous_annotation = annotations.get(parameter.name)
-                    if previous_annotation is not None and previous_annotation != annotation:
-                        raise TypeError(f"graphics stages disagree on annotation for {parameter.name!r}")
-                    annotations[parameter.name] = annotation
+        reflected, annotations = self._reflected_parameters(frontends)
         if arguments is not None and set(reflected) != set(arguments):
             missing = set(reflected) - set(arguments)
             unexpected = set(arguments) - set(reflected)
@@ -247,7 +279,7 @@ class Pipeline:
                 elif getattr(base, "name", None) in {"Vector", "Matrix"}:
                     dtype, *cell_shape = base.arguments
                     cell_shape = tuple(cell_shape)
-                elif isinstance(base, type) and getattr(base, "__vernon_dsl__", (None,))[0] == "struct":
+                elif is_struct_class(base) or isinstance(base, _Scalar):
                     dtype, cell_shape = base, ()
                 else:
                     raise TypeError(f"vertex storage argument {name!r} has no canonical cell type")
@@ -393,7 +425,7 @@ class Pipeline:
         if dynamic_state is not None and not isinstance(dynamic_state, DynamicState):
             raise TypeError("dynamic_state must be a DynamicState or None")
         with _invocation_context():
-            self._invoke(dict(arguments), render_pass, draw, dynamic_state)
+            self._invoke(expand_params_arguments(arguments), render_pass, draw, dynamic_state)
 
 
 def pipeline(

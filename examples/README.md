@@ -65,6 +65,57 @@ screenshots fail with a clear error.
 The copyright and permission notices from those MIT licenses must be retained
 when substantial portions of these adapted shaders are redistributed.
 
+## Qwen3 language model
+
+[`qwen3/`](qwen3/) decodes [Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B)
+entirely with VernonDSL compute kernels; only tokenization and sampling run on
+the host. The first run downloads the 1.5 GB checkpoint into
+`~/.cache/vernon_qwen3`. CUDA is the tested backend.
+
+```powershell
+$env:PYTHONPATH = "$PWD/python"
+uv sync --extra examples --extra build --frozen
+uv run --frozen --no-sync python examples/qwen3/generate.py --prompt "Why is the sky blue?"
+uv run --frozen --no-sync python examples/qwen3/generate.py           # interactive chat
+uv run --frozen --no-sync python examples/qwen3/generate.py --check   # compare with NumPy
+```
+
+`--think` enables the model's reasoning block, `--temperature 0` decodes
+greedily, and `--model Qwen/Qwen3-1.7B` selects another Qwen3 dense checkpoint.
+
+## numba comparison
+
+[`numba_benchmark/`](numba_benchmark/) times VernonDSL kernels against numba,
+on CPU or CUDA, on workloads taken from procedural terrain: a memory-bound
+`axpy`, the fixed cost of a one-workgroup launch, table-driven value noise, and
+a bucketed nearest-segment search. Each workload is written once per side
+(`dsl_kernels.py` against `numba_kernels.py`, or `numba_cuda_kernels.py` for
+CUDA) with the same arithmetic in the same order. A run fails unless both
+outputs agree with a numpy reference, and it reports whether they agree bit
+for bit.
+
+```powershell
+$env:PYTHONPATH = "$PWD/python"
+uv sync --extra examples --extra build --inexact
+uv run --no-sync python examples/numba_benchmark/run.py --result-json build/numba.json
+uv run --no-sync python examples/numba_benchmark/run.py --threads 1
+uv run --no-sync python examples/numba_benchmark/run.py --numba-cpu generic
+uv run --no-sync python examples/numba_benchmark/run.py --arch cuda
+uv run --no-sync python examples/numba_benchmark/run.py --arch cuda --numba-fma on
+```
+
+On CPU, both libraries get the same thread count from `--threads`. numba runs
+with `fastmath` off, matching VernonDSL's IEEE arithmetic. `--numba-cpu generic`
+puts numba on the generic x86-64 target that VernonDSL's JIT uses, separating
+instruction-set effects from the rest. On CUDA, numba-cuda (from the
+`numba-cuda[cu12]` wheels, no CUDA toolkit needed) also stops fusing
+multiply-adds unless `--numba-fma on`, as VernonDSL does not fuse them.
+`resident` samples reuse allocated inputs and outputs; `roundtrip` samples go
+from numpy arrays to numpy arrays, as a numpy caller pays. Results and their attribution are in
+[`reports/benchmarks/numba_comparison.md`](../reports/benchmarks/numba_comparison.md).
+The language gaps the workloads ran into are in
+[`docs/kernel_limitations.md`](../docs/kernel_limitations.md).
+
 ## Advanced compute and PBR examples
 
 `dynamic_ocean.py` and `dynamic_terrain_erosion.py` remain available as larger

@@ -9,7 +9,9 @@ add_mlir_library(
     VernonAttributeAbi.cpp
     VernonGlobalIdIndexProof.cpp
     VernonGPUProfileABI.cpp
+    VernonGraphicsBindings.cpp
     VernonConvertGPUToSPIRV.cpp
+    VernonExpandFloorCeilDivision.cpp
     VernonInlineHelpers.cpp
     VernonLowerAccumulation.cpp
     VernonLowerCPUABI.cpp
@@ -20,11 +22,14 @@ add_mlir_library(
     VernonLowerCUDAMath.cpp
     VernonLowerGPUAutodiff.cpp
     VernonLowerGPUTensors.cpp
+    VernonLowerMulOverflowChecks.cpp
     VernonLowerSynchronization.cpp
+    VernonPromoteLocalTensors.cpp
     VernonAggregateStorage.cpp
     VernonSharedValuePatterns.cpp
     VernonSpecializeKernelConstants.cpp
     VernonSpirvMath.cpp
+    VernonTensorElementAccess.cpp
     VernonTensorShapeSemantics.cpp
     VernonValidation.cpp
     VernonVerifyCPUAutodiffABI.cpp
@@ -40,11 +45,13 @@ add_mlir_library(
     PUBLIC
     MLIRArithToLLVM
     MLIRArithDialect
+    MLIRArithTransforms
     MLIRControlFlowDialect
     MLIRControlFlowToLLVM
     MLIRConvertToLLVMPass
     MLIRFuncDialect
     MLIRFuncToLLVM
+    MLIRFuncTransforms
     MLIRGPUDialect
     MLIRIndexDialect
     MLIRIndexToLLVM
@@ -53,6 +60,7 @@ add_mlir_library(
     MLIRMathDialect
     MLIRMemRefToLLVM
     MLIRMemRefDialect
+    MLIRNVVMDialect
     MLIRSCFToControlFlow
     MLIRSCFDialect
     MLIRSCFTransforms

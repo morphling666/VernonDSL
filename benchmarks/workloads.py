@@ -72,7 +72,7 @@ class PersistentlyBoundAdd(vd.Module):
 
 class DynamicIncrement(vd.Module):
     def forward(self, source: vd.TensorStorage[vd.f32], groups: vd.u32) -> vd.TensorStorage:
-        output = vd.empty_like(source)
+        output = vd.storage.empty_like(source)
         increment(output, source, grid=(groups, 1, 1))
         return output
 
@@ -82,7 +82,7 @@ class Square(vd.Module):
         self,
         source: vd.TensorStorage[vd.f32, (1,), vd.read],
     ) -> vd.TensorStorage:
-        output = vd.empty_like(source)
+        output = vd.storage.empty_like(source)
         square_kernel(output, source, grid=(1, 1, 1))
         return output
 
@@ -97,7 +97,7 @@ class IncrementChain(vd.Module):
     def forward(self, source: vd.TensorStorage[vd.f32, (1024,), vd.read], groups: vd.u32) -> vd.TensorStorage:
         value = source
         for _ in range(self.node_count):
-            output = vd.empty_like(source)
+            output = vd.storage.empty_like(source)
             increment(output, value, grid=(groups, 1, 1))
             value = output
         return value

@@ -269,11 +269,11 @@ module attributes {)mlir" VERNON_MLIR_VERSION_ATTRIBUTES R"mlir(} {
       vernon.workgroup_size = array<i32: 1, 1, 1>
     } {
     %first = "vernon.workgroup_alloc"() : () ->
-      !vernon.tensor_view<!vernon.struct<"Tiny">, [2730], "read_write", "workgroup">
+      !vernon.tensor_view<!vernon.struct<"Tiny">, [10922], "read_write", "workgroup">
     %second = "vernon.workgroup_alloc"() : () ->
-      !vernon.tensor_view<!vernon.struct<"Tiny">, [2730], "read_write", "workgroup">
+      !vernon.tensor_view<!vernon.struct<"Tiny">, [10922], "read_write", "workgroup">
     %third = "vernon.workgroup_alloc"() : () ->
-      !vernon.tensor_view<!vernon.struct<"Tiny">, [2730], "read_write", "workgroup">
+      !vernon.tensor_view<!vernon.struct<"Tiny">, [10922], "read_write", "workgroup">
     return
   }
 }
@@ -287,11 +287,11 @@ module attributes {)mlir" VERNON_MLIR_VERSION_ATTRIBUTES R"mlir(} {
       vernon.workgroup_size = array<i32: 1, 1, 1>
     } {
     %first = "vernon.workgroup_alloc"() : () ->
-      !vernon.tensor_view<i32, [2049], "read_write", "workgroup">
+      !vernon.tensor_view<i32, [8193], "read_write", "workgroup">
     %condition = arith.constant true
     scf.if %condition {
       %second = "vernon.workgroup_alloc"() : () ->
-        !vernon.tensor_view<i32, [2049], "read_write", "workgroup">
+        !vernon.tensor_view<i32, [8193], "read_write", "workgroup">
     }
     return
   }
@@ -480,9 +480,9 @@ module attributes {)mlir" VERNON_MLIR_VERSION_ATTRIBUTES R"mlir(} {
       vernon.workgroup_size = array<i32: 1, 1, 1>
     } {
     %first = "vernon.workgroup_alloc"() : () ->
-      !vernon.tensor_view<!vernon.struct<"Pair">, [1025], "read_write", "workgroup">
+      !vernon.tensor_view<!vernon.struct<"Pair">, [4097], "read_write", "workgroup">
     %second = "vernon.workgroup_alloc"() : () ->
-      !vernon.tensor_view<!vernon.struct<"Pair">, [1025], "read_write", "workgroup">
+      !vernon.tensor_view<!vernon.struct<"Pair">, [4097], "read_write", "workgroup">
     return
   }
 }
@@ -610,15 +610,47 @@ TEST(CompilerSynchronization, RejectsAggregateWorkgroupStorageAboveCanonicalLimi
     std::string module(aggregateWorkgroupModule);
     size_t shape = 0;
     while ((shape = module.find("[2, 3]", shape)) != std::string::npos)
-        module.replace(shape, sizeof("[2, 3]") - 1, "[2049]");
+        module.replace(shape, sizeof("[2, 3]") - 1, "[8193]");
     VernonCompilerContext *compiler = vernonCompilerCreate();
     ASSERT_TRUE(compiler);
     VernonCompileResult *result = vernonCompilerValidateMlir(compiler, module.data(), module.size());
     ASSERT_TRUE(result);
     EXPECT_NE(vernonCompileResultGetStatus(result), VERNON_STATUS_OK);
     const VernonStringView diagnostics = vernonCompileResultGetDiagnostics(result);
-    EXPECT_NE(std::string_view(diagnostics.data, diagnostics.size).find("16 KiB"), std::string_view::npos);
+    EXPECT_NE(std::string_view(diagnostics.data, diagnostics.size).find("64 KiB"), std::string_view::npos);
     vernonCompileResultDestroy(result);
+    vernonCompilerDestroy(compiler);
+}
+
+TEST(CompilerSynchronization, ChecksWorkgroupStorageAgainstEachTargetsLimit) {
+    constexpr std::string_view module = R"mlir(
+module attributes {)mlir" VERNON_MLIR_VERSION_ATTRIBUTES R"mlir(} {
+  func.func @large() attributes {
+      vernon.entry,
+      vernon.stage = "compute",
+      vernon.workgroup_size = array<i32: 1, 1, 1>
+    } {
+    %storage = "vernon.workgroup_alloc"() : () ->
+      !vernon.tensor_view<f32, [8448], "read_write", "workgroup">
+    return
+  }
+}
+)mlir";
+    VernonCompilerContext *compiler = vernonCompilerCreate();
+    ASSERT_TRUE(compiler);
+    VernonCompileResult *cpu = vernonCompilerCompileMlir(compiler, module.data(), module.size(), VERNON_TARGET_CPU);
+    ASSERT_TRUE(cpu);
+    const VernonStringView cpuDiagnostics = vernonCompileResultGetDiagnostics(cpu);
+    EXPECT_EQ(vernonCompileResultGetStatus(cpu), VERNON_STATUS_OK)
+        << std::string_view(cpuDiagnostics.data ? cpuDiagnostics.data : "", cpuDiagnostics.size);
+    vernonCompileResultDestroy(cpu);
+    VernonCompileResult *vulkan =
+        vernonCompilerCompileMlir(compiler, module.data(), module.size(), VERNON_TARGET_VULKAN);
+    ASSERT_TRUE(vulkan);
+    EXPECT_EQ(vernonCompileResultGetStatus(vulkan), VERNON_STATUS_UNSUPPORTED_TARGET);
+    const VernonStringView vulkanDiagnostics = vernonCompileResultGetDiagnostics(vulkan);
+    EXPECT_NE(std::string_view(vulkanDiagnostics.data, vulkanDiagnostics.size).find("32 KiB"), std::string_view::npos);
+    vernonCompileResultDestroy(vulkan);
     vernonCompilerDestroy(compiler);
 }
 
@@ -922,21 +954,37 @@ TEST(CompilerSynchronization, RejectsUnsupportedF64AtomicBeforeGpuArtifactGenera
     vernonCompilerDestroy(compiler);
 }
 
-TEST(CompilerSynchronization, RejectsCudaDeviceScopeBarrierBeforeArtifacts) {
+TEST(CompilerSynchronization, StorageBarrierIsOneControlBarrierOnEveryTarget) {
     std::string module(synchronizationModule);
     const size_t scope = module.find("scope = \"workgroup\"");
     ASSERT_NE(scope, std::string::npos);
     module.replace(scope, sizeof("scope = \"workgroup\"") - 1, "scope = \"device\"");
     VernonCompilerContext *compiler = vernonCompilerCreate();
     ASSERT_TRUE(compiler);
-    VernonCompileResult *result = vernonCompilerCompileMlir(compiler, module.data(), module.size(), VERNON_TARGET_CUDA);
-    ASSERT_TRUE(result);
-    EXPECT_EQ(vernonCompileResultGetStatus(result), VERNON_STATUS_UNSUPPORTED_TARGET);
-    EXPECT_EQ(vernonCompileResultGetArtifactCount(result), 0u);
-    const VernonStringView diagnostics = vernonCompileResultGetDiagnostics(result);
-    EXPECT_NE(std::string_view(diagnostics.data, diagnostics.size).find("device-scope barriers"),
-              std::string_view::npos);
-    vernonCompileResultDestroy(result);
+    vernon::tests::BackendTestRequirements requirements;
+    requirements.compute = true;
+    for (const vernon::tests::BackendTestRow &backend : vernon::tests::backendTestMatrix) {
+        const vernon::tests::BackendProbeResult probe =
+            vernon::tests::probeCompilerBackend(compiler, backend, requirements);
+        if (!probe.available()) {
+            EXPECT_TRUE(probe.skippable()) << probe.reason;
+            continue;
+        }
+        VernonCompileResult *result =
+            vernonCompilerCompileMlir(compiler, module.data(), module.size(), backend.compiler);
+        ASSERT_TRUE(result);
+        const VernonStringView diagnostics = vernonCompileResultGetDiagnostics(result);
+        EXPECT_EQ(vernonCompileResultGetStatus(result), VERNON_STATUS_OK)
+            << std::string_view(diagnostics.data ? diagnostics.data : "", diagnostics.size);
+        if (backend.compiler == VERNON_TARGET_VULKAN && vernonCompileResultGetArtifactCount(result) > 0) {
+            const std::vector<uint32_t> words = spirvWords(vernonCompileResultGetArtifactData(result, 0));
+            constexpr uint16_t opControlBarrier = 224;
+            constexpr uint16_t opMemoryBarrier = 225;
+            EXPECT_TRUE(spirvContainsOpcode(words, opControlBarrier));
+            EXPECT_FALSE(spirvContainsOpcode(words, opMemoryBarrier));
+        }
+        vernonCompileResultDestroy(result);
+    }
     vernonCompilerDestroy(compiler);
 }
 

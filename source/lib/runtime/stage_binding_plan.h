@@ -36,6 +36,12 @@ struct InterfacePlan {
     std::optional<TransportNode> root;
 };
 
+struct ReflectedStorageLeaf {
+    size_t elementSize{};
+    size_t byteOffset{};
+    uint32_t binding{UINT32_MAX};
+};
+
 struct AttributeLeaf {
     uint32_t locationOffset{};
     std::string dtype;
@@ -125,7 +131,13 @@ struct ParameterUse {
     uint32_t binding{UINT32_MAX};
     std::vector<SampledImageBinding> sampledImageBindings;
     std::vector<AttributeLeaf> attributeLeaves;
+    // Graphics TensorView storage: one native binding per storage leaf in leaf
+    // order. Each leaf binds the whole record buffer.
+    std::vector<ReflectedStorageLeaf> storageLeaves;
     std::string transport;
+    // Compute kernels receive ranked Tensor, Struct, and Tuple Values as one buffer; CUDA passes such a Value by
+    // device pointer and every other Value as kernel-parameter bytes.
+    bool bufferValue{};
     TensorRepresentation tensorPacking{TensorRepresentation::ElementStream};
     std::optional<ValueLayout> valueLayout;
     std::optional<InterfacePlan> interfacePlan;
@@ -149,11 +161,13 @@ enum class AutodiffResourceRole {
     RetainedPrimal,
     ReplaySegment,
     ReplayStatus,
-    LaunchMetadata,
 };
 
 struct Parameter {
     uint32_t slot{};
+    // First target binding of this parameter; Node endpoint projections are
+    // read from it, so they stay indexed like `parameters`.
+    uint32_t targetBinding{UINT32_MAX};
     std::string name;
     std::string kind;
     StageParameterSource source;
@@ -165,14 +179,17 @@ struct Parameter {
     std::string addressSpace;
     std::string dimension;
     std::string bindingRole;
-    std::string sampleResultClass;
+    VernonImageSampleResultClass sampleResultClass{VERNON_IMAGE_SAMPLE_NONE};
     std::string exactStorageFormat;
     AutodiffResourceRole autodiffRole{AutodiffResourceRole::None};
     std::string autodiffSource;
-    bool invocationCarrier{};
     std::vector<uint64_t> shape;
     std::vector<ParameterUse> uses;
 };
+
+// The Stage packs this parameter's bytes from host memory into an inline value, a native uniform, or a buffer its
+// provider fills, so its Value is read on the host whatever its target carrier is.
+bool hostProjected(const Parameter &parameter);
 
 struct Output {
     std::string name;
@@ -188,29 +205,13 @@ struct RuntimeVersion {
     uint32_t minor{};
 };
 
-struct RuntimeRequirements {
-    std::string backend;
-    std::vector<std::string> features;
-    RuntimeVersion apiVersion;
-    RuntimeVersion shaderVersion;
-    RuntimeVersion minimumFeatureLevel;
-    RuntimeVersion rootSignatureVersion;
-    RuntimeVersion minimumComputeCapability;
-    uint32_t computeWorkgroupSize[3]{1, 1, 1};
-    uint32_t glslVersion{};
-    uint32_t addressSize{};
-    std::string targetTriple;
-    std::string objectFormat;
-    std::string profile;
-    std::string applePlatform;
-    RuntimeVersion minimumOsVersion;
-};
-
 struct StageBindingPlan {
     std::vector<Parameter> parameters;
     std::vector<Parameter> runtimeParameters;
     std::vector<Output> outputs;
-    std::optional<MetadataCarrier> metadataCarrier;
+    // Keyed by module role. Field `argument` equals ParameterUse::index of a use
+    // in that module.
+    std::map<std::string, MetadataCarrier> metadataCarriers;
     std::map<std::string, std::string> artifactKeys;
     std::string compute;
     std::string vertex;
@@ -220,8 +221,10 @@ struct StageBindingPlan {
 // Immutable physical ABI projection for one reusable Stage implementation.
 // Program-to-endpoint projection is performed once while resolving a Node.
 
+const MetadataCarrier *stageMetadataCarrier(const StageBindingPlan &plan, const std::string &module);
+
 std::optional<VernonTextureDimension> artifactTextureDimension(const std::string &dimension);
-std::optional<VernonTextureFormat> artifactTextureFormat(const std::string &format);
+std::optional<VernonTextureFormat> artifactStorageFormat(const std::string &format);
 
 bool parseArtifactValueLayout(const nlohmann::json &value, ValueLayout &layout, std::string &error);
 bool parseArtifactInterfacePlan(const nlohmann::json &value, InterfacePlan &plan, std::string &error);

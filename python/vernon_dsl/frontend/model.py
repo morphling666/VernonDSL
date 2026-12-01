@@ -1,12 +1,18 @@
 from __future__ import annotations
 
 import ast
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
-from ..language.scalar_types import SCALAR_TYPES
+from ..language.scalar_types import ALL_SCALAR_TYPES, INTEGER_SCALARS
+
+# The most axes of a Host TensorStorage; VernonRuntime's VERNON_HOST_STORAGE_MAX_RANK.
+HOST_STORAGE_MAX_RANK = 8
+# The elements a Host TensorStorage holds: those a Python `vd.TensorStorage` does, f16 aside, so Python mode runs over
+# the same type.
+HOST_STORAGE_ELEMENTS = frozenset({"bool", "i32", "u32", "f32", "f64"})
 
 
 @dataclass(frozen=True)
@@ -43,7 +49,13 @@ class ConcreteType:
     @property
     def mlir(self) -> str:
         if self.kind == "scalar":
-            return SCALAR_TYPES[self.name].mlir
+            return ALL_SCALAR_TYPES[self.name].mlir
+        if self.kind == "handle":
+            return "i64"
+        if self.kind == "enum":
+            return "i32"
+        if self.kind in {"str", "list", "dict"}:
+            raise ValueError(f"{self.spelling} is a Host type and has no device IR type")
         if self.kind == "index":
             return "index"
         if self.kind == "void":
@@ -85,6 +97,58 @@ class ConcreteType:
         raise AssertionError(f"unknown type kind {self.kind}")
 
     @property
+    def spelling(self) -> str:
+        """The type as a DSL annotation writes it. Diagnostics name types this way, because MLIR integers are
+        signless and `mlir` spells i32 and u32 alike."""
+
+        def shape(extents: Iterable[object]) -> str:
+            names = ["dyn" if extent == "?" else str(extent) for extent in extents]
+            return f"({names[0]},)" if len(names) == 1 else f"({', '.join(names)})"
+
+        def element_spelling(value: object) -> str:
+            assert isinstance(value, ConcreteType)
+            return value.spelling
+
+        if self.kind in {"scalar", "struct", "handle", "enum"}:
+            return self.name
+        if self.kind == "str":
+            return "str"
+        if self.kind == "list":
+            return f"list[{element_spelling(self.arguments[0])}]"
+        if self.kind == "dict":
+            return f"dict[{element_spelling(self.arguments[0])}, {element_spelling(self.arguments[1])}]"
+        if self.kind == "index":
+            return "index"
+        if self.kind == "void":
+            return "None"
+        if self.kind == "tensor":
+            return f"Tensor[{element_spelling(self.arguments[0])}, {shape(self.arguments[1:])}]"
+        if self.kind == "tuple":
+            return f"Tuple[{', '.join(element_spelling(element) for element in self.arguments)}]"
+        if self.kind in {"tensor_view", "tensor_view_abi"}:
+            element, extents, access, _ = self.arguments
+            assert isinstance(extents, tuple)
+            return f"TensorView[{element_spelling(element)}, {shape(extents)}, {access}]"
+        if self.kind == "storage":
+            element, extents = self.arguments
+            assert isinstance(extents, tuple)
+            return f"TensorStorage[{element_spelling(element)}, {shape(extents)}]"
+        if self.kind == "tensor_storage":
+            if len(self.arguments) == 1:
+                return f"TensorStorage[{element_spelling(self.arguments[0])}]"
+            element, extents, access = self.arguments
+            assert isinstance(extents, tuple)
+            return f"TensorStorage[{element_spelling(element)}, {shape(extents)}, {access}]"
+        if self.kind == "texture":
+            dimension, element, format_name, access = self.arguments
+            if access == "sampled":
+                return f"Texture[{dimension}, {element_spelling(element)}]"
+            return f"Texture[{dimension}, {format_name}, {access}]"
+        if self.kind == "sampler":
+            return "Sampler"
+        raise AssertionError(f"unknown type kind {self.kind}")
+
+    @property
     def is_float(self) -> bool:
         if self.kind == "scalar":
             return self.name.startswith("f")
@@ -95,7 +159,7 @@ class ConcreteType:
         if self.kind == "index":
             return True
         if self.kind == "scalar":
-            return self.name in {"i32", "u32"}
+            return self.name in INTEGER_SCALARS
         return self.kind == "tensor" and isinstance(self.arguments[0], ConcreteType) and self.arguments[0].is_integer
 
 
@@ -121,7 +185,7 @@ def is_abi_stable_value(
     active_structs: frozenset[str] = frozenset(),
 ) -> bool:
     """Return whether a type has a finite, deterministic Value ABI."""
-    if value_type.kind == "scalar":
+    if value_type.kind in {"scalar", "handle", "enum"}:
         return True
     if value_type.kind == "tensor":
         element = value_type.arguments[0] if value_type.arguments else None
@@ -230,8 +294,10 @@ class StorageEffect:
 class ResourceEffect:
     operation: str
     owner: str
-    stages: frozenset[str] = frozenset()
-    has_lod: bool = False
+    stages: frozenset[str]
+    has_lod: bool
+    # "implicit" or "explicit" for texture_sample and texture_sample_bias; None for operations that read no sampler.
+    sampler_mode: str | None
 
 
 class MemoryOrdering(Enum):
@@ -263,7 +329,24 @@ class BarrierEffect:
     scope: EffectScope
 
 
-TypedEffect = StorageEffect | ResourceEffect | AtomicEffect | BarrierEffect
+@dataclass(frozen=True)
+class FragmentDiscardEffect:
+    """The statement may terminate its fragment invocation; it propagates to callers so that only fragment entries
+    may reach it."""
+
+
+TypedEffect = StorageEffect | ResourceEffect | AtomicEffect | BarrierEffect | FragmentDiscardEffect
+
+
+def resource_sampler_modes(effects: Iterable[TypedEffect]) -> tuple[dict[str, str], ResourceEffect | None]:
+    """The sampler mode of each sampled texture, and the first effect whose mode contradicts an earlier one."""
+    modes: dict[str, str] = {}
+    for effect in effects:
+        if not isinstance(effect, ResourceEffect) or effect.sampler_mode is None:
+            continue
+        if modes.setdefault(effect.owner, effect.sampler_mode) != effect.sampler_mode:
+            return modes, effect
+    return modes, None
 
 
 class Termination(Enum):
@@ -271,6 +354,7 @@ class Termination(Enum):
     BREAK = "break"
     CONTINUE = "continue"
     RETURN = "return"
+    DISCARD = "discard"
 
 
 @dataclass(frozen=True)
@@ -314,7 +398,7 @@ class TypedStatement:
         nested_effects = self._nested_effects()
         storage_effects = tuple(effect for effect in nested_effects if isinstance(effect, StorageEffect))
         if any(effect.kind is StorageEffectKind.WRITE for effect in storage_effects) or any(
-            isinstance(effect, (AtomicEffect, BarrierEffect)) for effect in nested_effects
+            isinstance(effect, (AtomicEffect, BarrierEffect, FragmentDiscardEffect)) for effect in nested_effects
         ):
             return Effect.WRITE
         if any(effect.kind is StorageEffectKind.READ for effect in storage_effects):

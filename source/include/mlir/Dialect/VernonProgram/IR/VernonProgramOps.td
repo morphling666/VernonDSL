@@ -10,10 +10,25 @@ class VernonProgram_Op<string mnemonic, list<Trait> traits = []>
 
 def VernonProgram_ComputeOp : VernonProgram_Op<"compute"> {
   let summary = "Invoke a custom compute implementation";
-  let arguments = (ins Variadic<AnyType>:$arguments, StrAttr:$callee,
+  let description = [{
+    The leading operands are the implementation's arguments, named by
+    `operand_names`. `grid` holds the static workgroup counts. A dispatch
+    whose counts the device reads when it runs takes them from one more
+    operand after the arguments, three u32 the call does not write, and its
+    `grid` is [1, 1, 1].
+  }];
+  let arguments = (ins Variadic<AnyType>:$operands, StrAttr:$callee,
                        DenseI64ArrayAttr:$grid, StrArrayAttr:$operand_names,
                        StrArrayAttr:$result_names);
   let results = (outs Variadic<AnyType>:$results);
+  let extraClassDeclaration = [{
+    ::mlir::OperandRange getArguments() {
+      return getOperands().take_front(std::min<size_t>(getOperandNames().size(), getOperands().size()));
+    }
+    ::mlir::Value getCounts() {
+      return getOperands().size() > getOperandNames().size() ? getOperands().back() : ::mlir::Value{};
+    }
+  }];
   let hasVerifier = 1;
 }
 

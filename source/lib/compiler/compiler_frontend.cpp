@@ -7,6 +7,7 @@
 #include "mlir/Dialect/Vernon/IR/Vernon.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonCpuPipeline.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonGPUProfileABI.h"
+#include "mlir/Dialect/Vernon/Transforms/VernonGraphicsBindings.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonInlineHelpers.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonLowerGPUAutodiff.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonStorageProjection.h"
@@ -26,6 +27,9 @@
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Target/LLVMIR/Dialect/All.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringMap.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -42,15 +46,32 @@ namespace {
 constexpr llvm::StringLiteral kLogicalArgumentOriginAttr = "vernon.internal.logical_argument_origin";
 constexpr llvm::StringLiteral kLogicalResultOriginAttr = "vernon.internal.logical_result_origin";
 
-bool containsF16(mlir::Type type) {
-    if (type.isF16())
-        return true;
+using StructFieldTypes = llvm::StringMap<llvm::SmallVector<mlir::Type>>;
+
+// A struct type names its declaration, so its fields are reached through `structs`; `active` breaks malformed
+// self-referencing declarations, which the verifier reports separately.
+bool containsFloat(mlir::Type type, unsigned width, const StructFieldTypes &structs, llvm::StringSet<> &active) {
+    auto contains = [&](mlir::Type nested) { return containsFloat(nested, width, structs, active); };
+    if (auto floatType = mlir::dyn_cast<mlir::FloatType>(type))
+        return floatType.getWidth() == width;
     if (auto shaped = mlir::dyn_cast<mlir::ShapedType>(type))
-        return containsF16(shaped.getElementType());
+        return contains(shaped.getElementType());
+    if (auto tensor = mlir::dyn_cast<mlir::vernon::TensorType>(type))
+        return contains(tensor.getElementType());
     if (auto view = mlir::dyn_cast<mlir::vernon::TensorViewType>(type))
-        return containsF16(view.getElementType());
+        return contains(view.getElementType());
+    if (auto tuple = mlir::dyn_cast<mlir::TupleType>(type))
+        return llvm::any_of(tuple.getTypes(), contains);
     if (auto function = mlir::dyn_cast<mlir::FunctionType>(type))
-        return llvm::any_of(function.getInputs(), containsF16) || llvm::any_of(function.getResults(), containsF16);
+        return llvm::any_of(function.getInputs(), contains) || llvm::any_of(function.getResults(), contains);
+    if (auto structType = mlir::dyn_cast<mlir::vernon::StructType>(type)) {
+        const auto fields = structs.find(structType.getName());
+        if (fields == structs.end() || !active.insert(structType.getName()).second)
+            return false;
+        const bool found = llvm::any_of(fields->second, contains);
+        active.erase(structType.getName());
+        return found;
+    }
     return false;
 }
 
@@ -63,27 +84,32 @@ const LogicalEntryModel *findLogicalEntry(const LogicalReflectionModel &logical,
 
 } // namespace
 
-bool moduleUsesF16(mlir::ModuleOp module) {
-    bool usesF16 = false;
-    for (mlir::vernon::StructDeclOp declaration : module.getOps<mlir::vernon::StructDeclOp>())
+bool moduleUsesFloat(mlir::ModuleOp module, unsigned width) {
+    // Declarations count only through a used struct type: a module may declare a struct for another target.
+    StructFieldTypes structs;
+    for (mlir::vernon::StructDeclOp declaration : module.getOps<mlir::vernon::StructDeclOp>()) {
+        auto &fields = structs[declaration.getSymName()];
         for (mlir::Attribute fieldAttribute : declaration.getFields()) {
             llvm::StringRef spelling = mlir::cast<mlir::StringAttr>(fieldAttribute).getValue();
             const size_t separator = spelling.find(':');
-            mlir::Type fieldType = separator == llvm::StringRef::npos
-                                       ? mlir::Type{}
-                                       : mlir::parseType(spelling.drop_front(separator + 1), module.getContext());
-            if (fieldType && containsF16(fieldType))
-                return true;
+            if (separator == llvm::StringRef::npos)
+                continue;
+            if (mlir::Type fieldType = mlir::parseType(spelling.drop_front(separator + 1), module.getContext()))
+                fields.push_back(fieldType);
         }
+    }
+    llvm::StringSet<> active;
+    auto contains = [&](mlir::Type type) { return containsFloat(type, width, structs, active); };
+    bool uses = false;
     module.walk([&](mlir::Operation *operation) {
-        usesF16 = usesF16 || llvm::any_of(operation->getOperandTypes(), containsF16) ||
-                  llvm::any_of(operation->getResultTypes(), containsF16);
+        uses = uses || llvm::any_of(operation->getOperandTypes(), contains) ||
+               llvm::any_of(operation->getResultTypes(), contains);
         for (mlir::Region &region : operation->getRegions())
             for (mlir::Block &block : region)
-                usesF16 = usesF16 || llvm::any_of(block.getArgumentTypes(), containsF16);
-        return usesF16 ? mlir::WalkResult::interrupt() : mlir::WalkResult::advance();
+                uses = uses || llvm::any_of(block.getArgumentTypes(), contains);
+        return uses ? mlir::WalkResult::interrupt() : mlir::WalkResult::advance();
     });
-    return usesF16;
+    return uses;
 }
 
 class CompilerFrontend {
@@ -213,15 +239,29 @@ mlir::FailureOr<std::vector<PhysicalEntryProvenance>> TargetPreparationProvenanc
     return resolved;
 }
 
-mlir::LogicalResult preparePortableTargetModule(mlir::ModuleOp module, TargetPreparationProvenance &) {
-    if (mlir::failed(mlir::vernon::materializeGPUAutodiffProfileBindings(module)))
+mlir::LogicalResult preparePortableTargetModule(mlir::ModuleOp module, TargetPreparationProvenance &,
+                                                mlir::vernon::KeptHelpers keptHelpers) {
+    if (mlir::failed(mlir::vernon::materializeGPUAutodiffProfileBindings(module)) ||
+        mlir::failed(mlir::vernon::materializeGraphicsResourceBindings(module)))
         return mlir::failure();
     mlir::PassManager passManager(module.getContext());
-    passManager.addPass(mlir::vernon::createVernonInlineHelpersPass());
+    passManager.addPass(mlir::vernon::createVernonInlineHelpersPass(keptHelpers));
     passManager.addPass(mlir::vernon::createVernonLowerGPUAutodiffPass());
     if (mlir::failed(passManager.run(module)))
         return mlir::failure();
     return mlir::vernon::materializeTensorViewProjections(module);
+}
+
+mlir::FailureOr<mlir::vernon::GraphicsBindingRequests>
+collectPreparedGraphicsBindingRequests(PreparedModule &prepared, std::string &diagnostics) {
+    mlir::OwningOpRef<mlir::ModuleOp> module = prepared.clone();
+    mlir::ScopedDiagnosticHandler handler(
+        module->getContext(), [&](mlir::Diagnostic &diagnostic) { appendDiagnostic(diagnostics, diagnostic); });
+    // Argument indices in the requests must match the module that
+    // preparePortableTargetModule plans, so the same bindings materialize first.
+    if (mlir::failed(mlir::vernon::materializeGPUAutodiffProfileBindings(*module)))
+        return mlir::failure();
+    return mlir::vernon::collectGraphicsBindingRequests(*module);
 }
 
 mlir::FailureOr<TargetPreparationResult> prepareTargetModule(PreparedModule &prepared, const TargetPreparer &preparer) {
@@ -230,6 +270,13 @@ mlir::FailureOr<TargetPreparationResult> prepareTargetModule(PreparedModule &pre
     TargetPreparationProvenance provenance(*result.module, prepared.logicalReflection());
     if (!preparer || mlir::failed(preparer(*result.module, provenance)))
         return mlir::failure();
+    // Preparation may validate barriers again, so the uniformity assertions it reads go only after it.
+    llvm::SmallVector<mlir::vernon::WorkgroupUniformOp> assertions;
+    result.module->walk([&](mlir::vernon::WorkgroupUniformOp assertion) { assertions.push_back(assertion); });
+    for (mlir::vernon::WorkgroupUniformOp assertion : assertions) {
+        assertion.getResult().replaceAllUsesWith(assertion.getValue());
+        assertion.erase();
+    }
     mlir::FailureOr<std::vector<PhysicalEntryProvenance>> resolved = provenance.resolve(*result.module);
     if (mlir::failed(resolved))
         return mlir::failure();
@@ -333,7 +380,8 @@ static VernonStatus prepareVerifiedModule(CompilerFrontend &frontend, mlir::Owni
     mlir::OwningOpRef<mlir::ModuleOp> reflectionModule(mlir::cast<mlir::ModuleOp>(module->clone()));
     mlir::PassManager reflectionPassManager(&frontend.context);
     reflectionPassManager.addPass(mlir::vernon::createVernonInlineHelpersPass());
-    if (mlir::failed(reflectionPassManager.run(*reflectionModule)))
+    if (mlir::failed(reflectionPassManager.run(*reflectionModule)) ||
+        mlir::failed(mlir::vernon::materializeGraphicsResourceBindings(*reflectionModule)))
         return VERNON_STATUS_VERIFICATION_ERROR;
     mlir::FailureOr<LogicalReflectionModel> logicalReflection = buildLogicalReflectionModel(*module);
     if (mlir::failed(logicalReflection))

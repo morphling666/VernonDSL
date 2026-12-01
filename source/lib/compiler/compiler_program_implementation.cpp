@@ -1,6 +1,5 @@
 #include "compiler_program_implementation.h"
 
-#include "compiler_program_capture.h"
 #include "compiler_program_compute.h"
 #include "compiler_program_stage.h"
 
@@ -314,6 +313,8 @@ bool normalizeProgramImplementationAbi(llvm::json::Object &execution, llvm::json
                 if (const llvm::json::Object *control = component->getObject("control"))
                     if (std::optional<int64_t> value = control->getInteger("value"))
                         boundValues.insert(*value);
+    if (std::optional<int64_t> counts = node->getInteger("workgroup_counts"))
+        boundValues.insert(*counts);
     const auto retainBound = [&](llvm::json::Array *values) {
         if (!values)
             return;
@@ -338,8 +339,6 @@ bool normalizeProgramImplementationAbi(llvm::json::Object &execution, llvm::json
                 ++resource;
         }
     }
-    rebuildProgramDependencies(execution, *graphName);
-    rebuildProgramCaptures(execution);
     return true;
 }
 

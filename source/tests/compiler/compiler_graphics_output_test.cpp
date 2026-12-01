@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <gtest/gtest.h>
+#include <initializer_list>
 #include <nlohmann/json.hpp>
 #include <string>
 #include <string_view>
@@ -142,6 +143,23 @@ std::string artifacts(const VernonCompileResult *result) {
         output.append(artifact.data, artifact.size);
     }
     return output;
+}
+
+bool declaresArrayOfArrays(const std::vector<uint32_t> &words) {
+    constexpr uint16_t opTypeArray = 28;
+    std::vector<uint32_t> arrays;
+    for (size_t cursor = 5; cursor < words.size();) {
+        const uint16_t wordCount = static_cast<uint16_t>(words[cursor] >> 16);
+        if (wordCount == 0 || cursor + wordCount > words.size())
+            return true;
+        if (static_cast<uint16_t>(words[cursor]) == opTypeArray && wordCount == 4) {
+            if (std::find(arrays.begin(), arrays.end(), words[cursor + 2]) != arrays.end())
+                return true;
+            arrays.push_back(words[cursor + 1]);
+        }
+        cursor += wordCount;
+    }
+    return false;
 }
 
 void expectPackedPushConstants(std::string_view artifact) {
@@ -349,32 +367,20 @@ TEST(CompilerGraphicsOutput, PreservesInterfacesTexturesAndSwizzles) {
 TEST(CompilerGraphicsOutput, LowersEachMetalDescriptorSetToOneArgumentBuffer) {
     static constexpr char multiSetModule[] = R"(
 module attributes {)" VERNON_MLIR_VERSION_ATTRIBUTES R"(} {
-  func.func @multi_set_compute(
-      %left: !vernon.tensor_view<f32, [1], "read_write", "device"> {
-        vernon.interface = "resource",
-
-        vernon.set = 0 : i64,
-        vernon.binding = 0 : i64
+  func.func @multi_set_fragment(
+      %left: tensor<4xf32> {
+        vernon.interface = "uniform", vernon.set = 0 : i64, vernon.binding = 0 : i64
       },
-      %right: !vernon.tensor_view<f32, [1], "read", "device"> {
-        vernon.interface = "resource",
-
-        vernon.set = 1 : i64,
-        vernon.binding = 0 : i64
+      %right: tensor<4xf32> {
+        vernon.interface = "uniform", vernon.set = 1 : i64, vernon.binding = 0 : i64
+      }) -> (tensor<4xf32> {
+        vernon.interface = "output", vernon.location = 0 : i64
       }) attributes {
         vernon.entry,
-        vernon.stage = "compute",
-        vernon.workgroup_size = array<i32: 1, 1, 1>
+        vernon.stage = "fragment"
       } {
-    %zero = arith.constant 0 : index
-    %left_value = "vernon.load"(%left, %zero) :
-      (!vernon.tensor_view<f32, [1], "read_write", "device">, index) -> f32
-    %right_value = "vernon.load"(%right, %zero) :
-      (!vernon.tensor_view<f32, [1], "read", "device">, index) -> f32
-    %sum = arith.addf %left_value, %right_value : f32
-    "vernon.store"(%sum, %left, %zero) :
-      (f32, !vernon.tensor_view<f32, [1], "read_write", "device">, index) -> ()
-    return
+    %sum = arith.addf %left, %right : tensor<4xf32>
+    return %sum : tensor<4xf32>
   }
 }
 )";
@@ -399,11 +405,48 @@ module attributes {)" VERNON_MLIR_VERSION_ATTRIBUTES R"(} {
     const auto &slots = reflected.at("implementation").at("metadata").at("resource_slots");
     for (uint32_t set = 0; set < 2; ++set) {
         EXPECT_TRUE(std::any_of(slots.begin(), slots.end(), [&](const nlohmann::json &slot) {
-            return slot.value("entry_point", "") == "multi_set_compute" && slot.value("kind", "") == "storage_buffer" &&
-                   slot.value("set", UINT32_MAX) == set && slot.value("argument_buffer_index", UINT32_MAX) == set &&
-                   slot.value("member_id", UINT32_MAX) == 0;
+            return slot.value("entry_point", "") == "multi_set_fragment" &&
+                   slot.value("kind", "") == "uniform_buffer" && slot.value("set", UINT32_MAX) == set &&
+                   slot.value("argument_buffer_index", UINT32_MAX) == set && slot.value("member_id", UINT32_MAX) == 0;
         })) << slots.dump();
     }
+    vernonCompileResultDestroy(result);
+    vernonCompilerDestroy(compiler);
+}
+
+TEST(CompilerGraphicsOutput, BindsMetalDescriptorSetAtTheArgumentBufferOfItsGroup) {
+    static constexpr char sparseSetModule[] = R"(
+module attributes {)" VERNON_MLIR_VERSION_ATTRIBUTES R"(} {
+  func.func @sparse_set_fragment(
+      %value: tensor<4xf32> {
+        vernon.interface = "uniform", vernon.set = 2 : i64, vernon.binding = 0 : i64
+      }) -> (tensor<4xf32> {
+        vernon.interface = "output", vernon.location = 0 : i64
+      }) attributes {
+        vernon.entry,
+        vernon.stage = "fragment"
+      } {
+    return %value : tensor<4xf32>
+  }
+}
+)";
+    VernonCompilerContext *compiler = vernonCompilerCreate();
+    ASSERT_NE(compiler, nullptr);
+    VernonCompileResult *result =
+        vernonCompilerCompileMlir(compiler, sparseSetModule, sizeof(sparseSetModule) - 1, VERNON_TARGET_METAL);
+    ASSERT_NE(result, nullptr);
+    ASSERT_EQ(vernonCompileResultGetStatus(result), VERNON_STATUS_OK);
+    const std::string output = artifacts(result);
+    EXPECT_NE(output.find("spvDescriptorSetBuffer2"), std::string::npos);
+    EXPECT_NE(output.find("[[buffer(2)]]"), std::string::npos);
+    EXPECT_EQ(output.find("[[buffer(0)]]"), std::string::npos);
+    const VernonStringView reflection = vernonCompileResultGetReflection(result);
+    const auto reflected = nlohmann::json::parse(reflection.data, reflection.data + reflection.size);
+    const auto &slots = reflected.at("implementation").at("metadata").at("resource_slots");
+    EXPECT_TRUE(std::any_of(slots.begin(), slots.end(), [](const nlohmann::json &slot) {
+        return slot.value("kind", "") == "uniform_buffer" && slot.value("set", UINT32_MAX) == 2 &&
+               slot.value("argument_buffer_index", UINT32_MAX) == 2 && slot.value("member_id", UINT32_MAX) == 0;
+    })) << slots.dump();
     vernonCompileResultDestroy(result);
     vernonCompilerDestroy(compiler);
 }
@@ -659,6 +702,170 @@ module attributes {)mlir" VERNON_MLIR_VERSION_ATTRIBUTES R"mlir(} {
     vernonCompilerDestroy(compiler);
 }
 
+namespace {
+
+struct ArrayedImageTypes {
+    bool image2D{};
+    bool imageCube{};
+    bool sampledCubeArrayCapability{};
+    bool imageQueryCapability{};
+};
+
+ArrayedImageTypes arrayedSpirvImageTypes(const std::string &output) {
+    constexpr uint16_t opCapability = 17;
+    constexpr uint16_t opTypeImage = 25;
+    constexpr uint32_t dim2D = 1;
+    constexpr uint32_t dimCube = 3;
+    constexpr uint32_t sampledCubeArray = 45;
+    constexpr uint32_t imageQuery = 50;
+    ArrayedImageTypes types;
+    std::vector<uint32_t> words(output.size() / sizeof(uint32_t));
+    std::memcpy(words.data(), output.data(), words.size() * sizeof(uint32_t));
+    for (size_t cursor = 5; cursor < words.size();) {
+        const uint16_t instructionWords = static_cast<uint16_t>(words[cursor] >> 16);
+        if (instructionWords == 0 || cursor + instructionWords > words.size())
+            return {};
+        if (static_cast<uint16_t>(words[cursor]) == opCapability && instructionWords == 2) {
+            types.sampledCubeArrayCapability |= words[cursor + 1] == sampledCubeArray;
+            types.imageQueryCapability |= words[cursor + 1] == imageQuery;
+        }
+        // OpTypeImage operands: result, sampled type, Dim, Depth, Arrayed, MS, Sampled, Format.
+        if (static_cast<uint16_t>(words[cursor]) == opTypeImage && instructionWords >= 9 && words[cursor + 5] == 1) {
+            types.image2D |= words[cursor + 3] == dim2D;
+            types.imageCube |= words[cursor + 3] == dimCube;
+        }
+        cursor += instructionWords;
+    }
+    return types;
+}
+
+void expectArrayedTextureLowering(std::string_view mlir, const vernon::tests::BackendTestRequirements &requirements,
+                                  std::initializer_list<std::string_view> reflectedDimensions,
+                                  std::initializer_list<std::string_view> glslTypes, bool expectCube,
+                                  bool expectSizeQuery) {
+    VernonCompilerContext *compiler = vernonCompilerCreate();
+    ASSERT_TRUE(compiler);
+    for (const vernon::tests::BackendTestRow &backend : vernon::tests::backendTestMatrix) {
+        const VernonTarget target = backend.compiler;
+        if (target != VERNON_TARGET_VULKAN && target != VERNON_TARGET_OPENGL)
+            continue;
+        const vernon::tests::BackendProbeResult probe =
+            vernon::tests::probeCompilerBackend(compiler, backend, requirements);
+        if (!probe.available()) {
+            EXPECT_TRUE(probe.skippable()) << probe.reason;
+            continue;
+        }
+        VernonCompileResult *result = vernonCompilerCompileMlir(compiler, mlir.data(), mlir.size(), target);
+        ASSERT_TRUE(result);
+        const VernonStringView diagnostics = vernonCompileResultGetDiagnostics(result);
+        ASSERT_EQ(vernonCompileResultGetStatus(result), VERNON_STATUS_OK)
+            << backend.name << ": " << std::string_view(diagnostics.data, diagnostics.size);
+        const VernonStringView reflection = vernonCompileResultGetReflection(result);
+        const std::string_view reflectionView(reflection.data, reflection.size);
+        for (std::string_view dimension : reflectedDimensions)
+            EXPECT_NE(reflectionView.find("\"dimension\":\"" + std::string(dimension) + "\""), std::string_view::npos)
+                << backend.name << " " << dimension;
+        const std::string output = artifacts(result);
+        if (target == VERNON_TARGET_VULKAN) {
+            ASSERT_EQ(output.size() % sizeof(uint32_t), 0u);
+            const ArrayedImageTypes types = arrayedSpirvImageTypes(output);
+            EXPECT_TRUE(types.image2D);
+            EXPECT_EQ(types.imageCube, expectCube);
+            EXPECT_EQ(types.sampledCubeArrayCapability, expectCube);
+            EXPECT_EQ(types.imageQueryCapability, expectSizeQuery);
+        } else {
+            for (std::string_view type : glslTypes)
+                EXPECT_NE(output.find(type), std::string::npos) << type;
+        }
+        vernonCompileResultDestroy(result);
+    }
+    vernonCompilerDestroy(compiler);
+}
+
+} // namespace
+
+TEST(CompilerGraphicsOutput, LowersSampledArrayTexturesWithLayerCoordinates) {
+    constexpr std::string_view arrayModule = R"mlir(
+module attributes {)mlir" VERNON_MLIR_VERSION_ATTRIBUTES R"mlir(} {
+  func.func @array_fragment(
+      %layers: !vernon.texture<"2d_array", f32, "unknown", "sampled"> {
+        vernon.interface = "resource", vernon.set = 0 : i64,
+        vernon.binding = 0 : i64, vernon.source_name = "layers"
+      },
+      %cubes: !vernon.texture<"cube_array", f32, "unknown", "sampled"> {
+        vernon.interface = "resource", vernon.set = 0 : i64,
+        vernon.binding = 1 : i64, vernon.source_name = "cubes"
+      },
+      %sampler: !vernon.sampler {
+        vernon.interface = "resource", vernon.set = 0 : i64,
+        vernon.binding = 2 : i64, vernon.source_name = "sampler"
+      },
+      %uvLayer: tensor<3xf32> {
+        vernon.interface = "uniform", vernon.source_name = "uv_layer"
+      },
+      %directionCube: tensor<4xf32> {
+        vernon.interface = "uniform", vernon.source_name = "direction_cube"
+      }) -> (
+        tensor<4xf32> {
+          vernon.interface = "output", vernon.location = 0 : i64
+        },
+        tensor<3xi32> {
+          vernon.interface = "output", vernon.location = 1 : i64,
+          vernon.abi_leaf_dtypes = ["u32"]
+        },
+        tensor<3xi32> {
+          vernon.interface = "output", vernon.location = 2 : i64,
+          vernon.abi_leaf_dtypes = ["u32"]
+        }) attributes {vernon.entry, vernon.stage = "fragment"} {
+    %layerColor = "vernon.intrinsic"(%layers, %sampler, %uvLayer) {name = "texture_sample"} :
+        (!vernon.texture<"2d_array", f32, "unknown", "sampled">, !vernon.sampler, tensor<3xf32>) -> tensor<4xf32>
+    %cubeColor = "vernon.intrinsic"(%cubes, %sampler, %directionCube) {name = "texture_sample"} :
+        (!vernon.texture<"cube_array", f32, "unknown", "sampled">, !vernon.sampler, tensor<4xf32>) -> tensor<4xf32>
+    %color = arith.addf %layerColor, %cubeColor : tensor<4xf32>
+    %layerSize = "vernon.intrinsic"(%layers) {name = "texture_size"} :
+        (!vernon.texture<"2d_array", f32, "unknown", "sampled">) -> tensor<3xi32>
+    %cubeSize = "vernon.intrinsic"(%cubes) {name = "texture_size"} :
+        (!vernon.texture<"cube_array", f32, "unknown", "sampled">) -> tensor<3xi32>
+    return %color, %layerSize, %cubeSize : tensor<4xf32>, tensor<3xi32>, tensor<3xi32>
+  }
+})mlir";
+
+    vernon::tests::BackendTestRequirements requirements;
+    requirements.graphics = true;
+    requirements.textureSamplerOperations = true;
+    expectArrayedTextureLowering(arrayModule, requirements, {"2d_array", "cube_array"},
+                                 {"sampler2DArray", "samplerCubeArray"}, true, true);
+}
+
+TEST(CompilerGraphicsOutput, LowersStorageArrayTextureWithLayerCoordinate) {
+    constexpr std::string_view arrayModule = R"mlir(
+module attributes {)mlir" VERNON_MLIR_VERSION_ATTRIBUTES R"mlir(} {
+  func.func @array_store(
+      %image: !vernon.texture<"2d_array", f32, "rgba32_float", "write"> {
+        vernon.interface = "resource", vernon.set = 0 : i64,
+        vernon.binding = 0 : i64, vernon.source_name = "image"
+      },
+      %coordinate: tensor<3xi32> {
+        vernon.interface = "uniform", vernon.source_name = "coordinate",
+        vernon.abi_leaf_dtypes = ["i32"]
+      },
+      %value: tensor<4xf32> {
+        vernon.interface = "uniform", vernon.source_name = "value"
+      }) attributes {
+        vernon.entry, vernon.stage = "compute", vernon.workgroup_size = array<i32: 1, 1, 1>
+      } {
+    "vernon.intrinsic"(%image, %coordinate, %value) {name = "texture_store"} :
+        (!vernon.texture<"2d_array", f32, "rgba32_float", "write">, tensor<3xi32>, tensor<4xf32>) -> ()
+    return
+  }
+})mlir";
+
+    vernon::tests::BackendTestRequirements requirements;
+    requirements.compute = true;
+    requirements.storageTexture = true;
+    expectArrayedTextureLowering(arrayModule, requirements, {"2d_array"}, {"image2DArray"}, false, false);
+}
+
 TEST(CompilerGraphicsOutput, LowersRecursiveStaticTensorValuesAndReflectsPhysicalLayout) {
     constexpr std::string_view tensorModule = R"mlir(
 module attributes {)mlir" VERNON_MLIR_VERSION_ATTRIBUTES R"mlir(} {
@@ -731,8 +938,10 @@ module attributes {)mlir" VERNON_MLIR_VERSION_ATTRIBUTES R"mlir(} {
             arrayStrides.push_back(words[cursor + 3]);
         cursor += wordCount;
     }
-    for (uint32_t stride : {16u, 80u, 240u})
-        EXPECT_NE(std::find(arrayStrides.begin(), arrayStrides.end(), stride), arrayStrides.end());
+    EXPECT_NE(std::find(arrayStrides.begin(), arrayStrides.end(), 16u), arrayStrides.end());
+    for (uint32_t stride : {80u, 240u})
+        EXPECT_EQ(std::find(arrayStrides.begin(), arrayStrides.end(), stride), arrayStrides.end());
+    EXPECT_FALSE(declaresArrayOfArrays(words));
 
     const VernonStringView reflection = vernonCompileResultGetReflection(result);
     const std::string_view reflected(reflection.data, reflection.size);
@@ -837,8 +1046,10 @@ module attributes {)mlir" VERNON_MLIR_VERSION_ATTRIBUTES R"mlir(} {
             cursor += wordCount;
         }
         EXPECT_TRUE(hasFourComponentCarrier);
-        for (uint32_t stride : {16u, tailWidth * 16u, tailWidth * 32u})
-            EXPECT_NE(std::find(arrayStrides.begin(), arrayStrides.end(), stride), arrayStrides.end());
+        EXPECT_FALSE(arrayStrides.empty());
+        EXPECT_TRUE(
+            std::all_of(arrayStrides.begin(), arrayStrides.end(), [](uint32_t stride) { return stride == 16u; }));
+        EXPECT_FALSE(declaresArrayOfArrays(words));
 
         const VernonStringView reflected = vernonCompileResultGetReflection(result);
         const nlohmann::json root = nlohmann::json::parse(reflected.data, reflected.data + reflected.size);
@@ -863,7 +1074,7 @@ module attributes {)mlir" VERNON_MLIR_VERSION_ATTRIBUTES R"mlir(} {
       %output: !vernon.tensor_view<f32, [1], "write", "device"> {
         vernon.interface = "resource",
         vernon.set = 0 : i64,
-        vernon.binding = 0 : i64
+        vernon.binding = 1 : i64
       }) attributes {
         vernon.entry,
         vernon.stage = "compute",
@@ -933,7 +1144,6 @@ module attributes {)mlir" VERNON_MLIR_VERSION_ATTRIBUTES R"mlir(} {
         EXPECT_EQ(reflected.find("\"profile\":\"host_value\""), std::string_view::npos);
         EXPECT_EQ(reflected.find("\"profile\":\"metal_constant_buffer\"") != std::string_view::npos,
                   target == VERNON_TARGET_METAL);
-        EXPECT_EQ(reflected.find("\"profile\":\"directx_constant_buffer\""), std::string_view::npos);
         EXPECT_EQ(reflected.find("\"profile\":\"opengl_native_uniform\""), std::string_view::npos);
         EXPECT_NE(reflected.find("\"byte_strides\":[16,8,4]"), std::string_view::npos);
         EXPECT_NE(reflected.find("\"size\":32"), std::string_view::npos);
@@ -1224,8 +1434,9 @@ module attributes {)mlir" VERNON_MLIR_VERSION_ATTRIBUTES R"mlir(} {
               "strided_memref_storage_leaves");
     EXPECT_EQ(argument.at("physical_layouts").at("vulkan_std430_storage_buffer").at("resource_kind"),
               "descriptor_storage_leaves");
-    EXPECT_EQ(argument.at("physical_layouts").at("directx_constant_buffer").at("resource_kind"),
+    EXPECT_EQ(argument.at("physical_layouts").at("metal_constant_buffer").at("resource_kind"),
               "descriptor_storage_leaves");
+    EXPECT_FALSE(argument.at("physical_layouts").contains("directx_constant_buffer"));
     EXPECT_FALSE(argument.at("physical_layouts").at("cuda_kernel_parameter").contains("element_layout_hash"));
     EXPECT_EQ(argument.at("element_layout").at("byte_size"), 20);
     EXPECT_EQ(argument.at("element_layout").at("alignment"), 4);
@@ -1235,6 +1446,148 @@ module attributes {)mlir" VERNON_MLIR_VERSION_ATTRIBUTES R"mlir(} {
     EXPECT_EQ(argument.at("storage_leaves").at(1).at("byte_offset"), 4);
     EXPECT_EQ(argument.at("storage_leaves").at(2).at("byte_offset"), 12);
     EXPECT_EQ(argument.at("storage_leaves").at(3).at("byte_offset"), 16);
+    vernonCompileResultDestroy(result);
+    vernonCompilerDestroy(compiler);
+}
+
+static size_t countOccurrences(std::string_view text, std::string_view token) {
+    size_t count = 0;
+    for (size_t offset = 0; (offset = text.find(token, offset)) != std::string_view::npos; offset += token.size())
+        ++count;
+    return count;
+}
+
+TEST(CompilerGraphicsOutput, LowersFragmentDiscardInBranchesLoopsAndHelpersForEveryGraphicsTarget) {
+    constexpr std::string_view discardModule = R"mlir(
+module attributes {)mlir" VERNON_MLIR_VERSION_ATTRIBUTES R"mlir(} {
+  func.func private @drop(%opacity: f32 {vernon.source_name = "opacity", vernon.dtype = "f32"}) {
+    %cutoff = arith.constant 0.25 : f32
+    %below = arith.cmpf olt, %opacity, %cutoff : f32
+    scf.if %below {
+      "vernon.discard_fragment"() : () -> ()
+      scf.yield
+    } else {
+      scf.yield
+    }
+    func.return
+  }
+
+  func.func @discard_fragment_main(
+      %fragCoord: tensor<4xf32> {
+        vernon.interface = "input", vernon.builtin = "frag_coord"
+      }) -> (tensor<4xf32> {
+        vernon.interface = "output", vernon.location = 0 : i64
+      }) attributes {vernon.entry, vernon.stage = "fragment"} {
+    %x = "vernon.swizzle"(%fragCoord) {mask = "x"} : (tensor<4xf32>) -> f32
+    %lower = arith.constant 0 : index
+    %upper = arith.constant 3 : index
+    %step = arith.constant 1 : index
+    scf.for %index = %lower to %upper step %step {
+      %ordinal = arith.index_cast %index : index to i32
+      %bound = arith.sitofp %ordinal : i32 to f32
+      %hit = arith.cmpf olt, %x, %bound : f32
+      scf.if %hit {
+        "vernon.discard_fragment"() : () -> ()
+        scf.yield
+      } else {
+        scf.yield
+      }
+      scf.yield
+    }
+    func.call @drop(%x) : (f32) -> ()
+    %one = arith.constant 1.0 : f32
+    %zero = arith.constant 0.0 : f32
+    %color = "vernon.intrinsic"(%one, %zero, %zero, %one) {name = "construct"} :
+        (f32, f32, f32, f32) -> tensor<4xf32>
+    func.return %color : tensor<4xf32>
+  }
+
+  func.func @covering_vertex(
+      %position: tensor<4xf32> {
+        vernon.interface = "input", vernon.location = 0 : i64
+      }) -> (tensor<4xf32> {
+        vernon.interface = "output", vernon.builtin = "position"
+      }) attributes {vernon.entry, vernon.stage = "vertex"} {
+    func.return %position : tensor<4xf32>
+  }
+})mlir";
+
+    VernonCompilerContext *compiler = vernonCompilerCreate();
+    ASSERT_TRUE(compiler);
+    vernon::tests::BackendTestRequirements requirements;
+    requirements.graphics = true;
+    size_t compiledTargets = 0;
+    for (const vernon::tests::BackendTestRow &backend : vernon::tests::backendTestMatrix) {
+        const VernonTarget target = backend.compiler;
+        if (target == VERNON_TARGET_CPU || target == VERNON_TARGET_CUDA)
+            continue;
+        const vernon::tests::BackendProbeResult probe =
+            vernon::tests::probeCompilerBackend(compiler, backend, requirements);
+        if (!probe.available()) {
+            EXPECT_TRUE(probe.skippable()) << probe.reason;
+            continue;
+        }
+        SCOPED_TRACE(backend.name);
+        VernonCompileResult *result =
+            vernonCompilerCompileMlir(compiler, discardModule.data(), discardModule.size(), target);
+        ASSERT_TRUE(result);
+        const VernonStringView diagnostics = vernonCompileResultGetDiagnostics(result);
+        ASSERT_EQ(vernonCompileResultGetStatus(result), VERNON_STATUS_OK)
+            << std::string_view(diagnostics.data, diagnostics.size);
+        const std::string output = artifacts(result);
+        if (target == VERNON_TARGET_VULKAN) {
+            constexpr uint16_t opKill = 252;
+            ASSERT_EQ(output.size() % sizeof(uint32_t), 0u);
+            std::vector<uint32_t> words(output.size() / sizeof(uint32_t));
+            std::memcpy(words.data(), output.data(), output.size());
+            size_t kills = 0;
+            for (size_t cursor = 5; cursor < words.size();) {
+                const uint16_t instructionWords = static_cast<uint16_t>(words[cursor] >> 16);
+                ASSERT_GT(instructionWords, 0u);
+                ASSERT_LE(cursor + instructionWords, words.size());
+                if (static_cast<uint16_t>(words[cursor]) == opKill)
+                    ++kills;
+                cursor += instructionWords;
+            }
+            EXPECT_EQ(kills, 2u);
+        } else if (target == VERNON_TARGET_METAL) {
+            EXPECT_EQ(countOccurrences(output, "discard_fragment()"), 2u);
+        } else if (target == VERNON_TARGET_DIRECTX) {
+            // DXIL is char6-encoded bitcode with no greppable operation names; the fragment discard runtime
+            // acceptance observes its discards.
+        } else {
+            EXPECT_EQ(countOccurrences(output, "discard;"), 2u);
+        }
+        ++compiledTargets;
+        vernonCompileResultDestroy(result);
+    }
+    EXPECT_GT(compiledTargets, 0u);
+    vernonCompilerDestroy(compiler);
+}
+
+TEST(CompilerGraphicsOutput, RejectsFragmentDiscardOutsideFragmentEntries) {
+    constexpr std::string_view vertexModule = R"mlir(
+module attributes {)mlir" VERNON_MLIR_VERSION_ATTRIBUTES R"mlir(} {
+  func.func @discarding_vertex(
+      %position: tensor<4xf32> {
+        vernon.interface = "input", vernon.location = 0 : i64
+      }) -> (tensor<4xf32> {
+        vernon.interface = "output", vernon.builtin = "position"
+      }) attributes {vernon.entry, vernon.stage = "vertex"} {
+    "vernon.discard_fragment"() : () -> ()
+    func.return %position : tensor<4xf32>
+  }
+})mlir";
+
+    VernonCompilerContext *compiler = vernonCompilerCreate();
+    ASSERT_TRUE(compiler);
+    VernonCompileResult *result = vernonCompilerValidateMlir(compiler, vertexModule.data(), vertexModule.size());
+    ASSERT_TRUE(result);
+    EXPECT_NE(vernonCompileResultGetStatus(result), VERNON_STATUS_OK);
+    const VernonStringView diagnostics = vernonCompileResultGetDiagnostics(result);
+    EXPECT_NE(std::string_view(diagnostics.data, diagnostics.size).find("is valid only in fragment entries"),
+              std::string_view::npos)
+        << std::string_view(diagnostics.data, diagnostics.size);
     vernonCompileResultDestroy(result);
     vernonCompilerDestroy(compiler);
 }

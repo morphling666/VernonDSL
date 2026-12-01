@@ -15,6 +15,7 @@
 #include "mlir/IR/Dominance.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Verifier.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/PassRegistry.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
@@ -194,7 +195,8 @@ bool requiresWorkgroupBackwardSynchronization(const VernonAutodiffAnalysisResult
     });
 }
 
-BackwardProfileTypes getBackwardProfileTypes(MLIRContext *context, const VernonAutodiffAnalysisResult &analysis) {
+BackwardProfileTypes getBackwardProfileTypes(MLIRContext *context, const VernonAutodiffAnalysisResult &analysis,
+                                             ArrayRef<unsigned> overwrittenArguments) {
     BackwardProfileTypes types;
     for (const AutodiffStorageIdentity &identity : analysis.getStorageIdentities()) {
         if (!hasExternalStorageShapeSource(identity))
@@ -205,8 +207,11 @@ BackwardProfileTypes getBackwardProfileTypes(MLIRContext *context, const VernonA
     }
     for (const AutodiffLeaf &leaf : analysis.getActiveResultLeaves()) {
         auto source = dyn_cast<TensorViewType>(leaf.value.getType());
-        types.cotangents.push_back(source ? wrapAutodiffDerivativeTensorView(source, leaf.derivativeType, "read")
-                                          : leaf.derivativeType);
+        auto argument = dyn_cast<BlockArgument>(leaf.value);
+        const bool consumed = argument && llvm::is_contained(overwrittenArguments, argument.getArgNumber());
+        types.cotangents.push_back(
+            source ? wrapAutodiffDerivativeTensorView(source, leaf.derivativeType, consumed ? "read_write" : "read")
+                   : leaf.derivativeType);
         types.cotangentDtypes.push_back(scalarDtype(leaf.primalType));
         if (leaf.primalType.isF16())
             types.cotangentDtypes.back() = "f32";
@@ -346,7 +351,9 @@ FailureOr<ResidualRootLayout> buildStaticRootLayout(const VernonAutodiffTapePlan
             return failure();
         result.invocationLeafOffsets.push_back(*offset);
     }
-    result.stride = assignment.peakBytesByDomain[static_cast<size_t>(AdMemoryDomain::PersistentResidual)];
+    // A narrow last residual (an i1 mask after f32 values) leaves the peak short of the record alignment.
+    result.stride = llvm::alignTo(assignment.peakBytesByDomain[static_cast<size_t>(AdMemoryDomain::PersistentResidual)],
+                                  result.alignment);
     return result.stride <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())
                ? FailureOr<ResidualRootLayout>(std::move(result))
                : FailureOr<ResidualRootLayout>(failure());
@@ -833,6 +840,8 @@ public:
     }
 
     LogicalResult initializePrimals(OpBuilder &builder) {
+        if (!rootRegion && !plan.getInvocationRecord().leaves.empty())
+            return primal.emitError("autodiff invocation record has tape leaves but the plan selects no tape");
         Value zero = createIndexConstant(builder, primal.getLoc(), 0);
         DenseSet<Value> loaded;
         for (const AutodiffTapeLeaf &leaf : plan.getInvocationRecord().leaves) {
@@ -922,11 +931,14 @@ public:
             Value buffer = storageAdjoints.lookup({identity->id, leaf.abiLeafIndex});
             if (!seed)
                 return primal.emitError("Storage objective has no cotangent");
-            if (buffer) {
-                AdAdjointAccumulateDenseOp::create(builder, primal.getLoc(), buffer, seed);
-            } else {
+            // A buffer holds only this invocation's change to the pre-state adjoint: every invocation stores its
+            // buffer, so a dense seed in each would be counted once per invocation. A store's or additive update's
+            // read of the post-state adjoint adds the seed instead, and the caller adds the cotangent to the gradient
+            // once (the Program VJP's in-place pass-through).
+            if (buffer)
+                bufferSeeds[{identity->id, leaf.abiLeafIndex}] = seed;
+            else
                 externalStorageCotangents[{identity->id, leaf.abiLeafIndex}] = seed;
-            }
             adjoints.erase({leaf.value, leaf.abiLeafIndex});
         }
         return success();
@@ -1120,10 +1132,10 @@ private:
                 return failure();
             operations = source->recipe;
         } else {
-            rebuiltRecipe = buildAutodiffRematerializationRecipe(
+            rebuiltRecipe = buildAutodiffIndexRematerializationRecipe(
                 value, primal, [&](Value root) { return static_cast<bool>(availablePrimal(root, builder)); });
             if (failed(rebuiltRecipe))
-                return failure();
+                return materializeFromOperands(value, builder);
             operations = rebuiltRecipe->operations;
         }
         IRMapping local;
@@ -1147,6 +1159,25 @@ private:
             return failure();
         primals[value] = materialized;
         return materialized;
+    }
+
+    // The tape planner saves an index that has no recipe through the operands of its pure, region-free definition
+    // (an index_cast of a loaded destination), so the index is rebuilt from theirs.
+    FailureOr<Value> materializeFromOperands(Value value, OpBuilder &builder) {
+        Operation *defining = value.getDefiningOp();
+        if (!defining || defining->getNumRegions() != 0 || !isMemoryEffectFree(defining))
+            return failure();
+        IRMapping mapping;
+        for (Value operand : defining->getOperands()) {
+            FailureOr<Value> materialized = materializePrimal(operand, builder);
+            if (failed(materialized))
+                return failure();
+            mapping.map(operand, *materialized);
+        }
+        Operation *clone = builder.clone(*defining, mapping);
+        for (auto [source, target] : llvm::zip_equal(defining->getResults(), clone->getResults()))
+            primals[source] = target;
+        return primals.lookup(value);
     }
 
     FailureOr<Value> replaceTensorElement(Value tensorValue, ValueRange indices, Value replacement, OpBuilder &builder,
@@ -1234,6 +1265,25 @@ private:
         return success();
     }
 
+    LogicalResult reverseTensorInsert(tensor::InsertOp insert, OpBuilder &builder, AdjointMap &adjoints) {
+        Value seed = adjoints.lookup({insert.getResult(), 0});
+        if (!seed)
+            return success();
+        SmallVector<Value> indices;
+        for (Value index : insert.getIndices()) {
+            FailureOr<Value> materialized = materializePrimal(index, builder);
+            if (failed(materialized))
+                return insert.emitError("cannot materialize a dynamic Tensor index in reverse");
+            indices.push_back(*materialized);
+        }
+        SmallVector<Value> contributions;
+        if (failed(buildTensorInsertVjp(builder, insert.getLoc(), seed, indices, contributions)))
+            return insert.emitError("tensor.insert VJP requires a static floating-point Tensor");
+        accumulate(builder, insert.getLoc(), adjoints, insert.getScalar(), 0, contributions[0]);
+        accumulate(builder, insert.getLoc(), adjoints, insert.getDest(), 0, contributions[1]);
+        return success();
+    }
+
     LogicalResult reverseStore(StoreOp store, OpBuilder &builder, AdjointMap &adjoints) {
         SmallVector<Value> indices;
         for (Value index : store.getIndices()) {
@@ -1260,8 +1310,22 @@ private:
                 valueGradient = createOperation(builder, store.getLoc(), AdAdjointTakeAndClearOp::getOperationName(),
                                                 operands, *valueType)
                                     ->getResult(0);
+                // The store kills the seed at this element too: the buffer keeps its negation, so the caller's
+                // cotangent plus every invocation's buffer leaves nothing of it in the pre-state gradient.
+                if (Value seed = bufferSeeds.lookup({effect->identity, leafIndex})) {
+                    Value element = LoadOp::create(builder, store.getLoc(), *valueType, seed, indices);
+                    valueGradient = arith::AddFOp::create(builder, store.getLoc(), valueGradient, element);
+                    SmallVector<Value> killed = {buffer, arith::NegFOp::create(builder, store.getLoc(), element)};
+                    llvm::append_range(killed, indices);
+                    createOperation(builder, store.getLoc(), AdAdjointScatterAddOp::getOperationName(), killed);
+                }
             } else if (Value cotangent = externalStorageCotangents.lookup({effect->identity, leafIndex})) {
                 valueGradient = LoadOp::create(builder, store.getLoc(), *valueType, cotangent, indices);
+                // A writable cotangent is one an earlier write of this invocation may also read; this store
+                // consumes it. Forward stores are lane-exclusive, so no other invocation reads the element.
+                if (auto view = dyn_cast<TensorViewType>(cotangent.getType()); view && view.getAccess() == "read_write")
+                    StoreOp::create(builder, store.getLoc(), createZero(builder, store.getLoc(), *valueType), cotangent,
+                                    indices, store.getDistinctAttr());
             } else if (analysis.isActive(store.getStorage(), leafIndex)) {
                 return store.emitError("active TensorView store leaf has no internal adjoint or output cotangent");
             } else {
@@ -1299,6 +1363,10 @@ private:
                 postCotangent = createOperation(builder, operation.getLoc(), AdAdjointPeekOp::getOperationName(),
                                                 operands, *valueType)
                                     ->getResult(0);
+                if (Value seed = bufferSeeds.lookup({effect->identity, leafIndex}))
+                    postCotangent =
+                        arith::AddFOp::create(builder, operation.getLoc(), postCotangent,
+                                              LoadOp::create(builder, operation.getLoc(), *valueType, seed, indices));
             } else if (Value cotangent = externalStorageCotangents.lookup({effect->identity, leafIndex});
                        analysis.isActive(contribution, leafIndex) && cotangent) {
                 postCotangent = LoadOp::create(builder, operation.getLoc(), *valueType, cotangent, indices);
@@ -1462,6 +1530,11 @@ private:
                     return failure();
                 continue;
             }
+            if (auto insert = dyn_cast<tensor::InsertOp>(operation)) {
+                if (failed(reverseTensorInsert(insert, builder, adjoints)))
+                    return failure();
+                continue;
+            }
             if (auto store = dyn_cast<StoreOp>(operation)) {
                 if (failed(reverseStore(store, builder, adjoints)))
                     return failure();
@@ -1580,6 +1653,21 @@ private:
         return success();
     }
 
+    // The (result, leaf) pairs of a loop whose carried value needs an adjoint across iterations. A carried value that
+    // is active inside the body needs one even when the loop's result is dead, as when the body stores it.
+    SmallVector<std::pair<unsigned, unsigned>> activeCarriedLeaves(ValueRange results, ValueRange carried) const {
+        SmallVector<std::pair<unsigned, unsigned>> leaves;
+        for (auto [index, result] : llvm::enumerate(results)) {
+            const ValueAbiLayout *layout = analysis.getValueAbi(result);
+            if (!layout)
+                continue;
+            for (unsigned leafIndex = 0; leafIndex < layout->leaves.size(); ++leafIndex)
+                if (analysis.isActive(result, leafIndex) || analysis.isActive(carried[index], leafIndex))
+                    leaves.emplace_back(static_cast<unsigned>(index), leafIndex);
+        }
+        return leaves;
+    }
+
     LogicalResult reverseFor(scf::ForOp source, OpBuilder &builder, AdjointMap &adjoints, Value parentRegion,
                              Value parentRecordIndex) {
         bool seeded = llvm::any_of(source.getResults(), [&](Value result) {
@@ -1607,15 +1695,8 @@ private:
         if (region)
             handle = readNestedRegion(builder, source.getLoc(), parentRegion, parentRecordIndex, region->childOrdinal);
         auto yield = cast<scf::YieldOp>(source.getBody()->getTerminator());
-        SmallVector<std::pair<unsigned, unsigned>> carriedIndices;
-        for (auto [index, result] : llvm::enumerate(source.getResults())) {
-            const ValueAbiLayout *layout = analysis.getValueAbi(result);
-            if (!layout)
-                continue;
-            for (unsigned leafIndex = 0; leafIndex < layout->leaves.size(); ++leafIndex)
-                if (analysis.isActive(result, leafIndex))
-                    carriedIndices.emplace_back(index, leafIndex);
-        }
+        SmallVector<std::pair<unsigned, unsigned>> carriedIndices =
+            activeCarriedLeaves(source.getResults(), source.getRegionIterArgs());
         SmallVector<AdjointKey> external = externalActiveLeaves(source.getRegion());
         SmallVector<Value> initial;
         for (auto [index, leafIndex] : carriedIndices) {
@@ -1701,15 +1782,8 @@ private:
         Value count = createOperation(builder, source.getLoc(), AdReadExecutedCountOp::getOperationName(), handle,
                                       builder.getIndexType())
                           ->getResult(0);
-        SmallVector<std::pair<unsigned, unsigned>> carriedIndices;
-        for (auto [index, result] : llvm::enumerate(source.getResults())) {
-            const ValueAbiLayout *layout = analysis.getValueAbi(result);
-            if (!layout)
-                continue;
-            for (unsigned leafIndex = 0; leafIndex < layout->leaves.size(); ++leafIndex)
-                if (analysis.isActive(result, leafIndex))
-                    carriedIndices.emplace_back(index, leafIndex);
-        }
+        SmallVector<std::pair<unsigned, unsigned>> carriedIndices =
+            activeCarriedLeaves(source.getResults(), source.getAfterArguments());
         SmallVector<AdjointKey> external = externalActiveLeaves(source.getAfter());
         SmallVector<Value> initial;
         for (auto [index, leafIndex] : carriedIndices) {
@@ -1775,6 +1849,8 @@ private:
     DenseMap<std::pair<unsigned, unsigned>, Value> storageAdjoints;
     DenseMap<std::pair<unsigned, unsigned>, Value> externalStorageAdjoints;
     DenseMap<std::pair<unsigned, unsigned>, Value> externalStorageCotangents;
+    // The output cotangent of a Storage whose pre-state adjoint is a buffer, which holds only changes to it.
+    DenseMap<std::pair<unsigned, unsigned>, Value> bufferSeeds;
 };
 
 SmallVector<BlockArgument> requiredPrimalArguments(const VernonAutodiffTapePlan &plan) {
@@ -1907,7 +1983,8 @@ FailureOr<func::FuncOp> createStructuredBackward(func::FuncOp primal, StringRef 
     MLIRContext *context = primal.getContext();
     Type tapeType = AdTapeType::get(context);
     Type regionType = AdRegionHeaderType::get(context);
-    BackwardProfileTypes profileTypes = getBackwardProfileTypes(context, analysis);
+    BackwardProfileTypes profileTypes =
+        getBackwardProfileTypes(context, analysis, getOverwrittenStorageArguments(primal));
     OpBuilder moduleBuilder(primal);
     SmallVector<Type> backwardArguments;
     if (usesTape) {
@@ -1977,11 +2054,18 @@ FailureOr<func::FuncOp> createStructuredBackward(func::FuncOp primal, StringRef 
                                                            {profileTypes.cotangentDtypes[index]}, cotangentBase + index,
                                                            profileTypes.cotangents[index], "cotangent", leaf.rootPath));
     const unsigned gradientBase = cotangentBase + profileTypes.cotangents.size();
+    // A read_write TensorView is both an active result and a wrt leaf, so its cotangent and its gradient share a path;
+    // the gradient takes a distinct source name, since Program bindings name endpoints uniquely and match them by
+    // role and autodiff source.
+    llvm::StringSet<> cotangentPaths;
+    for (const AutodiffLeaf &leaf : analysis.getActiveResultLeaves())
+        cotangentPaths.insert(leaf.path);
     unsigned storageGradientIndex = 0;
     for (auto [index, leaf] : llvm::enumerate(analysis.getWrtLeaves()))
         if (isa<TensorViewType>(leaf.value.getType())) {
+            const std::string name = cotangentPaths.contains(leaf.path) ? "gradient." + leaf.path : leaf.path;
             backwardArgumentAttrs.push_back(makeInterfaceAttrs(
-                context, "input", leaf.path, {profileTypes.gradientDtypes[index]}, gradientBase + storageGradientIndex,
+                context, "input", name, {profileTypes.gradientDtypes[index]}, gradientBase + storageGradientIndex,
                 profileTypes.storageGradients[storageGradientIndex], "gradient", leaf.rootPath));
             ++storageGradientIndex;
         }
@@ -2010,10 +2094,22 @@ FailureOr<func::FuncOp> createStructuredBackward(func::FuncOp primal, StringRef 
         NamedAttrList gradientResultAttrs(makeInterfaceAttrs(context, "output", "gradients",
                                                              profileTypes.valueGradientDtypes, 0, Type{}, "gradient"));
         SmallVector<Attribute> gradientPaths;
+        SmallVector<Attribute> gradientRoots;
+        SmallVector<Attribute> gradientRootTypes;
+        SmallVector<int64_t> gradientLeaves;
         for (const AutodiffLeaf &leaf : analysis.getWrtLeaves())
-            if (!isa<TensorViewType>(leaf.value.getType()))
+            if (!isa<TensorViewType>(leaf.value.getType())) {
                 gradientPaths.push_back(StringAttr::get(context, leaf.path));
+                gradientRoots.push_back(StringAttr::get(context, leaf.rootPath));
+                gradientRootTypes.push_back(TypeAttr::get(leaf.value.getType()));
+                gradientLeaves.push_back(leaf.abiLeafIndex);
+            }
         gradientResultAttrs.set("vernon.autodiff_gradient_paths", ArrayAttr::get(context, gradientPaths));
+        // Gradient leaves are in path order; a root's type and each leaf's ABI index place the leaf in the root's
+        // derivative, as a Program gradient Storage lays it out.
+        gradientResultAttrs.set("vernon.autodiff_gradient_roots", ArrayAttr::get(context, gradientRoots));
+        gradientResultAttrs.set("vernon.autodiff_gradient_root_types", ArrayAttr::get(context, gradientRootTypes));
+        gradientResultAttrs.set("vernon.autodiff_gradient_abi_leaves", DenseI64ArrayAttr::get(context, gradientLeaves));
         SmallVector<DictionaryAttr> resultAttrs = {gradientResultAttrs.getDictionary(context)};
         backward.setAllResultAttrs(resultAttrs);
     }

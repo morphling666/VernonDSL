@@ -5,10 +5,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS" OR CMAKE_OSX_SYSROOT MATCHES "(^|/)(iphoneos
     message(FATAL_ERROR "The top-level VernonDSL project does not support iOS cross-builds. "
                         "Build the packaged standalone Runtime source project instead.")
 endif()
-if(APPLE)
-    option(VERNON_ENABLE_METAL_RUNTIME "Enable the Metal backend" ON)
-endif()
-if(APPLE AND VERNON_ENABLE_METAL_RUNTIME)
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/VernonBackends.cmake")
+vernon_backends_metal_requested(OFF _vernon_metal_requested)
+if(APPLE AND _vernon_metal_requested)
     project(
         VernonDSL
         VERSION ${VERNON_PROJECT_VERSION}
@@ -42,6 +41,7 @@ option(VERNON_ENABLE_PYTHON_BINDINGS "Build the nanobind Python module" ON)
 option(VERNON_BUILD_BENCHMARKS "Configure opt-in Vernon benchmarks" OFF)
 option(VERNON_INSTALL_GIT_HOOK "Install the staged-file formatting hook" ON)
 option(VERNON_ENABLE_SANITIZERS "Build Vernon targets with AddressSanitizer" OFF)
+option(VERNON_ENABLE_FUZZER "Build libFuzzer targets (needs a compiler with -fsanitize=fuzzer)" OFF)
 
 # Every native artifact in a wheel is installed into vernon_dsl. Make that layout relocatable by default instead of
 # configuring each target separately.

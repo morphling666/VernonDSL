@@ -3,8 +3,11 @@
 
 #include "VernonLifecycle.hpp"
 #include "VernonRuntime.h"
+#include "autodiff/autodiff_metadata.h"
 #include "program_execution_manifest.h"
 #include "runtime_lifecycle.h"
+
+#include <nlohmann/json_fwd.hpp>
 
 #include <atomic>
 #include <cstddef>
@@ -22,15 +25,13 @@
 #include <variant>
 #include <vector>
 
-namespace vernon::runtime::ad {
-class CanonicalProgramExecution;
-class AutodiffMemoryPolicy;
-size_t autodiffMemoryContextLimit(const std::shared_ptr<AutodiffMemoryPolicy> &policy);
-} // namespace vernon::runtime::ad
 namespace vernon::runtime::program {
 struct ResolvedProgram;
 struct ResolvedExecutionPlan;
 } // namespace vernon::runtime::program
+namespace vernon::hal {
+class Device;
+} // namespace vernon::hal
 // Internal definitions for the opaque C ABI handles.
 struct VernonRuntimeContext {
     [[nodiscard]] static vernon::Result<std::unique_ptr<VernonRuntimeContext>, vernon::RuntimeError> create() noexcept {
@@ -60,14 +61,12 @@ struct VernonRuntimeContext {
     std::atomic<uint64_t> nextProgramGraphId{1};
     void *backendState{};
     void (*destroyBackendState)(void *){};
-    VernonRhiDevice rhiDevice{static_cast<uint32_t>(VERNON_RHI_INVALID_HANDLE_INDEX), 0};
-    vernon::Option<vernon::ChildLease> rhiDeviceLease;
-    mutable std::mutex autodiffMemoryPolicyMutex;
-    std::shared_ptr<vernon::runtime::ad::AutodiffMemoryPolicy> autodiffMemoryPolicy;
     std::mutex cpuEntriesMutex;
     std::unordered_map<std::string, std::pair<VernonCpuEntryPoint, size_t>> cpuEntries;
-    std::mutex referencedRhiBuffersMutex;
-    std::map<std::pair<uint64_t, uint64_t>, VernonRhiBuffer> referencedRhiBuffers;
+    // The HAL device linked schedules record on. A CUDA context is created over it; on other backends the first
+    // schedule creates it, and on the CPU it shares the backend's scheduler.
+    std::mutex halDeviceMutex;
+    std::shared_ptr<vernon::hal::Device> halDevice;
 };
 
 namespace vernon::runtime {
@@ -91,15 +90,6 @@ private:
 };
 
 } // namespace vernon::runtime
-
-struct VernonSubmission {
-    vernon::Option<vernon::runtime::RuntimeChildLifecycle> lifecycle;
-    VernonRuntimeContext *context{};
-    VernonSubmissionState state{VERNON_SUBMISSION_PENDING};
-    VernonStatus status{VERNON_STATUS_OK};
-    VernonRhiDevice device{static_cast<uint32_t>(VERNON_RHI_INVALID_HANDLE_INDEX), 0};
-    VernonRhiCompletion completion{static_cast<uint32_t>(VERNON_RHI_INVALID_HANDLE_INDEX), 0};
-};
 
 template <typename State, typename Handle> State &runtimeBackendState(Handle &handle) {
     return *static_cast<State *>(handle.backendState);
@@ -128,12 +118,15 @@ enum class ProgramSpecializationKind {
     U32,
     F32,
     F64,
+    Type,
+    Format,
 };
 
 struct ProgramSpecialization {
     std::string name;
     ProgramSpecializationKind kind{ProgramSpecializationKind::Bool};
-    std::variant<bool, int32_t, uint32_t, float, double> value{false};
+    // A Type value holds the canonical type identity string.
+    std::variant<bool, int32_t, uint32_t, float, double, std::string, VernonTextureFormat> value{false};
 
     bool operator==(const ProgramSpecialization &other) const {
         return name == other.name && kind == other.kind && value == other.value;
@@ -148,6 +141,8 @@ struct ProgramSpecialization {
 struct ProgramVariantDeployment {
     std::vector<ProgramSpecialization> key;
     program::Program program;
+    // The variant's `program` JSON, from which a linked schedule builds its fragments.
+    std::shared_ptr<const nlohmann::json> source;
     program::ArtifactSystem artifactSystem;
 };
 
@@ -166,16 +161,43 @@ struct VernonProgramBundle {
 };
 
 struct CanonicalProgramAutodiffState {
-    std::shared_ptr<vernon::runtime::ad::CanonicalProgramExecution> canonicalExecution;
     std::vector<vernon::runtime::AutodiffDerivativeGroup> derivativeGroups;
 };
 
 struct VernonProgramExecutable;
+struct RuntimeGraphicsPipelineState;
 
-struct ProgramGraphNodeAutodiffState {
-    std::shared_ptr<VernonProgramExecutable> executable;
-    std::vector<uint32_t> globalValues;
-    std::vector<uint32_t> globalStorages;
+// A composed Program graph: one schedule node per Program node, in run order.
+struct ProgramGraphComposition {
+    // A boundary slot of a node's own Program, by the node's index in `nodes`.
+    struct Site {
+        uint32_t node{};
+        uint32_t slot{};
+    };
+    struct Connection {
+        // A Value edge's source then its destinations, or a Storage chain's versions in order.
+        std::vector<Site> sites;
+        bool storage{};
+    };
+    struct Export {
+        Site site;
+        // The composed executable's boundary slot.
+        uint32_t boundary{};
+    };
+    // A graphics Node of a node's forward graph. Its composed id counts the forward Nodes of every earlier node, as
+    // the linked schedule numbers the Nodes of its fragments.
+    struct GraphicsNode {
+        uint32_t id{};
+        uint32_t node{};
+        uint32_t local{};
+    };
+
+    std::vector<std::shared_ptr<VernonProgramExecutable>> nodes;
+    // Per node, the label its schedule Nodes are named under; empty keeps the node's own names.
+    std::vector<std::string> labels;
+    std::vector<Connection> connections;
+    std::vector<Export> exports;
+    std::vector<GraphicsNode> graphicsNodes;
 };
 
 struct VernonProgramExecutable {
@@ -197,9 +219,15 @@ struct VernonProgramExecutable {
     std::vector<uint32_t> publicParameterSlots;
     std::unordered_set<uint32_t> bindableParameterSlots;
     std::unordered_map<uint64_t, std::vector<uint32_t>> bindingAliases;
-    std::unordered_set<uint64_t> graphicsControlKeys;
-    std::map<VernonProgramNodeId, ProgramGraphNodeAutodiffState> programGraphNodeAutodiff;
     CanonicalProgramAutodiffState programAutodiff;
+    // The `program` JSON of a bundle variant's executable; null for a composed graph, which links per node.
+    std::shared_ptr<const nlohmann::json> programSource;
+    // Set for a composed graph resolved on the CPU or CUDA.
+    std::shared_ptr<const ProgramGraphComposition> composition;
+    // Pipeline 0 of each recorded graphics Node. The states hold no lease on this executable, so every handle,
+    // binding set, or recording that keeps one alive must itself keep this executable alive.
+    std::mutex passPipelineMutex;
+    std::map<VernonProgramNodeId, std::shared_ptr<const RuntimeGraphicsPipelineState>> passPipelines;
 };
 
 inline VernonProgramExecutable::VernonProgramExecutable(

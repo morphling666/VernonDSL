@@ -11,12 +11,12 @@ enum class Id {
     GraphicsForward,
     ComputeTextureBinding,
     GraphicsTextureSampling,
-    ComputeSamplerBinding,
     ComputeVjp,
     GraphicsVjp,
     OpaqueResourceVjp,
     CpuF16,
     GpuF16,
+    SpirvF64,
 };
 
 struct Entry {
@@ -32,14 +32,14 @@ inline constexpr std::array<Entry, 10> matrix{{
     {Id::GraphicsForward, "graphics_forward", true, {}, {}},
     {Id::ComputeTextureBinding, "compute_texture_binding", true, {}, {}},
     {Id::GraphicsTextureSampling, "graphics_texture_sampling", true, {}, {}},
-    {Id::ComputeSamplerBinding, "compute_sampler_binding", false, "PROGRAM_COMPUTE_SAMPLER_UNSUPPORTED",
-     "compute Program sampler bindings are unsupported"},
     {Id::ComputeVjp, "compute_vjp", true, {}, {}},
     {Id::GraphicsVjp, "graphics_vjp", false, "PROGRAM_GRAPHICS_VJP_UNSUPPORTED", "graphics Program VJP is unsupported"},
     {Id::OpaqueResourceVjp, "opaque_resource_vjp", false, "PROGRAM_OPAQUE_RESOURCE_VJP_UNSUPPORTED",
      "Texture and Sampler are forward-only resources"},
     {Id::CpuF16, "cpu_f16", true, {}, {}},
     {Id::GpuF16, "gpu_f16", false, "PROGRAM_GPU_F16_UNSUPPORTED", "GPU targets do not currently support f16"},
+    {Id::SpirvF64, "spirv_f64", false, "PROGRAM_SPIRV_F64_UNSUPPORTED",
+     "SPIR-V targets (Vulkan, OpenGL, DirectX, Metal) do not currently support f64"},
 }};
 
 constexpr const Entry &get(Id id) {

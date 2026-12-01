@@ -19,6 +19,7 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
+#include "mlir/Dialect/Vernon/Transforms/VernonExpandFloorCeilDivision.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonInlineHelpers.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonLowerAccumulation.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonLowerCPUABI.h"
@@ -26,6 +27,7 @@
 #include "mlir/Dialect/Vernon/Transforms/VernonLowerCPUResources.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonLowerCPUTensors.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonLowerSynchronization.h"
+#include "mlir/Dialect/Vernon/Transforms/VernonPromoteLocalTensors.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonStorageProjection.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonValidation.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonVerifyCPUAutodiffABI.h"
@@ -46,6 +48,48 @@ struct MaterializeStorageProjectionPass final : PassWrapper<MaterializeStoragePr
     void runOnOperation() override {
         if (failed(materializeTensorViewProjections(getOperation())))
             signalPassFailure();
+    }
+};
+
+struct LowerRoundEvenToRintPass final : PassWrapper<LowerRoundEvenToRintPass, OperationPass<ModuleOp>> {
+    MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LowerRoundEvenToRintPass)
+
+    StringRef getArgument() const final { return "vernon-lower-roundeven-to-rint"; }
+    StringRef getDescription() const final { return "Round half to even through llvm.rint"; }
+
+    void runOnOperation() override {
+        // llvm.roundeven becomes a roundevenf libcall without SSE4.1, and the MSVC CRT has none; rint rounds half to
+        // even in the default floating-point environment, which kernels never change.
+        getOperation().walk([](math::RoundEvenOp operation) {
+            OpBuilder builder(operation);
+            Value rounded =
+                LLVM::RintOp::create(builder, operation.getLoc(), operation.getType(), operation.getOperand());
+            operation.replaceAllUsesWith(rounded);
+            operation.erase();
+        });
+    }
+};
+
+struct InlineCpuHelpersPass final : PassWrapper<InlineCpuHelpersPass, OperationPass<ModuleOp>> {
+    MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(InlineCpuHelpersPass)
+
+    StringRef getArgument() const final { return "vernon-inline-cpu-helpers"; }
+    StringRef getDescription() const final {
+        return "Inline Vernon helpers for the CPU, leaving shared helpers for LLVM to inline";
+    }
+
+    // A kept helper is lowered and translated once, then LLVM's always-inliner inlines its optimized body into every
+    // call: the generated code stays fully inlined, since real calls pass dozens of storage descriptors.
+    void runOnOperation() override {
+        ModuleOp module = getOperation();
+        if (failed(inlineVernonHelpers(module, KeptHelpers::Shared)))
+            return signalPassFailure();
+        auto internal = LLVM::LinkageAttr::get(&getContext(), LLVM::Linkage::Internal);
+        for (func::FuncOp function : module.getOps<func::FuncOp>())
+            if (!function->hasAttr("vernon.entry") && !function.isDeclaration()) {
+                function->setAttr("llvm.linkage", internal);
+                function->setAttr("always_inline", UnitAttr::get(&getContext()));
+            }
     }
 };
 
@@ -92,7 +136,7 @@ void registerVernonCpuPipelineDialects(DialectRegistry &registry) {
 void buildVernonCpuPreparationPipeline(OpPassManager &passManager) {
     passManager.addPass(createVernonValidatePass());
     passManager.addPass(createVernonVerifyCPUAutodiffABIPass());
-    passManager.addPass(createVernonInlineHelpersPass());
+    passManager.addPass(std::make_unique<InlineCpuHelpersPass>());
     passManager.addPass(createVernonPrepareCPUAutodiffSignaturesPass());
     passManager.addPass(createVernonLowerCPUAutodiffPass());
     passManager.addPass(std::make_unique<MaterializeStorageProjectionPass>());
@@ -106,9 +150,12 @@ void buildVernonCpuLoweringPipeline(OpPassManager &passManager) {
                                        AggregateGradientStorage::InvocationPrivateStaging,
                                        /*supportsWorkgroupReduction=*/false}));
     passManager.addPass(createVernonLowerCPUABIPass());
+    passManager.addPass(createVernonPromoteLocalTensorsPass());
     passManager.addPass(createVernonLowerCPUTensorsPass());
     passManager.addPass(createVernonLowerCPUSynchronizationPass());
     passManager.addPass(createVernonLowerCPUResourcesPass());
+    passManager.addPass(createVernonExpandFloorCeilDivisionPass());
+    passManager.addPass(std::make_unique<LowerRoundEvenToRintPass>());
     passManager.addPass(createSCFToControlFlowPass());
     passManager.addPass(createConvertToLLVMPass());
     passManager.addPass(std::make_unique<VerifyVernonCpuLLVMConversionPass>());
@@ -121,6 +168,7 @@ void buildVernonCpuPassPipeline(OpPassManager &passManager) {
 
 void registerVernonCpuPassPipeline() {
     PassRegistration<MaterializeStorageProjectionPass>();
+    PassRegistration<LowerRoundEvenToRintPass>();
     PassPipelineRegistration<>("vernon-cpu-pipeline",
                                "Lower a validated Vernon CPU module through standard MLIR to LLVM",
                                [](OpPassManager &passManager) { buildVernonCpuPassPipeline(passManager); });

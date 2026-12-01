@@ -3,6 +3,7 @@
 #include "compiler_program_reflection.h"
 #include "compiler_program_semantic_type.h"
 
+#include "VernonFormats.hpp"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -11,6 +12,7 @@
 #include "mlir/Dialect/Vernon/IR/VernonMetadataAbi.h"
 #include "mlir/Dialect/Vernon/IR/VernonValueAbi.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonAttributeAbi.h"
+#include "mlir/Dialect/Vernon/Transforms/VernonGraphicsBindings.h"
 #include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
@@ -30,7 +32,6 @@
 #include <optional>
 #include <set>
 #include <string>
-#include <tuple>
 #include <utility>
 
 namespace vernon::compiler {
@@ -276,20 +277,12 @@ ResourceKind resourceKind(mlir::Type type) {
     return ResourceKind::None;
 }
 
-struct SampledTextureBinding {
-    int64_t descriptorSet;
-    int64_t binding;
-
-    bool operator<(const SampledTextureBinding &other) const {
-        return std::tie(descriptorSet, binding) < std::tie(other.descriptorSet, other.binding);
-    }
-};
-
 using ResourceOrigins = std::set<unsigned>;
 using ResourceProvenance = llvm::DenseMap<mlir::Value, ResourceOrigins>;
+// Sampler entry argument index to the texture entry argument indices it samples.
+using SamplerTextures = std::map<unsigned, std::set<unsigned>>;
 
-mlir::FailureOr<std::map<unsigned, std::set<SampledTextureBinding>>>
-analyzeSampledTextureBindings(mlir::func::FuncOp function) {
+mlir::FailureOr<SamplerTextures> analyzeSampledTextures(mlir::func::FuncOp function) {
     struct ForwardingEdge {
         mlir::Value source;
         mlir::Value destination;
@@ -369,11 +362,11 @@ analyzeSampledTextureBindings(mlir::func::FuncOp function) {
         }
     }
 
-    std::map<unsigned, std::set<SampledTextureBinding>> samplerBindings;
-    std::map<SampledTextureBinding, std::set<unsigned>> bindingSamplers;
+    SamplerTextures samplerTextures;
+    std::map<unsigned, std::set<unsigned>> textureSamplers;
     bool invalid = false;
     function.walk([&](mlir::vernon::IntrinsicOp intrinsic) {
-        if (intrinsic.getName() != "texture_sample")
+        if (intrinsic.getName() != "texture_sample" && intrinsic.getName() != "texture_sample_bias")
             return;
         const ResourceOrigins &textureOrigins = provenance[intrinsic.getOperand(0)];
         const ResourceOrigins &samplerOrigins = provenance[intrinsic.getOperand(1)];
@@ -396,16 +389,6 @@ analyzeSampledTextureBindings(mlir::func::FuncOp function) {
                 invalid = true;
                 continue;
             }
-            auto attrs = function.getArgAttrDict(textureOrigin);
-            auto descriptorSet = attrs.getAs<mlir::IntegerAttr>("vernon.set");
-            auto binding = attrs.getAs<mlir::IntegerAttr>("vernon.binding");
-            if (!descriptorSet || !binding) {
-                intrinsic.emitError() << "texture_sample texture entry argument #" << textureOrigin
-                                      << " has no descriptor set/binding";
-                invalid = true;
-                continue;
-            }
-            SampledTextureBinding sampledBinding{descriptorSet.getInt(), binding.getInt()};
             for (unsigned samplerOrigin : samplerOrigins) {
                 if (samplerOrigin >= function.getNumArguments() ||
                     resourceKind(function.getArgumentTypes()[samplerOrigin]) != ResourceKind::Sampler) {
@@ -415,27 +398,114 @@ analyzeSampledTextureBindings(mlir::func::FuncOp function) {
                     invalid = true;
                     continue;
                 }
-                samplerBindings[samplerOrigin].insert(sampledBinding);
-                bindingSamplers[sampledBinding].insert(samplerOrigin);
+                samplerTextures[samplerOrigin].insert(textureOrigin);
+                textureSamplers[textureOrigin].insert(samplerOrigin);
             }
         }
     });
+
+    // An implicit sampler pairs with the texture its metadata names even when nothing samples that texture: a fetched
+    // or measured texture is still a combined image-sampler binding.
+    for (unsigned samplerIndex = 0; samplerIndex < function.getNumArguments(); ++samplerIndex) {
+        mlir::DictionaryAttr samplerAttrs = function.getArgAttrDict(samplerIndex);
+        auto implicitTexture = samplerAttrs ? samplerAttrs.getAs<mlir::StringAttr>("vernon.implicit_texture") : nullptr;
+        if (!implicitTexture)
+            continue;
+        std::optional<unsigned> texture;
+        for (unsigned textureIndex = 0; textureIndex < function.getNumArguments(); ++textureIndex) {
+            mlir::DictionaryAttr textureAttrs = function.getArgAttrDict(textureIndex);
+            auto sourceName = textureAttrs ? textureAttrs.getAs<mlir::StringAttr>("vernon.source_name") : nullptr;
+            if (sourceName && sourceName == implicitTexture &&
+                resourceKind(function.getArgumentTypes()[textureIndex]) == ResourceKind::Texture)
+                texture = textureIndex;
+        }
+        if (!texture) {
+            function.emitError() << "implicit sampler argument #" << samplerIndex << " names texture '"
+                                 << implicitTexture.getValue() << "', which is not a texture entry argument";
+            invalid = true;
+            continue;
+        }
+        samplerTextures[samplerIndex].insert(*texture);
+        textureSamplers[*texture].insert(samplerIndex);
+    }
     if (invalid)
         return mlir::failure();
 
-    for (const auto &[binding, samplers] : bindingSamplers) {
+    for (const auto &[texture, samplers] : textureSamplers) {
         if (samplers.size() <= 1)
             continue;
         std::string samplerList;
         llvm::raw_string_ostream stream(samplerList);
         llvm::interleaveComma(samplers, stream, [&](unsigned sampler) { stream << '#' << sampler; });
-        function.emitError() << "sampled texture at set " << binding.descriptorSet << ", binding " << binding.binding
+        function.emitError() << "sampled texture entry argument #" << texture
                              << " may use multiple sampler entry arguments (" << samplerList
                              << "); the current combined-image SPIR-V model requires one sampler "
                                 "origin per sampled texture binding";
         return mlir::failure();
     }
-    return samplerBindings;
+    return samplerTextures;
+}
+
+// A sampler pairs with the descriptor its texture's own row reflects, so the pair follows each stage's binding
+// numbering, which is flattened in compute.
+bool reflectSampledImageBindings(llvm::json::Array &arguments, const SamplerTextures &samplerTextures,
+                                 mlir::func::FuncOp function) {
+    std::map<int64_t, llvm::json::Object *> rows;
+    for (llvm::json::Value &value : arguments)
+        if (llvm::json::Object *row = value.getAsObject())
+            if (std::optional<int64_t> index = row->getInteger("index"))
+                rows[*index] = row;
+    for (const auto &[sampler, textures] : samplerTextures) {
+        auto samplerRow = rows.find(sampler);
+        if (samplerRow == rows.end()) {
+            function.emitError() << "sampler entry argument #" << sampler << " has no reflected row";
+            return false;
+        }
+        llvm::json::Array bindings;
+        for (unsigned texture : textures) {
+            auto textureRow = rows.find(texture);
+            const std::optional<int64_t> descriptorSet =
+                textureRow == rows.end() ? std::nullopt : textureRow->second->getInteger("vernon.set");
+            const std::optional<int64_t> binding =
+                textureRow == rows.end() ? std::nullopt : textureRow->second->getInteger("vernon.binding");
+            if (!descriptorSet || !binding) {
+                function.emitError() << "sampled texture entry argument #" << texture
+                                     << " has no reflected descriptor set/binding";
+                return false;
+            }
+            bindings.emplace_back(llvm::json::Object{{"set", *descriptorSet}, {"binding", *binding}});
+        }
+        (*samplerRow->second)["sampled_image_bindings"] = std::move(bindings);
+    }
+    return true;
+}
+
+/* Linkage records read interpolation from reflection, so every located varying reflects its resolved mode, including
+ * the integer default that has no attribute. */
+bool reflectVaryingInterpolation(llvm::json::Object &row, mlir::DictionaryAttr attrs, mlir::Type type,
+                                 mlir::ModuleOp module) {
+    if (!attrs || !attrs.get(mlir::vernon::kLocationAttrName))
+        return true;
+    mlir::FailureOr<mlir::vernon::Interpolation> interpolation =
+        mlir::vernon::resolveInterpolation(attrs, type, module);
+    if (mlir::failed(interpolation))
+        return false;
+    row[mlir::vernon::kInterpolationAttrName.str()] = mlir::vernon::stringifyInterpolation(*interpolation).str();
+    return true;
+}
+
+/* A sampled texture's integer element type is signless, so only its declared dtype distinguishes the sint and uint
+ * classes that a bound view's format must match. */
+std::optional<VernonImageSampleResultClass> sampleResultClass(mlir::vernon::TextureType texture,
+                                                              llvm::ArrayRef<llvm::StringRef> dtypes) {
+    if (dtypes.size() > 1)
+        return std::nullopt;
+    const llvm::StringRef dtype = dtypes.empty() ? llvm::StringRef() : dtypes.front();
+    if (texture.getElementType().isF32() && (dtype.empty() || dtype == "f32"))
+        return VERNON_IMAGE_SAMPLE_FLOAT;
+    if (texture.getElementType().isInteger(32) && (dtype == "i32" || dtype == "u32"))
+        return dtype == "i32" ? VERNON_IMAGE_SAMPLE_SIGNED_INTEGER : VERNON_IMAGE_SAMPLE_UNSIGNED_INTEGER;
+    return std::nullopt;
 }
 
 } // namespace
@@ -648,18 +718,9 @@ mlir::FailureOr<std::string> buildReflection(mlir::ModuleOp module, const Logica
     llvm::json::Array entries;
     std::set<std::string> requiredFeatures(logical.requiredFeatures.begin(), logical.requiredFeatures.end());
     bool invalid = false;
-    uint32_t nextGeneratedBinding = 0;
-    module.walk([&](mlir::func::FuncOp function) {
-        for (unsigned index = 0; index < function.getNumArguments(); ++index) {
-            mlir::DictionaryAttr attrs = function.getArgAttrDict(index);
-            if (!attrs)
-                continue;
-            auto descriptorSet = attrs.getAs<mlir::IntegerAttr>("vernon.set");
-            auto binding = attrs.getAs<mlir::IntegerAttr>("vernon.binding");
-            if (binding && (!descriptorSet || descriptorSet.getInt() == 0))
-                nextGeneratedBinding = std::max(nextGeneratedBinding, static_cast<uint32_t>(binding.getInt() + 1));
-        }
-    });
+    mlir::FailureOr<mlir::vernon::GraphicsBindingPlan> graphicsBindings = mlir::vernon::planGraphicsBindings(module);
+    if (mlir::failed(graphicsBindings))
+        return mlir::failure();
     module.walk([&](mlir::func::FuncOp function) {
         auto stage = function->getAttrOfType<mlir::StringAttr>("vernon.stage");
         if (!stage)
@@ -692,9 +753,8 @@ mlir::FailureOr<std::string> buildReflection(mlir::ModuleOp module, const Logica
         if (stage.getValue() == "compute")
             requiredFeatures.insert("compute");
 
-        mlir::FailureOr<std::map<unsigned, std::set<SampledTextureBinding>>> sampledBindings =
-            analyzeSampledTextureBindings(function);
-        if (mlir::failed(sampledBindings)) {
+        mlir::FailureOr<SamplerTextures> samplerTextures = analyzeSampledTextures(function);
+        if (mlir::failed(samplerTextures)) {
             invalid = true;
             return;
         }
@@ -702,9 +762,8 @@ mlir::FailureOr<std::string> buildReflection(mlir::ModuleOp module, const Logica
         llvm::json::Array arguments;
         std::map<std::string, std::string> reflectedTensorViewOwners;
         uint64_t argumentOffset = 0;
-        std::map<unsigned, uint32_t> generatedUniformBindings;
+        std::map<unsigned, std::pair<uint32_t, uint32_t>> generatedUniformBindings;
         std::map<unsigned, InterfaceExtent> physicalValueLayouts;
-        uint64_t inlineUniformSize = 0;
         for (unsigned index = 0; index < function.getNumArguments(); ++index) {
             if (stage.getValue() == "compute")
                 break;
@@ -728,9 +787,8 @@ mlir::FailureOr<std::string> buildReflection(mlir::ModuleOp module, const Logica
                 invalid = true;
                 return;
             }
-            bool requiresBuffer = mlir::isa<mlir::vernon::TensorType>(type);
-            if (auto tensor = mlir::dyn_cast<mlir::RankedTensorType>(type))
-                requiresBuffer = tensor.getRank() > 2;
+            const mlir::vernon::GraphicsBindingAssignment *generatedBinding =
+                graphicsBindings->find(function.getSymName(), index);
             if (attrs.get("vernon.binding")) {
                 layout = physicalLayout(type,
                                         mlir::isa<mlir::vernon::TensorType>(type)
@@ -745,10 +803,8 @@ mlir::FailureOr<std::string> buildReflection(mlir::ModuleOp module, const Logica
                 physicalValueLayouts.emplace(index, std::move(*layout));
                 continue;
             }
-            const uint64_t offset = llvm::alignTo(inlineUniformSize, layout->alignment);
-            requiresBuffer = requiresBuffer || offset > 128 || layout->size > 128 - std::min<uint64_t>(offset, 128);
-            if (requiresBuffer) {
-                generatedUniformBindings[index] = nextGeneratedBinding++;
+            if (generatedBinding) {
+                generatedUniformBindings[index] = {generatedBinding->set, generatedBinding->bindings.front()};
                 layout = physicalLayout(type,
                                         mlir::isa<mlir::vernon::TensorType>(type)
                                             ? mlir::vernon::PhysicalAbiProfile::VulkanStd430StorageBuffer
@@ -759,12 +815,11 @@ mlir::FailureOr<std::string> buildReflection(mlir::ModuleOp module, const Logica
                     invalid = true;
                     return;
                 }
-            } else {
-                inlineUniformSize = offset + layout->size;
             }
             physicalValueLayouts.emplace(index, std::move(*layout));
         }
         llvm::SmallVector<std::optional<uint32_t>> computeBindings(function.getNumArguments());
+        uint32_t metadataCarrierSet = 0;
         std::optional<uint32_t> metadataCarrierBinding;
         std::optional<unsigned> metadataCarrierArgumentIndex;
         uint32_t nextComputeBinding = 0;
@@ -803,10 +858,25 @@ mlir::FailureOr<std::string> buildReflection(mlir::ModuleOp module, const Logica
                     metadataCarrierArgumentIndex = index;
                 }
             }
+        } else {
+            for (unsigned index = 0; index < function.getNumArguments(); ++index) {
+                if (!function.getArgAttr(index, mlir::vernon::kTensorMetadataCarrierAttrName))
+                    continue;
+                const mlir::vernon::GraphicsBindingAssignment *planned =
+                    graphicsBindings->find(function.getSymName(), index);
+                if (metadataCarrierBinding || !planned || planned->bindings.size() != 1) {
+                    function.emitError("graphics TensorView metadata carrier has no binding plan");
+                    invalid = true;
+                    return;
+                }
+                metadataCarrierSet = planned->set;
+                metadataCarrierBinding = planned->bindings.front();
+                metadataCarrierArgumentIndex = index;
+            }
         }
         llvm::json::Object reflectedMetadataCarrier;
         bool hasMetadataCarrier = false;
-        if (stage.getValue() == "compute") {
+        {
             mlir::FailureOr<std::shared_ptr<const mlir::vernon::SemanticMetadataPlan>> semantic =
                 mlir::vernon::getSemanticMetadataPlan(function);
             if (mlir::failed(semantic)) {
@@ -815,6 +885,11 @@ mlir::FailureOr<std::string> buildReflection(mlir::ModuleOp module, const Logica
                 return;
             }
             if (!(*semantic)->empty()) {
+                if (!metadataCarrierBinding && stage.getValue() != "compute" && metadataProfile) {
+                    function.emitError("graphics TensorView arguments have no materialized metadata carrier");
+                    invalid = true;
+                    return;
+                }
                 if (!metadataCarrierBinding)
                     metadataCarrierBinding = nextComputeBinding;
                 hasMetadataCarrier = true;
@@ -852,7 +927,7 @@ mlir::FailureOr<std::string> buildReflection(mlir::ModuleOp module, const Logica
                 for (auto [profile, hostIndexBitWidth] : profiles) {
                     mlir::vernon::MetadataNativeLocation nativeLocation;
                     if (profile == mlir::vernon::MetadataPhysicalProfile::PortableShaderMetadataI32) {
-                        nativeLocation.descriptorSet = 0;
+                        nativeLocation.descriptorSet = metadataCarrierSet;
                         nativeLocation.binding = *metadataCarrierBinding;
                     } else if (profile == mlir::vernon::MetadataPhysicalProfile::CudaKernelMetadata) {
                         mlir::FailureOr<uint32_t> ordinal = mlir::vernon::getCudaMetadataKernelParameterOrdinal(
@@ -1103,7 +1178,6 @@ mlir::FailureOr<std::string> buildReflection(mlir::ModuleOp module, const Logica
                               "vulkan_std430_storage_buffer");
             addPhysicalLayout(mlir::vernon::PhysicalAbiProfile::VulkanPushConstant, "vulkan_push_constant");
             addPhysicalLayout(mlir::vernon::PhysicalAbiProfile::OpenGLNativeUniform, "opengl_native_uniform");
-            addPhysicalLayout(mlir::vernon::PhysicalAbiProfile::DirectXConstantBuffer, "directx_constant_buffer");
             addPhysicalLayout(mlir::vernon::PhysicalAbiProfile::MetalConstantBuffer, "metal_constant_buffer");
             argument["physical_layouts"] = std::move(physicalLayouts);
             if (graphicsStorage)
@@ -1111,10 +1185,20 @@ mlir::FailureOr<std::string> buildReflection(mlir::ModuleOp module, const Logica
 
             if (argumentAttrs) {
                 for (mlir::NamedAttribute attr : argumentAttrs) {
+                    if (attr.getName().strref() == mlir::vernon::kGeneratedBindingAttrName)
+                        continue;
                     argument[attr.getName().strref().str()] = attributeToJson(attr.getValue());
                     if (attr.getName().strref() == "vernon.instance_divisor")
                         requiredFeatures.insert("instancing");
                 }
+                if (argument.get("vernon.binding") && !argument.get("vernon.set"))
+                    argument["vernon.set"] = int64_t{0};
+            }
+            if (stage.getValue() == "fragment" &&
+                !reflectVaryingInterpolation(argument, argumentAttrs, argumentType, module)) {
+                function.emitError() << "argument #" << index << " has no varying interpolation";
+                invalid = true;
+                return;
             }
             if (logicalValue) {
                 if (logicalValue->sourcePathExplicit)
@@ -1142,8 +1226,8 @@ mlir::FailureOr<std::string> buildReflection(mlir::ModuleOp module, const Logica
                 }
             }
             if (auto generated = generatedUniformBindings.find(index); generated != generatedUniformBindings.end()) {
-                argument["vernon.set"] = int64_t{0};
-                argument["vernon.binding"] = static_cast<int64_t>(generated->second);
+                argument["vernon.set"] = static_cast<int64_t>(generated->second.first);
+                argument["vernon.binding"] = static_cast<int64_t>(generated->second.second);
             }
             if (computeBindings[index]) {
                 argument["vernon.set"] = int64_t{0};
@@ -1285,8 +1369,16 @@ mlir::FailureOr<std::string> buildReflection(mlir::ModuleOp module, const Logica
                 argument["resource_kind"] = "image";
                 argument["dimension"] = texture.getDimension().str();
                 if (texture.getAccess() == "sampled") {
+                    const std::optional<VernonImageSampleResultClass> resultClass =
+                        sampleResultClass(texture, valueLogicalDtypes);
+                    if (!resultClass) {
+                        function.emitError() << "sampled Texture argument #" << index
+                                             << " needs a vernon.dtype of f32, i32, or u32 matching its element type";
+                        invalid = true;
+                        return;
+                    }
                     argument["binding_role"] = "sampled";
-                    argument["sample_result_class"] = "float";
+                    argument["sample_result_class"] = std::string(vernon::formats::sampleResultClassName(*resultClass));
                     argument["access"] = "read";
                 } else {
                     argument["binding_role"] = "storage";
@@ -1296,19 +1388,11 @@ mlir::FailureOr<std::string> buildReflection(mlir::ModuleOp module, const Logica
             } else if (mlir::isa<mlir::vernon::SamplerType>(argumentType)) {
                 argument["kind"] = "sampler";
                 argument["access"] = "read";
-                auto pairs = sampledBindings->find(index);
-                if (pairs != sampledBindings->end()) {
-                    llvm::json::Array bindings;
-                    for (const SampledTextureBinding &pair : pairs->second) {
-                        llvm::json::Object reflectedBinding;
-                        reflectedBinding["set"] = pair.descriptorSet;
-                        reflectedBinding["binding"] = pair.binding;
-                        bindings.emplace_back(std::move(reflectedBinding));
-                    }
-                    argument["sampled_image_bindings"] = std::move(bindings);
-                }
             }
-            if (stage.getValue() == "compute") {
+            const mlir::vernon::GraphicsBindingAssignment *graphicsStorageBindings =
+                stage.getValue() == "compute" ? nullptr : graphicsBindings->find(function.getSymName(), index);
+            if (stage.getValue() == "compute" ||
+                (graphicsStorageBindings && mlir::isa<mlir::vernon::TensorViewType>(argumentType))) {
                 auto attrs = function.getArgAttrDict(index);
                 auto builtin = attrs.getAs<mlir::StringAttr>("vernon.builtin");
                 auto sourceDtype = attrs.getAs<mlir::StringAttr>("vernon.dtype");
@@ -1362,6 +1446,17 @@ mlir::FailureOr<std::string> buildReflection(mlir::ModuleOp module, const Logica
                         return;
                     }
                     argument["alignment"] = static_cast<int64_t>(storageLayout->alignment);
+                    if (graphicsStorageBindings &&
+                        graphicsStorageBindings->bindings.size() != storageLayout->leaves.size()) {
+                        function.emitError("graphics TensorView binding plan does not match its storage leaves");
+                        invalid = true;
+                        return;
+                    }
+                    if (graphicsStorageBindings) {
+                        argument["binding_role"] = "storage";
+                        argument["vernon.set"] = static_cast<int64_t>(graphicsStorageBindings->set);
+                        argument["vernon.binding"] = static_cast<int64_t>(graphicsStorageBindings->bindings.front());
+                    }
                     const uint32_t firstBinding =
                         computeBindings[index] ? *computeBindings[index]
                         : attrs.getAs<mlir::IntegerAttr>("vernon.binding")
@@ -1374,9 +1469,10 @@ mlir::FailureOr<std::string> buildReflection(mlir::ModuleOp module, const Logica
                             static_cast<int64_t>(std::max<uint64_t>(leaf.scalarType.getIntOrFloatBitWidth() / 8, 1));
                         reflectedLeaf["byte_offset"] = static_cast<int64_t>(leaf.byteOffset);
                         reflectedLeaf["binding"] =
-                            static_cast<int64_t>(computeBindings[index] ? firstBinding + leafIndex
-                                                 : leafIndex == 0       ? firstBinding
-                                                                        : nextBinding++);
+                            static_cast<int64_t>(graphicsStorageBindings  ? graphicsStorageBindings->bindings[leafIndex]
+                                                 : computeBindings[index] ? firstBinding + leafIndex
+                                                 : leafIndex == 0         ? firstBinding
+                                                                          : nextBinding++);
                         storageLeaves.emplace_back(std::move(reflectedLeaf));
                     }
                     argument["storage_leaves"] = std::move(storageLeaves);
@@ -1396,6 +1492,10 @@ mlir::FailureOr<std::string> buildReflection(mlir::ModuleOp module, const Logica
             if (mlir::isa<mlir::vernon::SamplerType>(argumentType))
                 requiredFeatures.insert("samplers");
             arguments.emplace_back(std::move(argument));
+        }
+        if (!reflectSampledImageBindings(arguments, *samplerTextures, function)) {
+            invalid = true;
+            return;
         }
 
         llvm::json::Array results;
@@ -1556,10 +1656,6 @@ mlir::FailureOr<std::string> buildReflection(mlir::ModuleOp module, const Logica
                 mlir::succeeded(plan))
                 physicalLayouts["opengl_native_uniform"] = reflectPhysicalPlan(*plan, "opengl_native_uniform");
             if (mlir::FailureOr<mlir::vernon::BackendInterfaceAbiPlan> plan = mlir::vernon::getBackendInterfaceAbiPlan(
-                    resultType, module, mlir::vernon::PhysicalAbiProfile::DirectXConstantBuffer, logicalDtypes);
-                mlir::succeeded(plan))
-                physicalLayouts["directx_constant_buffer"] = reflectPhysicalPlan(*plan, "directx_constant_buffer");
-            if (mlir::FailureOr<mlir::vernon::BackendInterfaceAbiPlan> plan = mlir::vernon::getBackendInterfaceAbiPlan(
                     resultType, module, mlir::vernon::PhysicalAbiProfile::MetalConstantBuffer, logicalDtypes);
                 mlir::succeeded(plan))
                 physicalLayouts["metal_constant_buffer"] = reflectPhysicalPlan(*plan, "metal_constant_buffer");
@@ -1568,6 +1664,11 @@ mlir::FailureOr<std::string> buildReflection(mlir::ModuleOp module, const Logica
             if (resultAttrs) {
                 for (mlir::NamedAttribute attr : resultAttrs)
                     output[attr.getName().strref().str()] = attributeToJson(attr.getValue());
+            }
+            if (stage.getValue() == "vertex" && !reflectVaryingInterpolation(output, resultAttrs, resultType, module)) {
+                function.emitError() << "result #" << index << " has no varying interpolation";
+                invalid = true;
+                return;
             }
             mlir::FailureOr<llvm::json::Object> valueLayout =
                 reflectValueLayout(resultType, logicalDtypes, canonicalType);
@@ -1614,8 +1715,6 @@ mlir::FailureOr<std::string> buildReflection(mlir::ModuleOp module, const Logica
              llvm::json::Object{{"profile", "vulkan_push_constant"}, {"packing", "push_constants"}}},
             {"opengl_native_uniform",
              llvm::json::Object{{"profile", "opengl_native_uniform"}, {"packing", "native_uniforms"}}},
-            {"directx_constant_buffer",
-             llvm::json::Object{{"profile", "directx_constant_buffer"}, {"packing", "constant_buffer"}}},
             {"metal_constant_buffer",
              llvm::json::Object{{"profile", "metal_constant_buffer"}, {"packing", "constant_buffer"}}},
         };
@@ -1807,8 +1906,9 @@ bool selectTargetPhysicalLayouts(std::string &reflection, VernonTarget target, s
         allowed.emplace("opengl_native_uniform");
         break;
     case VERNON_TARGET_DIRECTX:
+        allowed.emplace("vulkan_std140_uniform_buffer");
         allowed.emplace("vulkan_std430_storage_buffer");
-        allowed.emplace("directx_constant_buffer");
+        allowed.emplace("vulkan_push_constant");
         break;
     case VERNON_TARGET_METAL:
         allowed.emplace("vulkan_std430_storage_buffer");
@@ -1845,18 +1945,13 @@ bool selectTargetPhysicalLayouts(std::string &reflection, VernonTarget target, s
             transport = "storage_buffer";
         if (transport == "storage_buffer")
             return "vulkan_std430_storage_buffer";
-        if (target == VERNON_TARGET_VULKAN) {
-            if (transport == "uniform_buffer")
-                return "vulkan_std140_uniform_buffer";
-            if (transport == "push_constant")
-                return "vulkan_push_constant";
-        } else if (target == VERNON_TARGET_OPENGL || target == VERNON_TARGET_OPENGL_ES) {
-            if (transport == "uniform_buffer")
-                return "vulkan_std140_uniform_buffer";
+        if (transport == "uniform_buffer")
+            return "vulkan_std140_uniform_buffer";
+        if (target == VERNON_TARGET_OPENGL || target == VERNON_TARGET_OPENGL_ES) {
             if (transport == "push_constant" || transport == "native_uniform")
                 return "opengl_native_uniform";
-        } else if (target == VERNON_TARGET_DIRECTX && (transport == "uniform_buffer" || transport == "push_constant")) {
-            return "directx_constant_buffer";
+        } else if (transport == "push_constant") {
+            return "vulkan_push_constant";
         }
         return std::nullopt;
     };

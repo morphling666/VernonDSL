@@ -5,29 +5,32 @@ import atexit
 import dataclasses
 import hashlib
 import inspect
+import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar, Protocol, cast
 
+import numpy as np
+
 from .._dtypes import NUMPY_DTYPE_BY_SCALAR
+from .._markers import is_struct_class, mark
+from .._params import params_leaf_items
 from .._versions import COMPILER_CONTRACT_VERSION, PROGRAM_VERSION
-from ..bundle import ProgramCompileError, canonical_json, make_target_options
+from ..bundle import canonical_json, make_target_options
 from ..compiler import Compiler, FrontendCompileRequest, FrontendCompileResult
 from ..frontend.model import ConcreteType
+from ..frontend.runtime_types import resolved_annotations, resolved_leaf_annotations
 from ..host_values import pack_host_value
-from ..types import (
-    Specialization,
-    SpecializationAssignment,
-    TypeExpr,
-    _Scalar,
-    specialization_constants,
-    specialization_key,
-)
-from ..types import bool as dsl_bool
+from ..source_files import parsed_source
+from ..types import Specialization, SpecializationAssignment, TypeExpr, _Scalar, i32, specialization_key, u32
 from .session import (
+    _active_invocation,
     _ArtifactCache,
+    _interactive_target_options,
     _invocation_context,
+    _registry,
+    _scoped_session,
     _session_state,
     _SessionArtifactCache,
     cpu,
@@ -38,6 +41,7 @@ from .session import (
     opengles,
     vulkan,
 )
+from .source_epoch import source_epoch
 from .tensor import TensorStorage, TensorView
 from .texture import _TextureResource
 
@@ -47,8 +51,6 @@ class _LoweredKernel:
     """Source + annotations compiled to MLIR. No target, no runtime tensors."""
 
     frontend: FrontendCompileResult
-    function: ast.FunctionDef
-    source: ast.FunctionDef
     builtins: tuple[str, ...]
 
 
@@ -65,18 +67,39 @@ class _DependencyTracked(Protocol):
     dependency_hashes: tuple[tuple[Path, str], ...]
 
 
+@dataclass(frozen=True)
+class _LinkedLaunch:
+    """The unspecialized kernel linked as a schedule (specs/runtime/architecture_v2.md) in one session.
+
+    It holds while the source epoch it was validated at is current.
+    """
+
+    session: int
+    epoch: int
+    schedule: Any
+
+
+WorkgroupSize = tuple[int | Specialization, int | Specialization, int | Specialization]
+
+
+def _workgroup_dimension(value: object) -> bool:
+    if isinstance(value, Specialization):
+        return value.type in (i32, u32)
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
 class Kernel:
     """Device kernel: lower source to MLIR, specialize MLIR to a native artifact, bind tensors at launch."""
 
     _cache: ClassVar[_SessionArtifactCache] = _SessionArtifactCache()
 
-    def __init__(self, function: Any, *, workgroup_size: tuple[int, int, int] = (1, 1, 1)):
-        if len(workgroup_size) != 3 or any(not isinstance(value, int) or value <= 0 for value in workgroup_size):
-            raise ValueError("workgroup_size must contain three positive integers")
+    def __init__(self, function: Any, *, workgroup_size: WorkgroupSize = (1, 1, 1)):
+        if len(workgroup_size) != 3 or any(not _workgroup_dimension(value) for value in workgroup_size):
+            raise ValueError("workgroup_size must contain three positive integers or integer specializations")
         self.__name__ = function.__name__
         self.__module__ = function.__module__
         self.__doc__ = function.__doc__
-        self.__vernon_dsl__ = ("compute", {"workgroup_size": workgroup_size})
+        mark(self, "compute", workgroup_size=workgroup_size)
         self._function = function
         self._file = Path(inspect.getsourcefile(function) or "")
         self._entry = function.__name__
@@ -84,13 +107,35 @@ class Kernel:
         self._globals = function.__globals__
         self._frontend_cache = _ArtifactCache()
         self.compile_count = 0
+        self._launch: weakref.ref[_LinkedLaunch] | None = None
+        # (session, epoch) at which linking last failed, so unsupported kernels do not retry on every call.
+        self._unlinkable: tuple[int, int] | None = None
+
+    def _workgroup_extent(self, key: tuple[SpecializationAssignment, ...]) -> tuple[int, int, int]:
+        """The workgroup size under `key`, a dimension that names a specialization taking its value."""
+        values = {assignment.name: assignment.value for assignment in key}
+        extent = []
+        for dimension in self._workgroup_size:
+            if isinstance(dimension, Specialization):
+                value = values.get(dimension.name)
+                if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                    raise ValueError(
+                        f"kernel {self._entry!r} takes its workgroup size from specialization {dimension.name!r}, "
+                        "which needs a positive value"
+                    )
+                dimension = value
+            extent.append(dimension)
+        return (extent[0], extent[1], extent[2])
 
     @classmethod
     def clear_cache(cls) -> None:
+        source_epoch.bump()
         cls._cache.clear()
+        from .._program_assets import stage_cache
         from .autodiff import clear_vjp_cache
 
         clear_vjp_cache()
+        stage_cache.clear_memory()
 
     def _resolve_dependency(self, spelling: str) -> Path:
         path = Path(spelling)
@@ -176,38 +221,76 @@ class Kernel:
         )
 
     @classmethod
-    def _tensor_view_access(cls, annotation: ast.expr | None) -> str | None:
-        if not isinstance(annotation, ast.Subscript) or cls._annotation_name(annotation.value) != "TensorView":
-            return None
-        arguments = annotation.slice.elts if isinstance(annotation.slice, ast.Tuple) else [annotation.slice]
-        if len(arguments) != 3:
-            return None
-        access = cls._annotation_name(arguments[2])
-        return access if access in {"read", "write", "read_write"} else None
-
-    @classmethod
     def _is_static_tensor_annotation(cls, annotation: ast.expr | None) -> bool:
         if isinstance(annotation, ast.Subscript) and cls._annotation_name(annotation.value) == "Annotated":
             annotation = annotation.slice.elts[0] if isinstance(annotation.slice, ast.Tuple) else annotation.slice
         return isinstance(annotation, ast.Subscript) and cls._annotation_name(annotation.value) == "Tensor"
 
+    @classmethod
+    def _parameter_names(cls, lowered: _LoweredKernel) -> tuple[str, ...]:
+        """Launch parameters of the specialized entry, with each params parameter expanded to its dotted leaves.
+
+        `When` parameters disabled by the key are absent.
+        """
+        return tuple(
+            parameter.name for parameter in lowered.frontend.entry.parameters if parameter.name not in lowered.builtins
+        )
+
+    def _launch_leaves(self, lowered: _LoweredKernel, arguments: tuple[Any, ...]) -> list[tuple[str, Any]]:
+        """Pairs positional source arguments with the entry's launch parameters, expanding params."""
+        source_parameters = [name for name in lowered.frontend.entry.arguments if name not in lowered.builtins]
+        if len(arguments) != len(source_parameters):
+            raise TypeError(f"{self._entry} expects {len(source_parameters)} launch arguments")
+        annotations = resolved_annotations(self._function, lowered.frontend.request.specializations)
+        return [
+            (leaf, leaf_value)
+            for name, value in zip(source_parameters, arguments, strict=True)
+            for leaf, _, leaf_value in params_leaf_items(name, annotations.get(name), value)
+        ]
+
+    def _check_device_counts(self, lowered: _LoweredKernel, leaves: list[tuple[str, Any]], counts: Any) -> None:
+        """Checks the `grid=` of a call whose dispatch reads its workgroup counts on the device: three u32 of a
+        buffer the call does not write, which its kernel need not take."""
+        if isinstance(counts, (TensorStorage, TensorView)):
+            three_u32 = counts.dtype == np.uint32 and tuple(counts.shape) == (3,)
+        else:
+            logical = counts.logical
+            element = logical.arguments[0] if logical is not None and logical.kind == "tensor_view" else None
+            three_u32 = (
+                isinstance(element, ConcreteType)
+                and element.kind == "scalar"
+                and element.name == "u32"
+                and tuple(logical.arguments[1]) == (3,)  # type: ignore[union-attr]
+            )
+        if not three_u32:
+            raise TypeError("device workgroup counts must be three u32: a u32 (3,) TensorStorage or TensorView")
+
+        def root(value: Any) -> Any:
+            return value._owner if isinstance(value, TensorView) else value
+
+        access = {parameter.name: parameter.access.value for parameter in lowered.frontend.entry.parameters}
+        written = [
+            name
+            for name, value in leaves
+            if access.get(name) in {"write", "read_write"} and root(value) is root(counts)
+        ]
+        if written:
+            raise TypeError(
+                f"{self._entry} writes {written[0]!r}, the buffer its dispatch reads its device workgroup counts from"
+            )
+
     def _normalize_arguments(
         self,
-        function: ast.FunctionDef,
-        builtins: tuple[str, ...],
+        lowered: _LoweredKernel,
         arguments: tuple[Any, ...],
     ) -> tuple[list[str], tuple[Any, ...]]:
-        user_parameters = [argument.arg for argument in function.args.args if argument.arg not in builtins]
-        if len(arguments) != len(user_parameters):
-            raise TypeError(f"{self._entry} expects {len(user_parameters)} launch arguments")
-        declared_access = {
-            argument.arg: self._tensor_view_access(argument.annotation)
-            for argument in function.args.args
-            if argument.arg in user_parameters
-        }
+        typed_parameters = {parameter.name: parameter for parameter in lowered.frontend.entry.parameters}
+        user_parameters: list[str] = []
         normalized: list[Any] = []
-        for name, value in zip(user_parameters, arguments, strict=True):
-            access = declared_access[name]
+        for name, value in self._launch_leaves(lowered, arguments):
+            parameter_type = typed_parameters[name].type
+            access = parameter_type.arguments[2] if parameter_type.kind == "tensor_view" else None
+            user_parameters.append(name)
             normalized.append(value._full_view(access) if isinstance(value, TensorStorage) and access else value)
         return user_parameters, tuple(normalized)
 
@@ -217,19 +300,13 @@ class Kernel:
         user_parameters: list[str],
         arguments: tuple[Any, ...],
     ) -> None:
-        entry = next(
-            (function for function in frontend.typed_functions if function.source.name == self._entry),
-            None,
-        )
-        if entry is None:
-            raise RuntimeError("compiled kernel has no typed entry function")
-        typed_parameters = {parameter.name: parameter for parameter in entry.parameters}
+        typed_parameters = {parameter.name: parameter for parameter in frontend.entry.parameters}
         access_compatibility = {
             "read": {"read", "read_write"},
             "write": {"write", "read_write"},
             "read_write": {"read_write"},
         }
-        annotations = inspect.get_annotations(self._function, eval_str=True)
+        annotations = resolved_leaf_annotations(self._function, frontend.request.specializations)
 
         def dsl_signature(value_type: Any) -> Any:
             if value_type.kind == "scalar":
@@ -266,7 +343,7 @@ class Kernel:
                             runtime_signature(annotation.arguments[0]),
                             tuple(annotation.arguments[1:]),
                         )
-            if isinstance(annotation, type) and getattr(annotation, "__vernon_dsl__", (None, {}))[0] == "struct":
+            if is_struct_class(annotation):
                 return ("struct", annotation.__name__)
             return None
 
@@ -334,7 +411,7 @@ class Kernel:
                 )
 
     def _bind_launch(self, lowered: _LoweredKernel, arguments: tuple[Any, ...]) -> None:
-        user_parameters, normalized = self._normalize_arguments(lowered.source, lowered.builtins, arguments)
+        user_parameters, normalized = self._normalize_arguments(lowered, arguments)
         self._validate_tensor_view_arguments(lowered.frontend, user_parameters, normalized)
 
     def _session_target(self) -> tuple[Any, Any, Any]:
@@ -350,10 +427,7 @@ class Kernel:
             opengl: state.native.Target.OPENGL,
             opengles: state.native.Target.OPENGL_ES,
         }.get(state.arch)
-        options = make_target_options(
-            state.arch.name,
-            {"version": state.interactive_glsl_version} if state.arch in {opengl, opengles} else {},
-        )
+        options = make_target_options(state.arch.name, _interactive_target_options(state))
         return state, target, options
 
     def _lower(
@@ -378,92 +452,47 @@ class Kernel:
         *,
         autodiff_planning_policy: str | None = None,
     ) -> _LoweredKernel:
-        source = self._file.read_text(encoding="utf-8")
-        tree = ast.parse(source, filename=str(self._file))
+        builtins = self._builtin_parameters(self._definition())
+        request = self._frontend_request(specializations, autodiff_planning_policy=autodiff_planning_policy)
+        return _LoweredKernel(Compiler().compile_request(request), builtins)
+
+    def _definition(self) -> ast.FunctionDef:
+        source = parsed_source(self._file)
         function = next(
-            (node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == self._entry),
+            (node for node in source.tree.body if isinstance(node, ast.FunctionDef) and node.name == self._entry),
             None,
         )
         if function is None:
             raise RuntimeError("kernel functions must be top-level definitions in files")
-        builtins = self._builtin_parameters(function)
-        loaded_names = {
-            node.id for node in ast.walk(tree) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
-        }
+        return function
+
+    def _frontend_request(
+        self,
+        specializations: tuple[SpecializationAssignment, ...] = (),
+        *,
+        autodiff_planning_policy: str | None = None,
+    ) -> FrontendCompileRequest:
+        """The frontend request every compile of this kernel makes; the reference interpreter analyzes the same."""
+        source = parsed_source(self._file)
         constants = tuple(
             (name, value)
             for name, value in self._globals.items()
-            if name in loaded_names and isinstance(value, (int, float, bool))
+            if name in source.loaded_names and isinstance(value, (int, float, bool))
         )
-        declared_rows = tuple(
-            (name, value)
-            for name, value in self._globals.items()
-            if name in loaded_names and isinstance(value, Specialization)
-        )
-        declared_names = tuple(value.name for _, value in declared_rows)
-        if len(set(declared_names)) != len(declared_names):
-            raise ProgramCompileError("kernel declares duplicate specialization names")
-        declared_specializations = {value.name: (name, value) for name, value in declared_rows}
-        supplied_specializations = {assignment.name: assignment for assignment in specializations}
-        if len(supplied_specializations) != len(specializations):
-            raise ProgramCompileError("kernel specialization assignments contain duplicate names")
-        missing = sorted(
-            name
-            for name, (_, parameter) in declared_specializations.items()
-            if parameter.type is not dsl_bool and name not in supplied_specializations
-        )
-        unknown = sorted(set(supplied_specializations) - set(declared_specializations))
-        mismatched = sorted(
-            name
-            for name in set(supplied_specializations) & set(declared_specializations)
-            if supplied_specializations[name].type != declared_specializations[name][1].type.name
-        )
-        if missing or unknown or mismatched:
-            detail = []
-            if missing:
-                detail.append("missing " + ", ".join(missing))
-            if unknown:
-                detail.append("unknown " + ", ".join(unknown))
-            if mismatched:
-                detail.append("type mismatch for " + ", ".join(mismatched))
-            raise ProgramCompileError("kernel specialization assignment mismatch: " + "; ".join(detail))
-        specialization_bindings = tuple(
-            sorted(
-                (declared_specializations[name][0], name)
-                for name, assignment in supplied_specializations.items()
-                if assignment.type != "bool"
-            )
-        )
-        request = FrontendCompileRequest(
+        return FrontendCompileRequest(
             self._file,
             self._entry,
             specializations=specializations,
-            specialization_bindings=specialization_bindings,
             captured_constants=constants,
-            workgroup_size=self._workgroup_size,
+            workgroup_size=self._workgroup_extent(specializations),
             autodiff_planning_policy=autodiff_planning_policy,
         )
-        frontend = Compiler().compile_request(request)
-        specialized_tree = ast.parse(frontend.specialized_source, filename=str(self._file))
-        specialized_function = next(
-            node for node in specialized_tree.body if isinstance(node, ast.FunctionDef) and node.name == self._entry
-        )
-        return _LoweredKernel(frontend, specialized_function, function, builtins)
 
     def _resolved_annotations(
         self,
         specializations: tuple[SpecializationAssignment, ...],
     ) -> dict[str, Any]:
-        annotation_globals = dict(self._function.__globals__)
-        values = dict(specialization_constants(specializations))
-        annotation_globals.update(
-            {
-                local_name: values[value.name]
-                for local_name, value in self._function.__globals__.items()
-                if isinstance(value, Specialization) and value.name in values
-            }
-        )
-        return inspect.get_annotations(self._function, globals=annotation_globals, eval_str=True)
+        return resolved_leaf_annotations(self._function, specializations)
 
     def specialize(
         self,
@@ -517,16 +546,11 @@ class Kernel:
         if target is None:
             raise RuntimeError(f"unsupported kernel architecture {state.arch.name!r}")
         frontend = lowered.frontend
-        entry = next(
-            (function for function in frontend.typed_functions if function.source.name == self._entry),
-            None,
-        )
-        if entry is None or entry.storage_activity is None:
+        entry = frontend.entry
+        if entry.storage_activity is None:
             raise RuntimeError("compiled kernel has no typed storage activity")
         annotations = self._resolved_annotations(key_assignments)
-        parameter_names = tuple(
-            name for name in inspect.signature(self._function).parameters if name not in lowered.builtins
-        )
+        parameter_names = self._parameter_names(lowered)
         from ..frontend.runtime_types import runtime_parameter_descriptor
         from ..program import _one_node_program
 
@@ -572,9 +596,9 @@ class Kernel:
     ) -> None:
         key_assignments = specialization_key(specializations)
         lowered = self._lower(key_assignments)
-        user_parameters, normalized = self._normalize_arguments(lowered.source, lowered.builtins, arguments)
+        user_parameters, normalized = self._normalize_arguments(lowered, arguments)
         self._validate_tensor_view_arguments(lowered.frontend, user_parameters, normalized)
-        entry = next(function for function in lowered.frontend.typed_functions if function.source.name == self._entry)
+        entry = lowered.frontend.entry
         writable = entry.storage_activity.writable_roots if entry.storage_activity is not None else frozenset()
         if grid is None:
             writable_shapes = {
@@ -590,10 +614,11 @@ class Kernel:
             if len(shape) > 3:
                 raise ValueError("inferred compute grids require Tensor rank zero through three")
             extent = tuple(reversed(shape)) + (1,) * (3 - len(shape))
+            workgroup = self._workgroup_extent(key_assignments)
             grid = (
-                (extent[0] + self._workgroup_size[0] - 1) // self._workgroup_size[0],
-                (extent[1] + self._workgroup_size[1] - 1) // self._workgroup_size[1],
-                (extent[2] + self._workgroup_size[2] - 1) // self._workgroup_size[2],
+                (extent[0] + workgroup[0] - 1) // workgroup[0],
+                (extent[1] + workgroup[1] - 1) // workgroup[1],
+                (extent[2] + workgroup[2] - 1) // workgroup[2],
             )
         if len(grid) != 3 or any(isinstance(value, bool) or not isinstance(value, int) or value <= 0 for value in grid):
             raise ValueError("grid must contain three positive integers")
@@ -603,12 +628,94 @@ class Kernel:
         actual.update({f"__grid_{axis}": value for axis, value in zip("xyz", grid, strict=True)})
         compiled.specialization.invoke(dataclasses.replace(compiled.invocation, inputs=actual, outputs=outputs))
 
+    def _link(self) -> None:
+        """Links the unspecialized kernel as a schedule when each launch argument is a TensorView or scalar: over its
+        kernel fragment on the CPU and CUDA, and as its executable's pass schedule on a graphics device."""
+        state = _session_state()
+        epoch = source_epoch.value
+        if self._unlinkable == (state.identity, epoch):
+            return
+        linked = self._linked
+        if linked is not None and linked.session == state.identity and linked.epoch == epoch:
+            return
+        lowered = self._lower(specialization_key(None))
+        epoch = source_epoch.watch((self._file, *(path for path, _ in self._dependency_hashes(lowered.frontend))))
+        compiled = self.specialize(None, lowered=lowered)
+        deployment = compiled.specialization.deployment
+        compute = state.arch in {cpu, cuda}
+        stages = deployment.compiled_stages if state.arch == cpu else deployment.device_stages
+        source_parameters = tuple(name for name in lowered.frontend.entry.arguments if name not in lowered.builtins)
+        typed = {parameter.name: parameter.type.kind for parameter in lowered.frontend.entry.parameters}
+        # A params group flattens into leaves the typed entry names instead, so it has no kind here and stays unlinked.
+        kinds = [{"tensor_view": "buffer", "scalar": "scalar"}.get(typed.get(name, "")) for name in source_parameters]
+        eligible = self._parameter_names(lowered) == source_parameters and None not in kinds
+        schedule = None
+        try:
+            if eligible and not compute:
+                schedule = state.native._ProgramKernel(
+                    compiled.specialization.executable,
+                    list(source_parameters),
+                    TensorStorage,
+                    TensorView,
+                    state.identity,
+                )
+            elif eligible and len(stages) == 1 and state.arch == cpu:
+                _, entry, program = stages[0]
+                schedule = state.native._ScheduleKernel(state.native_runtime, program, entry, TensorStorage, TensorView)
+            elif eligible and len(stages) == 1:
+                entry, reflection, artifact = stages[0]
+                schedule = state.native._ScheduleKernel(
+                    state.native_runtime,
+                    None,
+                    entry,
+                    TensorStorage,
+                    TensorView,
+                    reflection=reflection,
+                    artifact=artifact,
+                    residency_key=state.identity,
+                )
+        except ValueError:
+            schedule = None
+        if schedule is None or (compute and list(schedule.slot_kinds) != kinds):
+            self._unlinkable = (state.identity, epoch)
+            return
+        launch = _LinkedLaunch(state.identity, epoch, schedule)
+        # The schedule keeps its session's device alive, so only the session's cache partition may own it.
+        self._cache.get_or_create(state, (_LinkedLaunch, self), lambda: launch, lambda current: current is launch)
+        self._launch = weakref.ref(launch)
+
+    @property
+    def _linked(self) -> _LinkedLaunch | None:
+        return self._launch() if self._launch is not None else None
+
     def __call__(
         self,
         *arguments: Any,
-        grid: tuple[object, object, object] | None = None,
+        grid: Any = None,
         specializations: Mapping[Specialization, object] | None = None,
     ) -> None:
+        if isinstance(grid, (TensorStorage, TensorView)):
+            lowered = self._lower(specialization_key(specializations))
+            self._check_device_counts(lowered, self._launch_leaves(lowered, arguments), grid)
+            # The record a linked call fills holds host grid slots, so an eager call reads its counts back.
+            counts = np.asarray(grid.to_numpy()).reshape(-1)
+            if not counts.all():
+                return None
+            grid = tuple(int(count) for count in counts)
+        launch = self._launch
+        linked = launch() if launch is not None else None
+        if (
+            linked is not None
+            and grid is not None
+            and specializations is None
+            and linked.epoch == source_epoch.value
+            and _active_invocation.get() is None
+        ):
+            session = _scoped_session.get()
+            if session is None:
+                session = _registry.default
+            if session is not None and session.identity == linked.session and linked.schedule.call(arguments, grid):
+                return None
         runtime_grid = None
         if grid is not None:
             if len(grid) != 3 or any(
@@ -618,6 +725,8 @@ class Kernel:
             runtime_grid = cast(tuple[int, int, int], grid)
         with _invocation_context():
             self._invoke(arguments, runtime_grid, specializations)
+            if runtime_grid is not None and specializations is None:
+                self._link()
 
 
 atexit.register(Kernel.clear_cache)

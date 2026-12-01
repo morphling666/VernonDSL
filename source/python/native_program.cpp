@@ -1,6 +1,9 @@
 #include "native_program.h"
 
-#include <future>
+#include <atomic>
+#include <chrono>
+#include <exception>
+#include <thread>
 
 std::string nativeStringView(VernonStringView view) {
     return view.data ? std::string(view.data, view.size) : std::string();
@@ -113,6 +116,23 @@ std::pair<std::string, std::string> buildProgramBuiltin(const std::string &opera
     return {entry, module};
 }
 
+std::vector<std::string> overwrittenStorageArguments(const std::string &moduleText, const std::string &entry) {
+    VernonPythonOverwrittenStorage *result =
+        vernonCompilerFindOverwrittenStorage({moduleText.data(), moduleText.size()}, {entry.data(), entry.size()});
+    if (!result)
+        throw std::bad_alloc();
+    const VernonPythonOverwrittenStorageView view = vernonCompilerGetOverwrittenStorageView(result);
+    std::vector<std::string> arguments;
+    for (size_t index = 0; index < view.argument_count; ++index)
+        arguments.push_back(nativeStringView(view.arguments[index]));
+    const std::string diagnostics = nativeStringView(view.diagnostics);
+    const VernonStatus status = view.status;
+    vernonCompilerDestroyOverwrittenStorage(result);
+    if (status != VERNON_STATUS_OK)
+        throw std::invalid_argument(diagnostics.empty() ? "overwritten Storage analysis failed" : diagnostics);
+    return arguments;
+}
+
 std::string specializeKernelHostConstants(const std::string &moduleText, const std::string &entry,
                                           const std::vector<std::string> &names, const nb::list &values) {
     if (names.size() != values.size())
@@ -121,37 +141,38 @@ std::string specializeKernelHostConstants(const std::string &moduleText, const s
     nameViews.reserve(names.size());
     for (const std::string &name : names)
         nameViews.push_back({name.data(), name.size()});
+    std::vector<size_t> leafCounts;
     std::vector<int32_t> kinds;
     std::vector<int64_t> integers;
     std::vector<double> floats;
-    kinds.reserve(values.size());
-    integers.reserve(values.size());
-    floats.reserve(values.size());
-    for (nb::handle value : values) {
-        if (nb::isinstance<nb::bool_>(value)) {
-            kinds.push_back(2);
-            integers.push_back(nb::cast<bool>(value) ? 1 : 0);
-            floats.push_back(0.0);
-            continue;
+    leafCounts.reserve(values.size());
+    for (nb::handle constant : values) {
+        size_t count = 0;
+        for (nb::handle leaf : constant) {
+            ++count;
+            if (nb::isinstance<nb::bool_>(leaf)) {
+                kinds.push_back(2);
+                integers.push_back(nb::cast<bool>(leaf) ? 1 : 0);
+                floats.push_back(0.0);
+            } else if (nb::isinstance<nb::int_>(leaf)) {
+                kinds.push_back(0);
+                integers.push_back(nb::cast<int64_t>(leaf));
+                floats.push_back(0.0);
+            } else if (nb::isinstance<nb::float_>(leaf)) {
+                kinds.push_back(1);
+                integers.push_back(0);
+                floats.push_back(nb::cast<double>(leaf));
+            } else {
+                throw std::invalid_argument("kernel host constant leaves must be bool, int, or float");
+            }
         }
-        if (nb::isinstance<nb::int_>(value)) {
-            kinds.push_back(0);
-            integers.push_back(nb::cast<int64_t>(value));
-            floats.push_back(0.0);
-            continue;
-        }
-        if (nb::isinstance<nb::float_>(value)) {
-            kinds.push_back(1);
-            integers.push_back(0);
-            floats.push_back(nb::cast<double>(value));
-            continue;
-        }
-        throw std::invalid_argument("kernel host constant must be bool, int, or float");
+        leafCounts.push_back(count);
     }
     auto view = [](const std::string &value) { return VernonStringView{value.data(), value.size()}; };
     std::unique_ptr<VernonPythonSpecializedKernel, decltype(&vernonCompilerDestroySpecializedKernel)> result(
-        vernonCompilerSpecializeKernelHostConstants(view(moduleText), view(entry), nameViews.data(), kinds.data(),
-                                                    integers.data(), floats.data(), names.size()),
+        vernonCompilerSpecializeKernelHostConstants(view(moduleText), view(entry), nameViews.data(), leafCounts.data(),
+                                                    names.size(), kinds.data(), integers.data(), floats.data(),
+                                                    kinds.size()),
         &vernonCompilerDestroySpecializedKernel);
     if (!result)
         throw std::bad_alloc();
@@ -232,11 +253,41 @@ OwnedCompileOptions parseCompileOptions(VernonTarget target, const nb::dict &tar
 } // namespace
 
 std::unique_ptr<CompiledProgram> compileProgramResult(Compiler &compiler, const std::string &mlir, VernonTarget target,
-                                                      const nb::dict &targetOptions) {
+                                                      const nb::dict &targetOptions,
+                                                      const std::string &graphicsBindingLayout) {
     OwnedCompileOptions options = parseCompileOptions(target, targetOptions);
+    options.value.graphics_binding_layout =
+        VernonStringView{graphicsBindingLayout.data(), graphicsBindingLayout.size()};
     options.refresh();
     return std::make_unique<CompiledProgram>(
         vernonCompilerCompileMlirWithOptions(compiler.context, mlir.data(), mlir.size(), &options.value), target);
+}
+
+std::unique_ptr<CompiledProgram> loadCompiledResult(Compiler &compiler, VernonTarget target,
+                                                    const std::string &reflection,
+                                                    const std::vector<std::pair<std::string, nb::bytes>> &artifacts) {
+    std::vector<VernonStringView> names;
+    std::vector<VernonStringView> data;
+    names.reserve(artifacts.size());
+    data.reserve(artifacts.size());
+    for (const auto &[name, bytes] : artifacts) {
+        names.push_back(VernonStringView{name.data(), name.size()});
+        data.push_back(VernonStringView{bytes.c_str(), bytes.size()});
+    }
+    return std::make_unique<CompiledProgram>(
+        vernonCompilerLoadCompiled(compiler.context, target, VernonStringView{reflection.data(), reflection.size()},
+                                   names.data(), data.data(), artifacts.size()),
+        target);
+}
+
+std::unique_ptr<CompiledProgram> linkGraphicsBindingsResult(Compiler &compiler,
+                                                            const std::vector<std::string> &modules) {
+    std::vector<VernonStringView> views;
+    views.reserve(modules.size());
+    for (const std::string &module : modules)
+        views.push_back(VernonStringView{module.data(), module.size()});
+    return std::make_unique<CompiledProgram>(
+        vernonCompilerLinkGraphicsBindings(compiler.context, views.data(), views.size()), VERNON_TARGET_CPU);
 }
 
 std::unique_ptr<CompiledProgram> planProgramResult(Compiler &compiler, const std::string &program) {
@@ -278,33 +329,51 @@ std::unique_ptr<CompiledProgram> verifyProgramResult(Compiler &compiler, const s
                                              VERNON_TARGET_CPU);
 }
 
-std::vector<std::unique_ptr<CompiledProgram>> compileCpuProgramResults(const std::vector<std::string> &modules,
-                                                                       const nb::dict &targetOptions) {
-    const CpuTargetOptionStrings cpu = parseCpuTargetOptions(targetOptions);
-
-    std::vector<std::future<std::unique_ptr<CompiledProgram>>> futures;
-    std::vector<std::unique_ptr<CompiledProgram>> results;
-    futures.reserve(modules.size());
-    results.reserve(modules.size());
+std::vector<std::unique_ptr<CompiledProgram>>
+compileProgramResults(const std::vector<std::pair<std::string, std::string>> &modules, VernonTarget target,
+                      const nb::dict &targetOptions, uint32_t jobs) {
+    // The options are read while the GIL is held; each worker copies them, so `refresh` repoints its views.
+    const OwnedCompileOptions parsed = parseCompileOptions(target, targetOptions);
+    std::vector<std::unique_ptr<CompiledProgram>> results(modules.size());
+    std::vector<std::exception_ptr> failures(modules.size());
+    std::atomic<size_t> next{0};
+    const size_t available = jobs ? jobs : std::max(1u, std::thread::hardware_concurrency());
+    const size_t workers = std::min(available, modules.size());
     {
         nb::gil_scoped_release release;
-        for (const std::string &module : modules) {
-            futures.push_back(std::async(std::launch::async, [module, cpu] {
-                Compiler compiler;
-                VernonCompileOptions options{};
-                options.struct_size = sizeof(options);
-                options.target = VERNON_TARGET_CPU;
-                options.as.cpu.triple = VernonStringView{cpu.triple.data(), cpu.triple.size()};
-                options.as.cpu.processor = VernonStringView{cpu.processor.data(), cpu.processor.size()};
-                options.as.cpu.features = VernonStringView{cpu.features.data(), cpu.features.size()};
-                return std::make_unique<CompiledProgram>(
-                    vernonCompilerCompileMlirWithOptions(compiler.context, module.data(), module.size(), &options),
-                    VERNON_TARGET_CPU);
-            }));
-        }
-        for (auto &future : futures)
-            results.push_back(future.get());
+        // A worker compiles in its own MLIR context, which it reuses for every module it takes.
+        auto work = [&] {
+            Compiler compiler;
+            OwnedCompileOptions options = parsed;
+            options.refresh();
+            for (size_t index = next++; index < modules.size(); index = next++) {
+                const auto &[mlir, layout] = modules[index];
+                options.value.graphics_binding_layout = VernonStringView{layout.data(), layout.size()};
+                const auto start = std::chrono::steady_clock::now();
+                try {
+                    results[index] = std::make_unique<CompiledProgram>(
+                        vernonCompilerCompileMlirWithOptions(compiler.context, mlir.data(), mlir.size(),
+                                                             &options.value),
+                        target);
+                    results[index]->seconds =
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+                } catch (...) {
+                    failures[index] = std::current_exception();
+                }
+            }
+        };
+        std::vector<std::thread> threads;
+        threads.reserve(workers > 0 ? workers - 1 : 0);
+        for (size_t worker = 1; worker < workers; ++worker)
+            threads.emplace_back(work);
+        if (workers > 0)
+            work();
+        for (std::thread &thread : threads)
+            thread.join();
     }
+    for (const std::exception_ptr &failure : failures)
+        if (failure)
+            std::rethrow_exception(failure);
     return results;
 }
 
@@ -323,6 +392,41 @@ ProgramParameterMetadata parameterMetadata(const VernonProgramParameterView &vie
     if (view.rank)
         result.shape.assign(view.static_shape, view.static_shape + view.rank);
     return result;
+}
+
+ProgramParameterMetadata slotParameterMetadata(VernonProgramExecutable *executable, uint32_t slot) {
+    VernonProgramParameterView view{};
+    const VernonProgramBoundaryRole roles[] = {
+        VERNON_PROGRAM_BOUNDARY_INPUT,
+        VERNON_PROGRAM_BOUNDARY_OUTPUT,
+        VERNON_PROGRAM_BOUNDARY_COTANGENT,
+        VERNON_PROGRAM_BOUNDARY_GRADIENT,
+    };
+    for (VernonProgramBoundaryRole role : roles) {
+        const size_t boundaryCount = vernonRuntimeProgramExecutableGetBoundaryCount(executable, role);
+        for (size_t index = 0; index < boundaryCount; ++index)
+            if (vernonRuntimeProgramExecutableGetBoundaryByIndex(executable, role, index, &view) == VERNON_STATUS_OK &&
+                view.slot == slot && view.kind != VERNON_PROGRAM_IMAGE)
+                return parameterMetadata(view);
+    }
+    const size_t count = vernonRuntimeProgramExecutableGetParameterCount(executable);
+    for (size_t index = 0; index < count; ++index) {
+        if (vernonRuntimeProgramExecutableGetParameterByIndex(executable, index, &view) == VERNON_STATUS_OK &&
+            view.slot == slot) {
+            ProgramParameterMetadata metadata = parameterMetadata(view);
+            if (view.kind == VERNON_PROGRAM_IMAGE) {
+                VernonProgramImageConstraintView constraint{};
+                constraint.struct_size = sizeof(constraint);
+                if (vernonRuntimeProgramExecutableGetImageConstraintByParameterIndex(executable, index, &constraint) !=
+                    VERNON_STATUS_OK)
+                    throw std::runtime_error("cannot query executable image constraint");
+                metadata.imageBindingRole = constraint.binding_role;
+                metadata.storageImageFormat = constraint.storage_format;
+            }
+            return metadata;
+        }
+    }
+    throw std::invalid_argument("unknown executable parameter slot " + std::to_string(slot));
 }
 
 const char *numpyDtypeName(VernonDataType dtype) {

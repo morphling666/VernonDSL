@@ -111,6 +111,49 @@ blended_pipeline = vd.pipeline(
 )
 
 
+@vd.struct(shared=True)
+class CapturedShade:
+    color: vd.Vector[vd.f32, 3]
+    gain: vd.f32
+
+
+@vd.vertex
+def offset_vertex(
+    vertices: Annotated[vd.Vector[vd.f32, 2], vd.attribute()],
+    offset: Annotated[vd.Tensor[vd.f32, (2,)], vd.uniform(set=0, binding=0)],
+    gain: Annotated[vd.f32, vd.uniform(set=0, binding=2)],
+) -> Annotated[vd.Vector[vd.f32, 4], vd.builtin("position")]:
+    return vd.Vector([vertices.x * gain + offset[0], vertices.y * gain + offset[1], 0.0, 1.0])
+
+
+@vd.fragment
+def shade_fragment(
+    shade: Annotated[CapturedShade, vd.uniform(set=0, binding=1)], gain: Annotated[vd.f32, vd.uniform(set=0, binding=2)]
+) -> vd.Vector[vd.f32, 4]:
+    return vd.Vector([shade.color.x * shade.gain * gain, shade.color.y, shade.color.z, 1.0])
+
+
+captured_pipeline = vd.pipeline(offset_vertex, shade_fragment)
+
+
+class CapturedShading(vd.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.offset = (0.0, 0.0)
+        self.gain = 1.0
+        self.shade = CapturedShade(color=(0.5, 0.25, 1.0), gain=1.0)
+
+    def forward(self, vertices: vd.TensorView[vd.f32, (3, 2), vd.read], render_pass: vd.RenderPass) -> None:
+        captured_pipeline(
+            vertices=vertices,
+            offset=self.offset,
+            gain=self.gain,
+            shade=self.shade,
+            render_pass=render_pass,
+            draw=vd.draw(vertex_count=3),
+        )
+
+
 class ManagedGraphics(vd.Module):
     def forward(
         self,
@@ -229,7 +272,7 @@ class ComputeGeneratedVertices(vd.Module):
         draw: vd.DrawCommand,
         dynamic_state: vd.DynamicState,
     ) -> Any:
-        vertices = vd.empty(dtype=vd.f32, shape=(3, 2))
+        vertices = vd.storage.empty(dtype=vd.f32, shape=(3, 2))
         generate_vertices(vertices, grid=(3, 1, 1))
         managed_pipeline(
             vertices=vertices,
@@ -261,7 +304,7 @@ class GraphicsComputeGraphics(vd.Module):
             dynamic_state=dynamic_state,
         )
         color = vd.color_output(render_pass)
-        marker = vd.zeros(dtype=vd.f32, shape=(1,))
+        marker = vd.storage.zeros(dtype=vd.f32, shape=(1,))
         touch_color_attachment(color, marker, grid=(1, 1, 1))
         managed_pipeline(
             vertices=vertices,
@@ -355,7 +398,7 @@ class ModuleGraphicsControlTests(unittest.TestCase):
         from vernon_dsl.bundle import make_target_options
 
         native = import_module("vernon_dsl._native")
-        _, _, _, program = _compile_program_variant(
+        _, variant = _compile_program_variant(
             parsed,
             program_id=pipeline_id,
             variant=(),
@@ -364,7 +407,7 @@ class ModuleGraphicsControlTests(unittest.TestCase):
             native=native,
             native_target=_native_target(native, "opengl"),
         )
-        return dict(program)
+        return dict(variant.program)
 
     def test_every_managed_invocation_requires_render_pass_control(self) -> None:
         vertices = vd.storage.from_numpy(np.zeros((3, 2), dtype=np.float32)).view(access="read")
@@ -402,9 +445,33 @@ class ModuleGraphicsControlTests(unittest.TestCase):
         self.assertIn("vernon_program.graphics_state", parsed.mlir)
         self.assertEqual(parsed.implementations[0].kind, "graphics")
         self.assertEqual(
-            tuple(role for role, _, _ in parsed.implementations[0].graphics_stages),
-            ("vertex", "fragment"),
+            tuple(role for role, _, _, _ in parsed.implementations[0].graphics_stages), ("vertex", "fragment")
         )
+
+    def test_captured_graphics_arguments_fold_into_the_stages_that_declare_them(self) -> None:
+        from vernon_dsl._program_assets.compile_orchestration import _native_module, _specialize_program_implementations
+
+        render_pass = vd.RenderPass(cast(vd.RenderTarget, _Target()), ((0, vd.preserve()),))
+        parameter_types = {
+            "vertices": RuntimeParameterDescriptor.storage(vd.f32, (3, 2), "read", True),
+            "render_pass": ProgramControlDescriptor("render_pass", vd.RenderPass, render_pass),
+        }
+        capture, outputs = interpret_module_forward(CapturedShading(), parameter_types)
+        parsed = parse_program(ProgramTemplate.compile(capture).bind(capture, outputs))
+        (implementation,) = parsed.implementations
+        self.assertEqual(
+            dict(implementation.host_constants), {"offset": (0.0, 0.0), "gain": (1.0,), "shade": (0.5, 0.25, 1.0, 1.0)}
+        )
+        self.assertEqual(
+            {role: set(declared) for role, _, _, declared in implementation.graphics_stages},
+            {"vertex": {"vertices", "offset", "gain"}, "fragment": {"shade", "gain"}},
+        )
+        (specialized,) = _specialize_program_implementations(parsed.implementations, _native_module())
+        stages = {role: mlir for role, _, mlir, _ in specialized.graphics_stages}
+        for role, mlir in stages.items():
+            for name in ("offset", "gain", "shade"):
+                self.assertNotIn(f'vernon.source_name = "{name}"', mlir, role)
+        self.assertIn('vernon.source_name = "vertices"', stages["vertex"])
 
     def test_graphics_module_vjp_cook_is_rejected_before_deployment(self) -> None:
         fixture = Path(__file__).parents[2] / "source/tests/fixtures/module_graphics_program_asset.py"
@@ -602,7 +669,7 @@ class ModuleGraphicsControlTests(unittest.TestCase):
         )
         native = import_module("vernon_dsl._native")
         target = make_target_options("opengl", {"version": 410})
-        reflected_target, key, stages, program = _compile_program_variant(
+        reflected_target, variant = _compile_program_variant(
             parsed,
             program_id="tests/managed-graphics",
             variant=(),
@@ -611,7 +678,7 @@ class ModuleGraphicsControlTests(unittest.TestCase):
             native=native,
             native_target=_native_target(native, "opengl"),
         )
-        plan = build_program_plan("tests/managed-graphics", reflected_target, ((key, stages, program),))
+        plan = build_program_plan("tests/managed-graphics", reflected_target, (variant,))
 
         self.assertEqual(len(plan.compiled_stages), 1)
         self.assertEqual(plan.compiled_stages[0].stage, "graphics")
@@ -630,6 +697,28 @@ class ModuleGraphicsControlTests(unittest.TestCase):
         return vd.storage.from_numpy(np.array(((-0.8, -0.8), (0.8, -0.8), (0.0, 0.8)), dtype=np.float32)).view(
             access="read"
         )
+
+    @backend_matrix_test(BackendRequirements(gpu=True, graphics=True))
+    def test_captured_graphics_arguments_reach_both_stages_and_rekey_by_value(self, backend: BackendRow) -> None:
+        vertices = self._triangle_vertices()
+        module = CapturedShading()
+
+        def render() -> np.ndarray:
+            texture = vd.Texture.zeros(shape=(8, 8))
+            module(
+                vertices,
+                vd.render_pass(
+                    vd.RenderTarget.from_attachments(colors={0: texture}), color=vd.clear((0.0, 0.0, 0.0, 1.0))
+                ),
+            )
+            return texture.to_numpy()[..., :3].astype(np.int32)
+
+        np.testing.assert_allclose(render()[4, 4], (128, 64, 255), atol=1)
+        module.shade = CapturedShade(color=(0.5, 0.25, 1.0), gain=0.5)
+        module.gain = 1.5
+        np.testing.assert_allclose(render()[4, 4], (96, 64, 255), atol=1)
+        module.offset = (3.0, 0.0)
+        self.assertEqual(render().sum(), 0)
 
     @backend_matrix_test(BackendRequirements(gpu=True, graphics=True))
     def test_managed_module_uses_distinct_node_controls(self, backend: BackendRow) -> None:
@@ -807,7 +896,7 @@ class ModuleGraphicsControlTests(unittest.TestCase):
         self.assertGreater(texture.to_numpy()[..., :3].sum(), 0)
 
     @backend_matrix_test(BackendRequirements(gpu=True, graphics=True))
-    def test_program_instance_retains_native_attachment_owner(self, backend: BackendRow) -> None:
+    def test_graphics_calls_do_not_accumulate_attachment_references(self, backend: BackendRow) -> None:
         texture = vd.Texture.zeros(shape=(16, 16))
         render_pass = vd.render_pass(
             vd.RenderTarget.from_attachments(colors={0: texture}),
@@ -825,18 +914,24 @@ class ModuleGraphicsControlTests(unittest.TestCase):
             return handle
 
         module = ManagedGraphics()
-        with patch.object(view_type, "_resident_view", capture_view):
+
+        def draw() -> None:
             module(
                 self._triangle_vertices(),
                 render_pass,
                 vd.draw(vertex_count=3),
                 vd.dynamic_state(viewport=(0, 0, 16, 16)),
             )
+
+        with patch.object(view_type, "_resident_view", capture_view):
+            draw()
         native_view = captured[0]
-        retained_references = sys.getrefcount(native_view)
-        del module
         gc.collect()
-        self.assertEqual(sys.getrefcount(native_view), retained_references - 1)
+        references = sys.getrefcount(native_view)
+        for _ in range(3):
+            draw()
+        gc.collect()
+        self.assertEqual(sys.getrefcount(native_view), references)
 
     @backend_matrix_test(BackendRequirements(gpu=True, graphics=True))
     def test_program_reuses_across_attachment_extents_and_dynamic_states(self, backend: BackendRow) -> None:

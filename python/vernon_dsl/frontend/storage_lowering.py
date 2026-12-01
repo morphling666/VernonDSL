@@ -5,6 +5,7 @@ from typing import Protocol
 
 from .lowering_types import DslType, ModuleContext, Value
 from .model import AccessMode
+from .scatter import is_distinct_store
 
 
 class StorageEmitter(Protocol):
@@ -17,6 +18,10 @@ class StorageEmitter(Protocol):
     def _line(self, text: str) -> None: ...
 
     def _coerce_implicit(self, node: ast.AST, value: Value, target: DslType) -> Value: ...
+
+    def _subtensor_elements(
+        self, node: ast.Subscript, view: Value, leading: list[ast.expr], value: Value
+    ) -> list[tuple[list[str], Value]]: ...
 
 
 def lower_buffer_index(emitter: StorageEmitter, node: ast.AST) -> Value:
@@ -75,8 +80,29 @@ def lower_storage_store(emitter: StorageEmitter, target: ast.Subscript, value: V
     assert isinstance(element, DslType)
     if buffer.access is AccessMode.READ:
         raise emitter.context.error(target, "cannot assign through a read-only TensorView")
+    distinct = is_distinct_store(target)
+    if distinct and buffer.type.arguments[3] != "device":
+        raise emitter.context.error(target, "scatter requires device TensorView storage")
+    shape = buffer.type.arguments[1]
+    leading = list(target.slice.elts) if isinstance(target.slice, ast.Tuple) else [target.slice]
+    if isinstance(shape, tuple) and len(leading) < len(shape):
+        for indices, item in emitter._subtensor_elements(target, buffer, leading, value):
+            _store(emitter, buffer, element, item, indices, distinct)
+        return
     value = emitter._coerce_implicit(target, value, element)
     indices = lower_tensor_view_indices(emitter, target, buffer)
-    operands = ", ".join((value.name, buffer.name, *(index.name for index in indices)))
+    _store(emitter, buffer, element, value, [index.name for index in indices], distinct)
+
+
+def _store(
+    emitter: StorageEmitter,
+    buffer: Value,
+    element: DslType,
+    value: Value,
+    indices: list[str],
+    distinct: bool = False,
+) -> None:
+    operands = ", ".join((value.name, buffer.name, *indices))
     operand_types = ", ".join((element.mlir, buffer.abi_type.mlir, *(["index"] * len(indices))))
-    emitter._line(f'"vernon.store"({operands}) : ({operand_types}) -> ()')
+    attributes = " {distinct}" if distinct else ""
+    emitter._line(f'"vernon.store"({operands}){attributes} : ({operand_types}) -> ()')

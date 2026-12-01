@@ -8,10 +8,6 @@ namespace vernon::runtime {
 
 extern "C" {
 void destroyResolvedStage(VernonStageExecutable *stage);
-VernonStatus submitResolvedStage(VernonStageExecutable *stage, const VernonStageInvocationDescriptor *invocation,
-                                 VernonSubmission **output);
-VernonStatus encodeResolvedStage(VernonRuntimeProviderObject encoder, VernonStageExecutable *stage,
-                                 const VernonStageInvocationDescriptor *invocation);
 }
 
 } // namespace vernon::runtime

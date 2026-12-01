@@ -8,6 +8,7 @@
 #include "stage_artifact.h"
 #include "stage_binding_plan.h"
 
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -44,26 +45,9 @@ enum class CarrierSemantic {
     Tape,
 };
 
-enum class ViewAxisSource {
-    LogicalAxis,
-    Constant,
-    InvocationLinearCarrier,
-};
-
 enum class DispatchMapping {
     StaticGrid,
     FirstTensorElementCount,
-};
-
-struct ViewAxisTransform {
-    ViewAxisSource source{ViewAxisSource::LogicalAxis};
-    uint32_t logicalAxis{};
-    uint64_t constantExtent{1};
-    bool zeroStride{};
-};
-
-struct ViewTransform {
-    std::vector<ViewAxisTransform> axes;
 };
 
 struct ProgramProjection {
@@ -113,10 +97,12 @@ struct TargetBinding {
     std::string reflectedKind;
     std::string role;
     std::string access;
+    // The access the compiled module declares for a resource; it may be wider than the logical `access`.
+    std::optional<std::string> nativeAccess;
     std::string dimension;
     std::string imageFormat;
+    VernonImageSampleResultClass imageSampleResultClass{VERNON_IMAGE_SAMPLE_NONE};
     std::string builtin;
-    std::optional<ViewTransform> viewTransform;
     std::optional<CanonicalValueType> valueType;
     std::optional<vernon::program::SemanticType> endpointType;
     shape::DeclaredShape shape;
@@ -128,6 +114,7 @@ struct TargetBinding {
     TargetNativeLocation native;
     std::vector<vernon::runtime::AttributeLeaf> attributeLeaves;
     std::vector<vernon::runtime::SampledImageBinding> sampledImageBindings;
+    // Native bindings from the selected implementation, one per storage leaf.
     std::vector<vernon::runtime::ReflectedStorageLeaf> storageLeaves;
     vernon::runtime::PhysicalArgumentLayout physical;
     std::string writeFootprintKind;
@@ -155,7 +142,7 @@ struct TargetBindingPlan {
     uint64_t packedArgumentsSize{};
     uint64_t packedResultsSize{};
     std::vector<TargetBinding> bindings;
-    std::optional<vernon::runtime::MetadataCarrier> metadataCarrier;
+    std::map<std::string, vernon::runtime::MetadataCarrier> metadataCarriers;
     std::vector<TargetOutput> outputs;
     std::vector<TargetModule> modules;
     std::vector<vernon::runtime::TensorViewWriteFootprint> readFootprints;
@@ -182,7 +169,6 @@ bool buildResolvedExecutablePlan(const ResolvedProgram &program, VernonRuntimeBa
                                  ResolvedExecutablePlan &plan, Diagnostic &diagnostic);
 bool buildStageBindingPlan(const TargetBindingPlan &plan, vernon::runtime::StageBindingPlan &view,
                            vernon::runtime::ReflectedEntry &reflection, Diagnostic &diagnostic);
-
 } // namespace vernon::runtime::program
 
 #endif

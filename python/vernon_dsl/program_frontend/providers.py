@@ -11,6 +11,7 @@ from .._runtime.operators import (
     ImplementationUnavailable,
     program_element_type,
 )
+from ..frontend.locations import without_locations
 from .model import ProgramImplementation
 
 
@@ -89,7 +90,7 @@ class CapturedVjpDslProvider:
         if not wrt or not outputs:
             raise ImplementationUnavailable("Program VJP request has no gradient or cotangent bindings")
         identity = hashlib.sha256(
-            (primal.mlir + "\0" + primal.entry + "\0" + "\0".join((*wrt, *outputs))).encode()
+            (without_locations(primal.mlir) + "\0" + primal.entry + "\0" + "\0".join((*wrt, *outputs))).encode()
         ).hexdigest()
         forward_symbol = f"vernon_program_{identity[:20]}_forward"
         backward_symbol = f"vernon_program_{identity[:20]}_backward"

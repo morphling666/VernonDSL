@@ -11,7 +11,9 @@
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Vernon/IR/Vernon.h"
+#include "mlir/Dialect/Vernon/IR/VernonAttrs.h"
 #include "mlir/Dialect/Vernon/IR/VernonValueAbi.h"
+#include "mlir/Dialect/Vernon/Transforms/VernonValidation.h"
 #include "llvm/ADT/STLExtras.h"
 
 #include <string>
@@ -22,6 +24,19 @@ namespace {
 
 std::string copyStringView(VernonStringView value) {
     return value.data && value.size ? std::string(value.data, value.size) : std::string();
+}
+
+bool readsGraphicsStorage(mlir::ModuleOp module) {
+    for (mlir::func::FuncOp function : module.getOps<mlir::func::FuncOp>()) {
+        auto stage = function->getAttrOfType<mlir::StringAttr>(mlir::vernon::kStageAttrName);
+        if (!stage || stage.getValue() == "compute")
+            continue;
+        for (mlir::Type type : function.getArgumentTypes())
+            if (auto view = mlir::dyn_cast<mlir::vernon::TensorViewType>(type);
+                view && view.getAddressSpace() == "device")
+                return true;
+    }
+    return false;
 }
 
 bool containsBackendLocalTapeHandle(mlir::Type type) {
@@ -59,14 +74,49 @@ VernonTargetCapabilities queryTargetCapabilities(VernonTarget target) {
     return {};
 }
 
+// What every device of the target's API guarantees a compute entry, except Vulkan, which takes the 32 KiB desktop
+// devices report rather than the specification's 16 KiB minimum.
+uint64_t workgroupStorageLimit(VernonTarget target) {
+    switch (target) {
+    case VERNON_TARGET_CPU:
+        return mlir::vernon::kMaxWorkgroupStorageLimit;
+    case VERNON_TARGET_CUDA:
+        return 48 * 1024;
+    case VERNON_TARGET_OPENGL_ES:
+        return 16 * 1024;
+    case VERNON_TARGET_OPENGL:
+    case VERNON_TARGET_VULKAN:
+    case VERNON_TARGET_METAL:
+    case VERNON_TARGET_DIRECTX:
+        return 32 * 1024;
+    }
+    return 16 * 1024;
+}
+
+bool fitsWorkgroupStorage(mlir::ModuleOp module, VernonTarget target, std::string &diagnostics) {
+    const uint64_t limit = workgroupStorageLimit(target);
+    for (mlir::func::FuncOp function : module.getOps<mlir::func::FuncOp>()) {
+        if (!function->hasAttr(mlir::vernon::kEntryAttrName))
+            continue;
+        const uint64_t bytes = mlir::vernon::measureWorkgroupStorage(function, module).bytes;
+        if (bytes > limit) {
+            diagnostics = "entry '" + function.getSymName().str() + "' takes " + std::to_string(bytes) +
+                          " bytes of workgroup storage, over the target's " + std::to_string(limit / 1024) +
+                          " KiB workgroup storage limit";
+            return false;
+        }
+    }
+    return true;
+}
+
 bool validateTargetCapabilities(PreparedModule &prepared, const TargetProfile &profile, std::string &diagnostics) {
     mlir::ModuleOp module = prepared.logicalModule();
     const VernonTarget target = profile.target;
+    if (!fitsWorkgroupStorage(module, target, diagnostics))
+        return false;
     const VernonTargetCapabilities capabilities = queryTargetCapabilities(target);
     bool usesDeviceAtomics = false;
     bool usesFloatDeviceAtomics = false;
-    bool cpuSynchronizationUnsupported = false;
-    bool cudaDeviceBarrier = false;
     bool usesNonR32ReadWriteStorageImage = false;
     module.walk([&](mlir::Operation *operation) {
         if (auto function = mlir::dyn_cast<mlir::func::FuncOp>(operation)) {
@@ -85,18 +135,10 @@ bool validateTargetCapabilities(PreparedModule &prepared, const TargetProfile &p
         else if (auto atomic = mlir::dyn_cast<mlir::vernon::PhysicalAtomicOp>(operation))
             atomicStorage = atomic.getStorage();
         if (atomicStorage) {
-            auto view = mlir::dyn_cast<mlir::vernon::TensorViewType>(atomicStorage.getType());
-            usesDeviceAtomics |= view && view.getAddressSpace() == "device";
-            usesFloatDeviceAtomics |= view && view.getAddressSpace() == "device" && view.getElementType().isF32();
-            if (!view)
-                cpuSynchronizationUnsupported = true;
-            if (view && view.getAddressSpace() == "device")
-                return;
-        }
-        if (auto barrier = mlir::dyn_cast<mlir::vernon::BarrierOp>(operation);
-            barrier && barrier.getScope() == "device") {
-            cudaDeviceBarrier = true;
-            cpuSynchronizationUnsupported = true;
+            auto view = mlir::cast<mlir::vernon::TensorViewType>(atomicStorage.getType());
+            const bool device = view.getAddressSpace() == "device";
+            usesDeviceAtomics |= device;
+            usesFloatDeviceAtomics |= device && view.getElementType().isF32();
         }
     });
     if (usesFloatDeviceAtomics &&
@@ -112,20 +154,11 @@ bool validateTargetCapabilities(PreparedModule &prepared, const TargetProfile &p
         diagnostics = "target capability rejects non-R32 read_write storage images";
         return false;
     }
-    if (target == VERNON_TARGET_CPU && cpuSynchronizationUnsupported) {
-        diagnostics = "CPU target does not support cross-workgroup device barriers; split the work into multiple "
-                      "kernel launches";
-        return false;
-    }
     if (target == VERNON_TARGET_CUDA) {
-        if (cudaDeviceBarrier) {
-            diagnostics = "CUDA target capability rejects device-scope barriers; use workgroup_barrier";
-            return false;
-        }
         for (mlir::func::FuncOp function : module.getOps<mlir::func::FuncOp>()) {
-            if (!function->hasAttr("vernon.entry"))
+            if (!function->hasAttr(mlir::vernon::kEntryAttrName))
                 continue;
-            auto stage = function->getAttrOfType<mlir::StringAttr>("vernon.stage");
+            auto stage = function->getAttrOfType<mlir::StringAttr>(mlir::vernon::kStageAttrName);
             if (!stage || stage.getValue() != "compute") {
                 diagnostics = "CUDA target capability rejects non-compute entry '" + function.getSymName().str() + "'";
                 return false;
@@ -225,7 +258,7 @@ TargetProfile resolveTargetProfile(const CompileOptions &options) {
 
 VernonStatus parseCompileOptions(const VernonCompileOptions &source, CompileOptions &options,
                                  std::string &diagnostics) {
-    if (source.struct_size < sizeof(VernonCompileOptions)) {
+    if (source.struct_size < offsetof(VernonCompileOptions, graphics_binding_layout)) {
         diagnostics = "compile options structure is too small";
         return VERNON_STATUS_INVALID_ARGUMENT;
     }
@@ -274,6 +307,12 @@ VernonStatus parseCompileOptions(const VernonCompileOptions &source, CompileOpti
     return VERNON_STATUS_OK;
 }
 
+VernonStringView graphicsBindingLayout(const VernonCompileOptions &source) {
+    return source.struct_size >= offsetof(VernonCompileOptions, graphics_binding_layout) + sizeof(VernonStringView)
+               ? source.graphics_binding_layout
+               : VernonStringView{nullptr, 0};
+}
+
 VernonStatus compileTarget(PreparedModule &module, const CompileOptions &options, std::vector<Artifact> &artifacts,
                            std::string &reflection, std::string &diagnostics,
                            const VernonCpuRuntimeHelpers *cpuRuntimeHelpers, CpuExecutionStatePtr &cpuExecution) {
@@ -313,6 +352,18 @@ VernonStatus compileTarget(PreparedModule &module, const CompileOptions &options
         const VernonMetalPlatform metalPlatform = target == VERNON_TARGET_METAL
                                                       ? std::get<MetalCompileOptions>(options).platform
                                                       : VERNON_METAL_PLATFORM_MACOS;
+        if ((target == VERNON_TARGET_OPENGL || target == VERNON_TARGET_OPENGL_ES) &&
+            readsGraphicsStorage(module.logicalModule())) {
+            const uint32_t minimum = target == VERNON_TARGET_OPENGL ? 430 : 310;
+            const uint32_t effective = glslVersion != 0 ? glslVersion : target == VERNON_TARGET_OPENGL ? 330 : 310;
+            if (effective < minimum) {
+                diagnostics = "PROGRAM_GRAPHICS_STORAGE_UNSUPPORTED: graphics TensorView reads need shader storage "
+                              "buffers, which require GLSL " +
+                              std::to_string(minimum) + " or newer (requested " + std::to_string(effective) + ")";
+                artifacts.clear();
+                return VERNON_STATUS_UNSUPPORTED_TARGET;
+            }
+        }
         std::vector<TargetResourceSlot> targetResourceSlots;
         if (!compileSpirv(module, profile, artifacts, reflection, diagnostics)) {
             artifacts.clear();
@@ -362,8 +413,33 @@ VernonStatus compileTarget(PreparedModule &module, const CompileOptions &options
     return VERNON_STATUS_UNSUPPORTED_TARGET;
 }
 
+VernonStatus loadCompiledTarget(VernonTarget target, const std::vector<Artifact> &artifacts,
+                                const std::string &reflection, std::string &diagnostics,
+                                const VernonCpuRuntimeHelpers *cpuRuntimeHelpers, CpuExecutionStatePtr &cpuExecution) {
+    if (target < VERNON_TARGET_CPU || target > VERNON_TARGET_CUDA) {
+        diagnostics = "unknown compilation target";
+        return VERNON_STATUS_INVALID_ARGUMENT;
+    }
+    if (target != VERNON_TARGET_CPU)
+        return VERNON_STATUS_OK;
+    if (artifacts.size() != 1) {
+        diagnostics = "a CPU compile result has exactly one relocatable object";
+        return VERNON_STATUS_INVALID_ARGUMENT;
+    }
+    const CpuCompileResult result =
+        loadCpuObject(artifacts.front().data, reflection, cpuRuntimeHelpers, cpuExecution, diagnostics);
+    if (result == CpuCompileResult::Success)
+        return VERNON_STATUS_OK;
+    return result == CpuCompileResult::VerificationFailure ? VERNON_STATUS_VERIFICATION_ERROR
+                                                           : VERNON_STATUS_INTERNAL_ERROR;
+}
+
 VernonCpuEntryPoint findCompiledCpuEntry(const CpuExecutionState *execution, std::string_view entry) {
     return findCpuEntry(execution, entry);
+}
+
+VernonCpuChunkEntryPoint findCompiledCpuChunkEntry(const CpuExecutionState *execution, std::string_view entry) {
+    return findCpuChunkEntry(execution, entry);
 }
 
 } // namespace vernon::compiler

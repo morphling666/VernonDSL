@@ -18,26 +18,29 @@ endif()
 if(Python_EXECUTABLE)
     add_test(NAME VernonGeneratedVersionsCheck COMMAND "${Python_EXECUTABLE}"
                                                        "${VERNON_REPOSITORY_ROOT}/tools/generate_versions.py" --check)
+    add_test(NAME VernonGeneratedFormatsCheck COMMAND "${Python_EXECUTABLE}"
+                                                      "${VERNON_REPOSITORY_ROOT}/tools/generate_formats.py" --check)
 endif()
 
-file(
-    GLOB_RECURSE
-    VERNON_TEST_BUNDLE_PYTHON_SOURCES
-    CONFIGURE_DEPENDS
-    "${VERNON_REPOSITORY_ROOT}/python/vernon_dsl/*.py")
-set(VERNON_PROGRAM_FIXTURE_PYTHON_SOURCES ${VERNON_TEST_BUNDLE_PYTHON_SOURCES})
-include("${VERNON_REPOSITORY_ROOT}/cmake/VernonProgramFixture.cmake")
 set_property(
     DIRECTORY
     APPEND
     PROPERTY CMAKE_CONFIGURE_DEPENDS "${VERNON_REPOSITORY_ROOT}/python/tests/language_contract_cases.py"
              "${VERNON_REPOSITORY_ROOT}/python/tests/generate_language_contract_acceptance_cmake.py")
 
+# Tests run with HAL validation on, so validation messages fail them; `1` uses a layer only where one is installed.
+set(VERNON_TEST_HAL_VALIDATION
+    "1"
+    CACHE STRING "VERNON_HAL_VALIDATION for the tests: 0, 1, require or gpu")
+
 function(vernon_discover_gtests target)
     if(MSVC)
         target_compile_options(${target} PRIVATE /EHsc)
     endif()
-    gtest_discover_tests(${target} DISCOVERY_MODE POST_BUILD WORKING_DIRECTORY "${VERNON_TEST_BINARY_ROOT}")
+    gtest_discover_tests(
+        ${target} DISCOVERY_MODE POST_BUILD
+        WORKING_DIRECTORY "${VERNON_TEST_BINARY_ROOT}"
+        PROPERTIES ENVIRONMENT "VERNON_HAL_VALIDATION=${VERNON_TEST_HAL_VALIDATION}" ${ARGN})
 endfunction()
 
 function(vernon_enable_glfw_context_owner_for_test target)
@@ -54,12 +57,15 @@ function(
     asset_reference
     output_stem
     output_variable)
-    vernon_add_program_asset_bundle(
-        "${name}-test"
-        "${architecture}"
+    vernon_add_program_asset(
+        "vernon-${name}-test-bundle"
+        SOURCE
         "${asset_reference}"
-        "${VERNON_TEST_BINARY_ROOT}"
-        "${output_stem}"
+        TARGET
+        "${architecture}"
+        OUTPUT_DIRECTORY
+        "${VERNON_TEST_BINARY_ROOT}/${output_stem}"
+        MANIFEST_VARIABLE
         _vernon_bundle_manifest)
     set(${output_variable}
         "${_vernon_bundle_manifest}"
@@ -70,27 +76,33 @@ function(
     vernon_add_cpu_program_fixture
     name
     directory_stem
-    manifest_name
     asset_reference
-    wrapper_function
     manifest_variable
     target_variable)
-    set(_vernon_directory "${VERNON_TEST_BINARY_ROOT}/${directory_stem}")
-    vernon_add_cpu_program_fixture_library(
-        "${name}"
-        "${_vernon_directory}"
-        "${manifest_name}"
+    cmake_parse_arguments(
+        PARSE_ARGV
+        5
+        FIXTURE
+        ""
+        ""
+        "DEPENDS")
+    vernon_add_program_asset(
+        "vernon-${name}-fixture"
+        SOURCE
         "${asset_reference}"
-        "${wrapper_function}"
-        "${VERNON_TEST_ROOT}/scripts/prepare_cpu_program_fixture.py"
-        _vernon_manifest
-        _vernon_target
-        ${ARGN})
+        TARGET
+        cpu
+        OUTPUT_DIRECTORY
+        "${VERNON_TEST_BINARY_ROOT}/${directory_stem}"
+        DEPENDS
+        ${FIXTURE_DEPENDS}
+        MANIFEST_VARIABLE
+        _vernon_manifest)
     set(${manifest_variable}
         "${_vernon_manifest}"
         PARENT_SCOPE)
     set(${target_variable}
-        "${_vernon_target}"
+        "vernon-${name}-fixture"
         PARENT_SCOPE)
 endfunction()
 
@@ -98,7 +110,6 @@ function(
     vernon_add_python_program_fixture
     target
     module
-    registration_function
     fixture_target)
     python_add_library(
         ${target}
@@ -106,12 +117,10 @@ function(
         WITH_SOABI
         "${VERNON_TEST_ROOT}/fixtures/autodiff_python_fixture.c")
     set_target_properties(${target} PROPERTIES OUTPUT_NAME "${module}")
-    target_compile_definitions(${target} PRIVATE VERNON_AUTODIFF_FIXTURE_MODULE=${module}
-                                                 VERNON_AUTODIFF_FIXTURE_REGISTRATION=${registration_function})
+    target_compile_definitions(${target} PRIVATE VERNON_AUTODIFF_FIXTURE_MODULE=${module})
     target_include_directories(${target} PRIVATE "${VERNON_REPOSITORY_ROOT}/source/include")
-    # GNU linkers process static archives from left to right and may discard shared libraries under --as-needed before
-    # an archive introduces a use.
-    target_link_libraries(${target} PRIVATE ${fixture_target} Vernon::Runtime)
+    set_target_properties(${target} PROPERTIES VERNON_PROGRAM_RUNTIME Vernon::Runtime)
+    target_link_libraries(${target} PRIVATE ${fixture_target})
     vernon_stage_target_files(${target} VernonRuntime)
 endfunction()
 
@@ -120,18 +129,6 @@ if(TARGET VernonRuntime)
     target_link_libraries(VernonRuntimePublicCHeaderCheck PRIVATE Vernon::Runtime)
     add_library(VernonRuntimeAutodiffAbiCHeaderCheck OBJECT runtime/runtime_autodiff_abi_compile.c)
     target_include_directories(VernonRuntimeAutodiffAbiCHeaderCheck PRIVATE "${VERNON_REPOSITORY_ROOT}/source/lib")
-    add_library(VernonRhiPublicCHeaderCheck OBJECT runtime/runtime_rhi_public_header_compile.c)
-    target_link_libraries(VernonRhiPublicCHeaderCheck PRIVATE Vernon::RHI Vernon::RuntimeCore)
-
-    get_target_property(_vernon_runtime_core_links VernonRuntimeCore LINK_LIBRARIES)
-    if(_vernon_runtime_core_links MATCHES "(^|;)Vernon(RHI|::RHI)(;|$)")
-        message(FATAL_ERROR "VernonRuntimeCore must not link VernonRHI")
-    endif()
-
-    add_executable(VernonRuntimeCoreProviderTests runtime/runtime_foreign_provider_test.cpp)
-    target_link_libraries(VernonRuntimeCoreProviderTests PRIVATE GTest::gtest_main Vernon::RuntimeCore)
-    add_dependencies(VernonRuntimeCoreProviderTests VernonRhiPublicCHeaderCheck)
-    vernon_discover_gtests(VernonRuntimeCoreProviderTests)
 
     add_executable(VernonRuntimeSupportTests runtime/fallible_value_test.cpp)
     target_link_libraries(VernonRuntimeSupportTests PRIVATE GTest::gtest_main Vernon::Runtime)
@@ -139,37 +136,15 @@ if(TARGET VernonRuntime)
     add_executable(VernonLifecycleControlTests runtime/lifecycle_control_test.cpp)
     target_link_libraries(VernonLifecycleControlTests PRIVATE GTest::gtest_main Vernon::Runtime)
     vernon_discover_gtests(VernonLifecycleControlTests)
-    add_executable(VernonRhiLifecycleCoreTests rhi/rhi_lifecycle_core_test.cpp)
-    target_include_directories(VernonRhiLifecycleCoreTests PRIVATE "${VERNON_REPOSITORY_ROOT}/source/include"
-                                                                   "${VERNON_REPOSITORY_ROOT}/source/lib")
-    target_link_libraries(VernonRhiLifecycleCoreTests PRIVATE GTest::gtest_main)
-    if(MSVC)
-        target_compile_options(VernonRhiLifecycleCoreTests PRIVATE /EHs-c-)
-    else()
-        target_compile_options(VernonRhiLifecycleCoreTests PRIVATE -fno-exceptions)
-    endif()
-    vernon_discover_gtests(VernonRhiLifecycleCoreTests)
-    add_executable(VernonRhiDeferredActionTests rhi/rhi_deferred_action_test.cpp)
-    target_include_directories(VernonRhiDeferredActionTests PRIVATE "${VERNON_REPOSITORY_ROOT}/source/include"
-                                                                    "${VERNON_REPOSITORY_ROOT}/source/lib")
-    target_link_libraries(VernonRhiDeferredActionTests PRIVATE GTest::gtest_main Vernon::RHI)
-    vernon_discover_gtests(VernonRhiDeferredActionTests)
-    vernon_stage_target_files(VernonRhiDeferredActionTests VernonRHI)
-    add_executable(VernonRhiStrictBoundaryTests rhi/rhi_strict_boundary_test.cpp)
-    target_include_directories(VernonRhiStrictBoundaryTests PRIVATE "${VERNON_REPOSITORY_ROOT}/source/include"
-                                                                    "${VERNON_REPOSITORY_ROOT}/source/lib")
-    target_link_libraries(VernonRhiStrictBoundaryTests PRIVATE GTest::gtest_main Vernon::RHI)
-    vernon_discover_gtests(VernonRhiStrictBoundaryTests)
-    vernon_stage_target_files(VernonRhiStrictBoundaryTests VernonRHI)
-    add_executable(VernonRhiCommandLifecycleTests rhi/rhi_command_lifecycle_test.cpp)
-    set_target_properties(VernonRhiCommandLifecycleTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY
-                                                                    "${CMAKE_BINARY_DIR}/source")
-    target_include_directories(VernonRhiCommandLifecycleTests PRIVATE "${VERNON_REPOSITORY_ROOT}/source/lib"
-                                                                      "${VERNON_TEST_ROOT}/support")
-    target_link_libraries(VernonRhiCommandLifecycleTests PRIVATE GTest::gtest_main Vernon::Runtime Vernon::RHI)
-    vernon_enable_glfw_context_owner_for_test(VernonRhiCommandLifecycleTests)
-    vernon_discover_gtests(VernonRhiCommandLifecycleTests)
-    vernon_stage_target_files(VernonRhiCommandLifecycleTests VernonRuntime VernonRHI)
+    add_executable(VernonImageRulesTests runtime/image_rules_test.cpp)
+    target_include_directories(VernonImageRulesTests PRIVATE "${VERNON_REPOSITORY_ROOT}/source/include"
+                                                             "${VERNON_REPOSITORY_ROOT}/source/lib")
+    target_link_libraries(VernonImageRulesTests PRIVATE GTest::gtest_main)
+    vernon_discover_gtests(VernonImageRulesTests)
+    add_executable(VernonStagingPoolTests runtime/staging_pool_test.cpp)
+    target_include_directories(VernonStagingPoolTests PRIVATE "${VERNON_REPOSITORY_ROOT}/source/lib")
+    target_link_libraries(VernonStagingPoolTests PRIVATE GTest::gtest_main)
+    vernon_discover_gtests(VernonStagingPoolTests)
     add_library(VernonRuntimeSupportNoExceptionsCheck OBJECT runtime/runtime_support_no_exceptions_compile.cpp)
     target_link_libraries(VernonRuntimeSupportNoExceptionsCheck PRIVATE Vernon::Runtime)
     if(MSVC)
@@ -181,13 +156,23 @@ if(TARGET VernonRuntime)
     add_dependencies(VernonLifecycleControlTests VernonRuntimeSupportNoExceptionsCheck)
 
     if(VERNON_ENABLE_CUDA_RUNTIME)
-        add_executable(VernonRuntimeRHIAdapterTests rhi/cuda_adapter_test.cpp)
-        target_include_directories(VernonRuntimeRHIAdapterTests PRIVATE "${VERNON_REPOSITORY_ROOT}/source/lib"
-                                                                        "${VERNON_TEST_ROOT}/support")
-        target_link_libraries(VernonRuntimeRHIAdapterTests PRIVATE GTest::gtest_main Vernon::RuntimeCore
-                                                                   Vernon::RuntimeRHIAdapter)
-        vernon_stage_target_files(VernonRuntimeRHIAdapterTests VernonRHI)
-        vernon_discover_gtests(VernonRuntimeRHIAdapterTests)
+        # The executable links the recorder from the path NVTX loads it from, so both share one copy of its state.
+        add_library(VernonNvtxCallRecorder SHARED support/nvtx_call_recorder.cpp)
+        target_compile_definitions(VernonNvtxCallRecorder PRIVATE VERNON_NVTX_CALL_RECORDER_BUILD=1)
+        target_link_libraries(VernonNvtxCallRecorder PRIVATE nvtx3::nvtx3-c)
+        add_executable(VernonCudaDebugLabelTests runtime/cuda_debug_label_test.cpp)
+        set_target_properties(VernonNvtxCallRecorder VernonCudaDebugLabelTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY
+                                                                                          "${CMAKE_BINARY_DIR}/source")
+        target_compile_definitions(VernonCudaDebugLabelTests PRIVATE VERNON_HAS_CUDA_RUNTIME=1)
+        target_include_directories(VernonCudaDebugLabelTests PRIVATE "${VERNON_REPOSITORY_ROOT}/source/lib"
+                                                                     "${VERNON_TEST_ROOT}/support")
+        target_link_libraries(VernonCudaDebugLabelTests PRIVATE GTest::gtest_main Vernon::RuntimeTesting
+                                                                VernonNvtxCallRecorder)
+        vernon_discover_gtests(
+            VernonCudaDebugLabelTests
+            PROPERTIES
+            ENVIRONMENT
+            "NVTX_INJECTION64_PATH=$<TARGET_FILE:VernonNvtxCallRecorder>")
     endif()
 
     add_library(vernon-cpu-aot-fixture SHARED fixtures/cpu_aot_fixture.c)
@@ -202,34 +187,38 @@ if(TARGET VernonRuntime)
     add_executable(
         VernonRuntimeTests
         runtime/compute_launch_planner_test.cpp
-        runtime/directx_command_state_test.cpp
+        runtime/device_counts_test.cpp
         runtime/dirty_range_set_test.cpp
-        runtime/execution_command_model_test.cpp
-        runtime/execution_graph_test.cpp
         runtime/graphics_invocation_planner_test.cpp
-        runtime/program_instance_test.cpp
+        runtime/hal_resources_test.cpp
+        runtime/hal_validation_test.cpp
         runtime/program_manifest_test.cpp
+        runtime/program_tensor_copy_test.cpp
         runtime/resolved_execution_plan_test.cpp
-        runtime/rhi_adapter_backend_storage_test.cpp
-        runtime/rhi_resource_lifetime_test.cpp
         runtime/runtime_architecture_type_test.cpp
         runtime/runtime_autodiff_test.cpp
         runtime/runtime_c_api_test.cpp
         runtime/runtime_common_api_test.cpp
         runtime/runtime_external_gl_test.cpp
+        runtime/schedule_test.cpp
         runtime/shape_layout_test.cpp
         runtime/stage_artifact_contract_test.cpp
         runtime/tensor_bridge_test.cpp
         runtime/vertex_attribute_capabilities_test.cpp)
     set_target_properties(VernonRuntimeTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/source")
     target_include_directories(
-        VernonRuntimeTests PRIVATE "${VERNON_REPOSITORY_ROOT}/source/lib" "${VERNON_TEST_ROOT}/support"
-                                   "${VERNON_TEST_BINARY_ROOT}/generated")
+        VernonRuntimeTests
+        PRIVATE "${VERNON_REPOSITORY_ROOT}/source/lib"
+                "${VERNON_TEST_ROOT}/support"
+                "${VERNON_TEST_BINARY_ROOT}/generated"
+                "${VERNON_REPOSITORY_ROOT}/python/vernon_dsl/hostlang/include")
     target_link_libraries(VernonRuntimeTests PRIVATE GTest::gtest_main Vernon::RuntimeTesting
                                                      nlohmann_json::nlohmann_json)
+    if(VERNON_ENABLE_DIRECTX12_RUNTIME)
+        target_compile_definitions(VernonRuntimeTests PRIVATE VERNON_HAS_DIRECTX12_RUNTIME=1)
+    endif()
     vernon_enable_glfw_context_owner_for_test(VernonRuntimeTests)
     add_dependencies(VernonRuntimeTests VernonRuntimeAutodiffAbiCHeaderCheck VernonRuntimePublicCHeaderCheck)
-    vernon_stage_target_files(VernonRuntimeTests VernonRHI)
     add_executable(VernonRuntimeCpuWorkgroupTests runtime/cpu_workgroup_dispatch_test.cpp)
     set_target_properties(VernonRuntimeCpuWorkgroupTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY
                                                                     "${CMAKE_BINARY_DIR}/source")
@@ -244,18 +233,10 @@ if(TARGET VernonRuntime)
             VernonCompilerRuntimeIntegrationTests
             PRIVATE "${VERNON_REPOSITORY_ROOT}/source/lib" "${VERNON_TEST_ROOT}/support"
                     "${VERNON_TEST_BINARY_ROOT}/generated")
-        target_link_libraries(
-            VernonCompilerRuntimeIntegrationTests
-            PRIVATE GTest::gtest_main
-                    Vernon::Runtime
-                    Vernon::RHI
-                    VernonDSLCompiler)
+        target_link_libraries(VernonCompilerRuntimeIntegrationTests PRIVATE GTest::gtest_main Vernon::RuntimeTesting
+                                                                            VernonDSLCompiler)
         vernon_enable_glfw_context_owner_for_test(VernonCompilerRuntimeIntegrationTests)
-        vernon_stage_target_files(
-            VernonCompilerRuntimeIntegrationTests
-            VernonRuntime
-            VernonRHI
-            VernonDSLCompiler)
+        vernon_stage_target_files(VernonCompilerRuntimeIntegrationTests VernonDSLCompiler)
         vernon_discover_gtests(VernonCompilerRuntimeIntegrationTests)
     endif()
     if(TARGET vernon-dsl-native AND Python_FOUND)
@@ -268,7 +249,6 @@ if(TARGET VernonRuntime)
         set(module_program_cpu_fixture_targets)
         set(synchronization_cpu_fixture_targets)
         set(language_contract_cpu_fixture_targets)
-        set(VERNON_TEST_FIXTURE_REGISTRATION_DECLARATIONS)
         set(enabled_fixture_targets)
         list(APPEND enabled_fixture_targets "cpu|VERNON_RUNTIME_CPU|compute,autodiff,synchronization")
         if(VERNON_ENABLE_CUDA_RUNTIME)
@@ -311,6 +291,23 @@ if(TARGET VernonRuntime)
         endif()
         include("${language_contract_fixture_specs_file}")
         set(cross_backend_fixture_specs ${VERNON_LANGUAGE_CONTRACT_FIXTURE_SPECS})
+        set(recorded_graphics_asset "${VERNON_TEST_ROOT}/fixtures/recorded_graphics_program_asset.py")
+        list(
+            APPEND
+            cross_backend_fixture_specs
+            "module_graphics|recorded_graphics_opaque_pass|${recorded_graphics_asset}:opaque_pass_asset|graphics"
+            "module_graphics|recorded_graphics_grouped_tint_pass|${recorded_graphics_asset}:grouped_tint_pass_asset|graphics"
+            "module_graphics|recorded_graphics_vertex_group_pass|${recorded_graphics_asset}:vertex_group_pass_asset|graphics"
+            "module_graphics|recorded_graphics_shared_group_pass|${recorded_graphics_asset}:shared_group_pass_asset|graphics"
+            "module_graphics|recorded_graphics_blended_surface|${recorded_graphics_asset}:blended_surface_asset|graphics"
+            "module_graphics|recorded_graphics_packed_tint_surface|${recorded_graphics_asset}:packed_tint_surface_asset|graphics"
+            "module_graphics|recorded_graphics_float_target_surface|${recorded_graphics_asset}:float_target_surface_asset|graphics"
+            "module_graphics|recorded_graphics_sampled_pass|${recorded_graphics_asset}:sampled_pass_asset|graphics"
+            "module_graphics|recorded_graphics_set_one_sampled_pass|${recorded_graphics_asset}:set_one_sampled_pass_asset|graphics"
+            "module_graphics|recorded_graphics_set_two_sampled_surface|${recorded_graphics_asset}:set_two_sampled_surface_asset|graphics"
+            "module_graphics|recorded_graphics_mirrored_vertices_pass|${recorded_graphics_asset}:mirrored_vertices_pass_asset|compute,graphics"
+            "module_graphics|recorded_graphics_scratch_writing_pass|${recorded_graphics_asset}:scratch_writing_pass_asset|compute,graphics"
+        )
         set(VERNON_TEST_FIXTURE_MANIFEST_ROWS)
         set(VERNON_TEST_FIXTURE_PAIRS)
         foreach(enabled_fixture_target IN LISTS enabled_fixture_targets)
@@ -408,26 +405,14 @@ if(TARGET VernonRuntime)
                             "${fixture_id}")
                 set(fixture_manifest_variable "${fixture_id}_${fixture_architecture}_manifest")
                 if(fixture_runtime STREQUAL "VERNON_RUNTIME_CPU")
-                    string(MAKE_C_IDENTIFIER "${fixture_id}_${fixture_architecture}" fixture_registration_suffix)
-                    set(fixture_registration "vernonRegisterFixture_${fixture_registration_suffix}")
                     set(fixture_target_variable "${fixture_id}_${fixture_architecture}_fixture_target")
                     vernon_add_cpu_program_fixture(
                         "${fixture_name}-${fixture_architecture}"
                         "${fixture_id}_${fixture_architecture}_fixture"
-                        "${fixture_id}_${fixture_architecture}_fixture.program.json"
                         "${fixture_asset}"
-                        "${fixture_registration}"
                         "${fixture_manifest_variable}"
                         "${fixture_target_variable}")
                     list(APPEND ${fixture_group}_cpu_fixture_targets "${${fixture_target_variable}}")
-                    string(TOUPPER "${fixture_group}" fixture_group_macro)
-                    string(MAKE_C_IDENTIFIER "${fixture_group_macro}" fixture_group_macro)
-                    string(
-                        APPEND
-                        VERNON_TEST_FIXTURE_REGISTRATION_DECLARATIONS
-                        "#if defined(VERNON_${fixture_group_macro}_CPU_FIXTURES_AVAILABLE)\nextern \"C\" VernonStatus ${fixture_registration}(void);\n#endif\n"
-                    )
-                    set(fixture_registration_expression "&${fixture_registration}")
                 else()
                     vernon_add_program_asset_test_bundle(
                         "${fixture_name}-${fixture_architecture}"
@@ -437,7 +422,6 @@ if(TARGET VernonRuntime)
                         "${fixture_manifest_variable}")
                     list(APPEND ${fixture_group}_fixture_targets
                          "vernon-${fixture_name}-${fixture_architecture}-test-bundle")
-                    set(fixture_registration_expression "nullptr")
                 endif()
                 string(FIND "${${fixture_manifest_variable}}" ")vernon\"" fixture_raw_string_terminator)
                 if(NOT
@@ -453,13 +437,13 @@ if(TARGET VernonRuntime)
                     string(
                         APPEND
                         VERNON_TEST_FIXTURE_MANIFEST_ROWS
-                        "#if defined(VERNON_${fixture_group_macro}_CPU_FIXTURES_AVAILABLE)\n        {\"${fixture_id}\", \"${fixture_architecture}\", ${fixture_runtime}, R\"vernon(${${fixture_manifest_variable}})vernon\", ${fixture_registration_expression}},\n#endif\n"
+                        "#if defined(VERNON_${fixture_group_macro}_CPU_FIXTURES_AVAILABLE)\n        {\"${fixture_id}\", \"${fixture_architecture}\", ${fixture_runtime}, R\"vernon(${${fixture_manifest_variable}})vernon\"},\n#endif\n"
                     )
                 else()
                     string(
                         APPEND
                         VERNON_TEST_FIXTURE_MANIFEST_ROWS
-                        "        {\"${fixture_id}\", \"${fixture_architecture}\", ${fixture_runtime}, R\"vernon(${${fixture_manifest_variable}})vernon\", ${fixture_registration_expression}},\n"
+                        "        {\"${fixture_id}\", \"${fixture_architecture}\", ${fixture_runtime}, R\"vernon(${${fixture_manifest_variable}})vernon\"},\n"
                     )
                 endif()
             endforeach()
@@ -473,153 +457,130 @@ if(TARGET VernonRuntime)
         vernon_add_cpu_program_fixture(
             cooked-autodiff
             autodiff_cooked_fixture
-            autodiff_cooked_fixture.program.json
             "${VERNON_TEST_ROOT}/fixtures/autodiff_cooked_aggregate_asset.py:asset"
-            vernonRegisterAutodiffFixture
             cooked_autodiff_manifest
             cooked_autodiff_fixture_target)
         vernon_add_cpu_program_fixture(
             typed-specialization
             typed_specialization_fixture
-            typed_specialization_fixture.program.json
             "${VERNON_TEST_ROOT}/fixtures/typed_specialization_program_asset.py:asset"
-            vernonRegisterTypedSpecializationFixture
             typed_specialization_manifest
             typed_specialization_fixture_target)
         vernon_add_cpu_program_fixture(
+            binding-group
+            params_fixture
+            "${VERNON_TEST_ROOT}/fixtures/params_program_asset.py:asset"
+            params_manifest
+            params_fixture_target)
+        vernon_add_cpu_program_fixture(
+            type-specialization
+            type_specialization_fixture
+            "${VERNON_TEST_ROOT}/fixtures/type_specialization_program_asset.py:asset"
+            type_specialization_manifest
+            type_specialization_fixture_target
+            DEPENDS
+            "${VERNON_TEST_ROOT}/fixtures/type_specialization_fixture_template.py"
+            "${VERNON_TEST_ROOT}/fixtures/type_specialization_fixture_materials.py")
+        vernon_add_cpu_program_fixture(
             native-autodiff-f16
             autodiff_native_f16_fixture
-            autodiff_native_f16_fixture.program.json
             "${VERNON_TEST_ROOT}/fixtures/autodiff_native_f16_asset.py:asset"
-            vernonRegisterNativeAutodiffF16Fixture
             native_autodiff_f16_manifest
             native_autodiff_f16_fixture_target)
         vernon_add_cpu_program_fixture(
             native-autodiff-numeric-cpu
             autodiff_native_numeric_cpu_fixture
-            autodiff_native_numeric_cpu_fixture.program.json
             "${VERNON_TEST_ROOT}/fixtures/autodiff_native_numeric_asset.py:asset"
-            vernonRegisterNativeAutodiffNumericCpuFixture
             native_autodiff_numeric_cpu_manifest
             native_autodiff_numeric_cpu_fixture_target)
         vernon_add_cpu_program_fixture(
             structured-scalar-autodiff
             autodiff_structured_scalar_fixture
-            autodiff_structured_scalar_fixture.program.json
             "${VERNON_TEST_ROOT}/fixtures/autodiff_structured_scalar_asset.py:asset"
-            vernonRegisterStructuredScalarAutodiffFixture
             structured_scalar_autodiff_manifest
             structured_scalar_autodiff_fixture_target)
         vernon_add_cpu_program_fixture(
             structured-scalar-balanced-autodiff
             autodiff_structured_scalar_balanced_fixture
-            autodiff_structured_scalar_balanced_fixture.program.json
             "${VERNON_TEST_ROOT}/fixtures/autodiff_structured_scalar_asset.py:balanced_asset"
-            vernonRegisterStructuredScalarBalancedAutodiffFixture
             structured_scalar_balanced_autodiff_manifest
             structured_scalar_balanced_autodiff_fixture_target)
         vernon_add_cpu_program_fixture(
             structured-dynamic-autodiff
             autodiff_structured_dynamic_fixture
-            autodiff_structured_dynamic_fixture.program.json
             "${VERNON_TEST_ROOT}/fixtures/autodiff_structured_scalar_asset.py:dynamic_asset"
-            vernonRegisterStructuredDynamicAutodiffFixture
             structured_dynamic_autodiff_manifest
             structured_dynamic_autodiff_fixture_target)
         vernon_add_cpu_program_fixture(
             structured-f64-autodiff
             autodiff_structured_f64_fixture
-            autodiff_structured_f64_fixture.program.json
             "${VERNON_TEST_ROOT}/fixtures/autodiff_structured_scalar_asset.py:double_asset"
-            vernonRegisterStructuredF64AutodiffFixture
             structured_f64_autodiff_manifest
             structured_f64_autodiff_fixture_target)
         vernon_add_cpu_program_fixture(
             structured-aggregate-autodiff
             autodiff_structured_aggregate_fixture
-            autodiff_structured_aggregate_fixture.program.json
             "${VERNON_TEST_ROOT}/fixtures/autodiff_structured_aggregate_asset.py:asset"
-            vernonRegisterStructuredAggregateAutodiffFixture
             structured_aggregate_autodiff_manifest
             structured_aggregate_autodiff_fixture_target)
         vernon_add_cpu_program_fixture(
             structured-storage-autodiff
             autodiff_structured_storage_fixture
-            autodiff_structured_storage_fixture.program.json
             "${VERNON_TEST_ROOT}/fixtures/autodiff_structured_storage_asset.py:asset"
-            vernonRegisterStructuredStorageAutodiffFixture
             structured_storage_autodiff_manifest
             structured_storage_autodiff_fixture_target)
         vernon_add_cpu_program_fixture(
             structured-storage-aggregate-autodiff
             autodiff_structured_storage_aggregate_fixture
-            autodiff_structured_storage_aggregate_fixture.program.json
             "${VERNON_TEST_ROOT}/fixtures/autodiff_structured_storage_asset.py:aggregate_asset"
-            vernonRegisterStructuredStorageAggregateAutodiffFixture
             structured_storage_aggregate_autodiff_manifest
             structured_storage_aggregate_autodiff_fixture_target)
         vernon_add_cpu_program_fixture(
             structured-storage-workgroup-autodiff
             autodiff_structured_storage_workgroup_fixture
-            autodiff_structured_storage_workgroup_fixture.program.json
             "${VERNON_TEST_ROOT}/fixtures/autodiff_workgroup_storage_asset.py:asset"
-            vernonRegisterStructuredStorageWorkgroupAutodiffFixture
             structured_storage_workgroup_autodiff_manifest
             structured_storage_workgroup_autodiff_fixture_target)
         vernon_add_cpu_program_fixture(
             dynamic-parity-signed-stride
             autodiff_dynamic_parity_signed_stride_fixture
-            autodiff_dynamic_parity_signed_stride_fixture.program.json
             "${VERNON_TEST_ROOT}/fixtures/autodiff_dynamic_parity_asset.py:signed_stride_asset"
-            vernonRegisterDynamicParitySignedStrideFixture
             dynamic_parity_signed_stride_manifest
             dynamic_parity_signed_stride_fixture_target)
         vernon_add_cpu_program_fixture(
             dynamic-parity-field-path
             autodiff_dynamic_parity_field_path_fixture
-            autodiff_dynamic_parity_field_path_fixture.program.json
             "${VERNON_TEST_ROOT}/fixtures/autodiff_dynamic_parity_asset.py:field_path_asset"
-            vernonRegisterDynamicParityFieldPathFixture
             dynamic_parity_field_path_manifest
             dynamic_parity_field_path_fixture_target)
         vernon_add_cpu_program_fixture(
             dynamic-parity-strided-scatter
             autodiff_dynamic_parity_strided_scatter_fixture
-            autodiff_dynamic_parity_strided_scatter_fixture.program.json
             "${VERNON_TEST_ROOT}/fixtures/autodiff_dynamic_parity_asset.py:strided_scatter_asset"
-            vernonRegisterDynamicParityStridedScatterFixture
             dynamic_parity_strided_scatter_manifest
             dynamic_parity_strided_scatter_fixture_target)
         vernon_add_cpu_program_fixture(
             dynamic-parity-gather
             autodiff_dynamic_parity_gather_fixture
-            autodiff_dynamic_parity_gather_fixture.program.json
             "${VERNON_TEST_ROOT}/fixtures/autodiff_dynamic_parity_asset.py:gather_asset"
-            vernonRegisterDynamicParityGatherFixture
             dynamic_parity_gather_manifest
             dynamic_parity_gather_fixture_target)
         vernon_add_cpu_program_fixture(
             dynamic-parity-multi-output
             autodiff_dynamic_parity_multi_output_fixture
-            autodiff_dynamic_parity_multi_output_fixture.program.json
             "${VERNON_TEST_ROOT}/fixtures/autodiff_dynamic_parity_asset.py:multi_output_asset"
-            vernonRegisterDynamicParityMultiOutputFixture
             dynamic_parity_multi_output_manifest
             dynamic_parity_multi_output_fixture_target)
         vernon_add_cpu_program_fixture(
             dynamic-parity-partially-dynamic
             autodiff_dynamic_parity_partially_dynamic_fixture
-            autodiff_dynamic_parity_partially_dynamic_fixture.program.json
             "${VERNON_TEST_ROOT}/fixtures/autodiff_dynamic_parity_asset.py:partially_dynamic_asset"
-            vernonRegisterDynamicParityPartiallyDynamicFixture
             dynamic_parity_partially_dynamic_manifest
             dynamic_parity_partially_dynamic_fixture_target)
         vernon_add_cpu_program_fixture(
             dynamic-parity-mixed-alias
             autodiff_dynamic_parity_mixed_alias_fixture
-            autodiff_dynamic_parity_mixed_alias_fixture.program.json
             "${VERNON_TEST_ROOT}/fixtures/autodiff_dynamic_parity_asset.py:mixed_alias_asset"
-            vernonRegisterDynamicParityMixedAliasFixture
             dynamic_parity_mixed_alias_manifest
             dynamic_parity_mixed_alias_fixture_target)
         add_executable(VernonModuleProgramRuntimeTests runtime/runtime_module_program_c_api_test.cpp)
@@ -633,7 +594,9 @@ if(TARGET VernonRuntime)
                     Vernon::RuntimeTesting
                     nlohmann_json::nlohmann_json
                     ${module_program_cpu_fixture_targets}
-                    ${typed_specialization_fixture_target})
+                    ${typed_specialization_fixture_target}
+                    ${params_fixture_target}
+                    ${type_specialization_fixture_target})
         target_include_directories(
             VernonModuleProgramRuntimeTests
             PRIVATE "${VERNON_REPOSITORY_ROOT}/source/lib" "${VERNON_TEST_ROOT}/support"
@@ -642,7 +605,9 @@ if(TARGET VernonRuntime)
             VernonModuleProgramRuntimeTests
             PRIVATE VERNON_MODULE_PROGRAM_MANIFEST="${module_program_cpu_manifest}"
                     VERNON_MODULE_PROGRAM_CPU_FIXTURES_AVAILABLE=1
-                    VERNON_TYPED_SPECIALIZATION_MANIFEST="${typed_specialization_manifest}")
+                    VERNON_TYPED_SPECIALIZATION_MANIFEST="${typed_specialization_manifest}"
+                    VERNON_PARAMS_MANIFEST="${params_manifest}"
+                    VERNON_TYPE_SPECIALIZATION_MANIFEST="${type_specialization_manifest}")
         set_target_properties(VernonModuleProgramRuntimeTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY
                                                                          "${CMAKE_BINARY_DIR}/source")
         vernon_discover_gtests(VernonModuleProgramRuntimeTests)
@@ -652,42 +617,38 @@ if(TARGET VernonRuntime)
             target_include_directories(
                 VernonGpuAutodiffTests PRIVATE "${VERNON_REPOSITORY_ROOT}/source/lib" "${VERNON_TEST_ROOT}/support"
                                                "${VERNON_TEST_BINARY_ROOT}/generated")
-            target_link_libraries(VernonGpuAutodiffTests PRIVATE GTest::gtest_main Vernon::RuntimeTesting Vernon::RHI)
+            target_link_libraries(VernonGpuAutodiffTests PRIVATE GTest::gtest_main Vernon::RuntimeTesting)
             vernon_enable_glfw_context_owner_for_test(VernonGpuAutodiffTests)
             add_dependencies(VernonGpuAutodiffTests ${gpu_autodiff_fixture_targets})
             set_target_properties(VernonGpuAutodiffTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY
                                                                     "${CMAKE_BINARY_DIR}/source")
-            vernon_stage_target_files(VernonGpuAutodiffTests VernonRHI)
             vernon_discover_gtests(VernonGpuAutodiffTests)
         endif()
+        add_executable(VernonModuleProgramScheduleTests runtime/runtime_module_program_schedule_test.cpp)
+        target_link_libraries(
+            VernonModuleProgramScheduleTests
+            PRIVATE GTest::gtest_main
+                    Vernon::RuntimeTesting
+                    nlohmann_json::nlohmann_json
+                    ${module_program_cpu_fixture_targets})
+        vernon_enable_glfw_context_owner_for_test(VernonModuleProgramScheduleTests)
+        target_include_directories(
+            VernonModuleProgramScheduleTests
+            PRIVATE "${VERNON_REPOSITORY_ROOT}/source/lib" "${VERNON_TEST_ROOT}/support"
+                    "${VERNON_TEST_BINARY_ROOT}/generated")
+        target_compile_definitions(VernonModuleProgramScheduleTests
+                                   PRIVATE VERNON_MODULE_PROGRAM_CPU_FIXTURES_AVAILABLE=1)
         if(module_program_fixture_targets)
-            add_executable(VernonModuleProgramGpuRuntimeTests runtime/runtime_module_program_gpu_c_api_test.cpp)
-            target_link_libraries(
-                VernonModuleProgramGpuRuntimeTests
-                PRIVATE GTest::gtest_main
-                        Vernon::RuntimeTesting
-                        Vernon::RHI
-                        nlohmann_json::nlohmann_json)
-            vernon_enable_glfw_context_owner_for_test(VernonModuleProgramGpuRuntimeTests)
-            target_include_directories(
-                VernonModuleProgramGpuRuntimeTests
-                PRIVATE "${VERNON_REPOSITORY_ROOT}/source/lib" "${VERNON_TEST_ROOT}/support"
-                        "${VERNON_TEST_BINARY_ROOT}/generated")
-            add_dependencies(VernonModuleProgramGpuRuntimeTests ${module_program_fixture_targets})
-            set_target_properties(VernonModuleProgramGpuRuntimeTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY
-                                                                                "${CMAKE_BINARY_DIR}/source")
-            vernon_stage_target_files(VernonModuleProgramGpuRuntimeTests VernonRHI)
-            vernon_discover_gtests(VernonModuleProgramGpuRuntimeTests)
+            add_dependencies(VernonModuleProgramScheduleTests ${module_program_fixture_targets})
         endif()
+        set_target_properties(VernonModuleProgramScheduleTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY
+                                                                          "${CMAKE_BINARY_DIR}/source")
+        vernon_discover_gtests(VernonModuleProgramScheduleTests)
         if(module_graphics_fixture_targets)
             add_executable(VernonModuleGraphicsProgramRuntimeTests
-                           runtime/runtime_module_graphics_program_c_api_test.cpp)
-            target_link_libraries(
-                VernonModuleGraphicsProgramRuntimeTests
-                PRIVATE GTest::gtest_main
-                        Vernon::Runtime
-                        Vernon::RHI
-                        nlohmann_json::nlohmann_json)
+                           runtime/runtime_module_graphics_program_c_api_test.cpp runtime/schedule_graphics_test.cpp)
+            target_link_libraries(VernonModuleGraphicsProgramRuntimeTests
+                                  PRIVATE GTest::gtest_main Vernon::RuntimeTesting nlohmann_json::nlohmann_json)
             vernon_enable_glfw_context_owner_for_test(VernonModuleGraphicsProgramRuntimeTests)
             target_include_directories(
                 VernonModuleGraphicsProgramRuntimeTests
@@ -696,7 +657,6 @@ if(TARGET VernonRuntime)
             add_dependencies(VernonModuleGraphicsProgramRuntimeTests ${module_graphics_fixture_targets})
             set_target_properties(VernonModuleGraphicsProgramRuntimeTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY
                                                                                      "${CMAKE_BINARY_DIR}/source")
-            vernon_stage_target_files(VernonModuleGraphicsProgramRuntimeTests VernonRuntime VernonRHI)
             vernon_discover_gtests(VernonModuleGraphicsProgramRuntimeTests)
         endif()
         if(language_contract_fixture_targets OR language_contract_cpu_fixture_targets)
@@ -705,7 +665,6 @@ if(TARGET VernonRuntime)
                 VernonLanguageContractAcceptanceTests
                 PRIVATE GTest::gtest_main
                         Vernon::Runtime
-                        Vernon::RHI
                         nlohmann_json::nlohmann_json
                         ${language_contract_cpu_fixture_targets})
             vernon_enable_glfw_context_owner_for_test(VernonLanguageContractAcceptanceTests)
@@ -715,10 +674,13 @@ if(TARGET VernonRuntime)
                         "${VERNON_TEST_BINARY_ROOT}/generated")
             target_compile_definitions(VernonLanguageContractAcceptanceTests
                                        PRIVATE VERNON_LANGUAGE_CONTRACT_CPU_FIXTURES_AVAILABLE=1)
+            if(WIN32)
+                target_link_libraries(VernonLanguageContractAcceptanceTests PRIVATE dxgi d3d12)
+            endif()
             add_dependencies(VernonLanguageContractAcceptanceTests ${language_contract_fixture_targets})
             set_target_properties(VernonLanguageContractAcceptanceTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY
                                                                                    "${CMAKE_BINARY_DIR}/source")
-            vernon_stage_target_files(VernonLanguageContractAcceptanceTests VernonRuntime VernonRHI)
+            vernon_stage_target_files(VernonLanguageContractAcceptanceTests VernonRuntime)
             vernon_discover_gtests(VernonLanguageContractAcceptanceTests)
         endif()
 
@@ -732,8 +694,8 @@ if(TARGET VernonRuntime)
                     ${structured_scalar_balanced_autodiff_fixture_target}
                     ${structured_dynamic_autodiff_fixture_target}
                     ${structured_f64_autodiff_fixture_target})
-        target_include_directories(VernonStructuredScalarAutodiffTests PRIVATE "${VERNON_REPOSITORY_ROOT}/source/lib"
-                                                                               "${VERNON_TEST_ROOT}/support")
+        target_include_directories(VernonStructuredScalarAutodiffTests PRIVATE "${VERNON_TEST_ROOT}/support"
+                                                                               "${VERNON_TEST_BINARY_ROOT}/generated")
         target_compile_definitions(
             VernonStructuredScalarAutodiffTests
             PRIVATE
@@ -741,17 +703,16 @@ if(TARGET VernonRuntime)
                 VERNON_STRUCTURED_SCALAR_BALANCED_AUTODIFF_MANIFEST="${structured_scalar_balanced_autodiff_manifest}"
                 VERNON_STRUCTURED_DYNAMIC_AUTODIFF_MANIFEST="${structured_dynamic_autodiff_manifest}"
                 VERNON_STRUCTURED_F64_AUTODIFF_MANIFEST="${structured_f64_autodiff_manifest}")
-        if(VERNON_HOST_TAPE_INSTRUMENTATION)
-            target_compile_definitions(VernonStructuredScalarAutodiffTests PRIVATE VERNON_HOST_TAPE_INSTRUMENTATION=1)
-        endif()
         set_target_properties(VernonStructuredScalarAutodiffTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY
                                                                              "${CMAKE_BINARY_DIR}/source")
         vernon_discover_gtests(VernonStructuredScalarAutodiffTests)
 
         add_executable(VernonStructuredAggregateAutodiffTests runtime/runtime_structured_aggregate_autodiff_test.cpp)
-        target_link_libraries(VernonStructuredAggregateAutodiffTests
-                              PRIVATE GTest::gtest_main Vernon::Runtime ${structured_aggregate_autodiff_fixture_target})
-        target_include_directories(VernonStructuredAggregateAutodiffTests PRIVATE "${VERNON_TEST_ROOT}/support")
+        target_link_libraries(
+            VernonStructuredAggregateAutodiffTests PRIVATE GTest::gtest_main Vernon::RuntimeTesting
+                                                           ${structured_aggregate_autodiff_fixture_target})
+        target_include_directories(VernonStructuredAggregateAutodiffTests
+                                   PRIVATE "${VERNON_TEST_ROOT}/support" "${VERNON_TEST_BINARY_ROOT}/generated")
         target_compile_definitions(
             VernonStructuredAggregateAutodiffTests
             PRIVATE VERNON_STRUCTURED_AGGREGATE_AUTODIFF_MANIFEST="${structured_aggregate_autodiff_manifest}")
@@ -767,11 +728,8 @@ if(TARGET VernonRuntime)
         target_compile_definitions(
             VernonStructuredStorageAutodiffTests
             PRIVATE VERNON_STRUCTURED_STORAGE_AUTODIFF_MANIFEST="${structured_storage_autodiff_manifest}")
-        if(VERNON_HOST_TAPE_INSTRUMENTATION)
-            target_compile_definitions(VernonStructuredStorageAutodiffTests PRIVATE VERNON_HOST_TAPE_INSTRUMENTATION=1)
-        endif()
-        target_include_directories(VernonStructuredStorageAutodiffTests PRIVATE "${VERNON_REPOSITORY_ROOT}/source/lib"
-                                                                                "${VERNON_TEST_ROOT}/support")
+        target_include_directories(VernonStructuredStorageAutodiffTests PRIVATE "${VERNON_TEST_ROOT}/support"
+                                                                                "${VERNON_TEST_BINARY_ROOT}/generated")
         set_target_properties(VernonStructuredStorageAutodiffTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY
                                                                               "${CMAKE_BINARY_DIR}/source")
         vernon_discover_gtests(VernonStructuredStorageAutodiffTests)
@@ -785,71 +743,43 @@ if(TARGET VernonRuntime)
             PRIVATE
                 VERNON_STRUCTURED_STORAGE_WORKGROUP_AUTODIFF_MANIFEST="${structured_storage_workgroup_autodiff_manifest}"
         )
-        target_include_directories(VernonRuntimeWorkgroupAutodiffTests PRIVATE "${VERNON_REPOSITORY_ROOT}/source/lib"
-                                                                               "${VERNON_TEST_ROOT}/support")
+        target_include_directories(VernonRuntimeWorkgroupAutodiffTests PRIVATE "${VERNON_TEST_ROOT}/support"
+                                                                               "${VERNON_TEST_BINARY_ROOT}/generated")
         set_target_properties(VernonRuntimeWorkgroupAutodiffTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY
                                                                              "${CMAKE_BINARY_DIR}/source")
         vernon_discover_gtests(VernonRuntimeWorkgroupAutodiffTests)
 
+        vernon_add_python_program_fixture(VernonCookedAutodiffPythonFixture vernon_cooked_autodiff_fixture
+                                          ${cooked_autodiff_fixture_target})
+        vernon_add_python_program_fixture(VernonNativeAutodiffF16PythonFixture vernon_native_autodiff_f16_fixture
+                                          ${native_autodiff_f16_fixture_target})
+        vernon_add_python_program_fixture(VernonTypedSpecializationPythonFixture vernon_typed_specialization_fixture
+                                          ${typed_specialization_fixture_target})
         vernon_add_python_program_fixture(
-            VernonCookedAutodiffPythonFixture
-            vernon_cooked_autodiff_fixture
-            vernonRegisterAutodiffFixture
-            ${cooked_autodiff_fixture_target})
-        vernon_add_python_program_fixture(
-            VernonNativeAutodiffF16PythonFixture
-            vernon_native_autodiff_f16_fixture
-            vernonRegisterNativeAutodiffF16Fixture
-            ${native_autodiff_f16_fixture_target})
-        vernon_add_python_program_fixture(
-            VernonTypedSpecializationPythonFixture
-            vernon_typed_specialization_fixture
-            vernonRegisterTypedSpecializationFixture
-            ${typed_specialization_fixture_target})
-        vernon_add_python_program_fixture(
-            VernonNativeAutodiffNumericCpuPythonFixture
-            vernon_native_autodiff_numeric_cpu_fixture
-            vernonRegisterNativeAutodiffNumericCpuFixture
+            VernonNativeAutodiffNumericCpuPythonFixture vernon_native_autodiff_numeric_cpu_fixture
             ${native_autodiff_numeric_cpu_fixture_target})
         vernon_add_python_program_fixture(
-            VernonStructuredStorageAggregateAutodiffPythonFixture
-            vernon_structured_storage_aggregate_autodiff_fixture
-            vernonRegisterStructuredStorageAggregateAutodiffFixture
+            VernonStructuredStorageAggregateAutodiffPythonFixture vernon_structured_storage_aggregate_autodiff_fixture
             ${structured_storage_aggregate_autodiff_fixture_target})
         vernon_add_python_program_fixture(
-            VernonDynamicParitySignedStridePythonFixture
-            vernon_dynamic_parity_signed_stride_fixture
-            vernonRegisterDynamicParitySignedStrideFixture
+            VernonDynamicParitySignedStridePythonFixture vernon_dynamic_parity_signed_stride_fixture
             ${dynamic_parity_signed_stride_fixture_target})
         vernon_add_python_program_fixture(
-            VernonDynamicParityFieldPathPythonFixture
-            vernon_dynamic_parity_field_path_fixture
-            vernonRegisterDynamicParityFieldPathFixture
+            VernonDynamicParityFieldPathPythonFixture vernon_dynamic_parity_field_path_fixture
             ${dynamic_parity_field_path_fixture_target})
         vernon_add_python_program_fixture(
-            VernonDynamicParityStridedScatterPythonFixture
-            vernon_dynamic_parity_strided_scatter_fixture
-            vernonRegisterDynamicParityStridedScatterFixture
+            VernonDynamicParityStridedScatterPythonFixture vernon_dynamic_parity_strided_scatter_fixture
             ${dynamic_parity_strided_scatter_fixture_target})
+        vernon_add_python_program_fixture(VernonDynamicParityGatherPythonFixture vernon_dynamic_parity_gather_fixture
+                                          ${dynamic_parity_gather_fixture_target})
         vernon_add_python_program_fixture(
-            VernonDynamicParityGatherPythonFixture
-            vernon_dynamic_parity_gather_fixture
-            vernonRegisterDynamicParityGatherFixture
-            ${dynamic_parity_gather_fixture_target})
-        vernon_add_python_program_fixture(
-            VernonDynamicParityMultiOutputPythonFixture
-            vernon_dynamic_parity_multi_output_fixture
-            vernonRegisterDynamicParityMultiOutputFixture
+            VernonDynamicParityMultiOutputPythonFixture vernon_dynamic_parity_multi_output_fixture
             ${dynamic_parity_multi_output_fixture_target})
         vernon_add_python_program_fixture(
-            VernonDynamicParityPartiallyDynamicPythonFixture
-            vernon_dynamic_parity_partially_dynamic_fixture
-            vernonRegisterDynamicParityPartiallyDynamicFixture
+            VernonDynamicParityPartiallyDynamicPythonFixture vernon_dynamic_parity_partially_dynamic_fixture
             ${dynamic_parity_partially_dynamic_fixture_target})
         vernon_add_python_program_fixture(
-            VernonDynamicParityMixedAliasPythonFixture
-            vernon_dynamic_parity_mixed_alias_fixture
-            vernonRegisterDynamicParityMixedAliasFixture
+            VernonDynamicParityMixedAliasPythonFixture vernon_dynamic_parity_mixed_alias_fixture
             ${dynamic_parity_mixed_alias_fixture_target})
         add_test(
             NAME VernonPythonCookedAutodiffTest
@@ -900,129 +830,6 @@ if(TARGET VernonRuntime)
                 "${VERNON_TEST_ROOT}/fixtures")
     endif()
 
-    if(VERNON_ENABLE_VULKAN_RUNTIME AND TARGET VernonDSLCompiler)
-        target_sources(VernonRuntimeTests PRIVATE runtime/runtime_vulkan_test.cpp)
-        target_link_libraries(VernonRuntimeTests PRIVATE VernonDSLCompiler)
-    endif()
-
-    if(VERNON_ENABLE_VULKAN_RUNTIME)
-        target_sources(VernonRuntimeTests PRIVATE rhi/vulkan_native_interop_test.cpp)
-        target_link_libraries(VernonRuntimeTests PRIVATE Vernon::RHI Vulkan::Headers)
-    endif()
-
-    if(VERNON_ENABLE_METAL_RUNTIME)
-        target_sources(VernonRuntimeTests PRIVATE runtime/runtime_metal_test.cpp)
-        set_source_files_properties(runtime/runtime_metal_test.cpp PROPERTIES LANGUAGE OBJCXX)
-        if(TARGET vernon-dsl-native AND Python_FOUND)
-            vernon_add_program_asset_test_bundle(
-                metal-compute-pipeline
-                metal
-                "${VERNON_REPOSITORY_ROOT}/python/tests/program_asset_fixture.py:scale_asset"
-                metal_compute_program_bundle
-                metal_compute_program_test_manifest)
-            vernon_add_program_asset_test_bundle(
-                metal-graphics-pipeline
-                metal
-                "${VERNON_REPOSITORY_ROOT}/python/tests/program_asset_fixture.py:sampled_asset"
-                metal_graphics_program_bundle
-                metal_graphics_program_test_manifest)
-            vernon_add_program_asset_test_bundle(
-                metal-resolution-pipeline
-                metal
-                "${VERNON_REPOSITORY_ROOT}/python/tests/program_asset_fixture.py:resolution_asset"
-                metal_resolution_program_bundle
-                metal_resolution_program_test_manifest)
-            target_compile_definitions(
-                VernonRuntimeTests
-                PRIVATE VERNON_METAL_COMPUTE_PROGRAM_BUNDLE="${metal_compute_program_test_manifest}"
-                        VERNON_METAL_GRAPHICS_PROGRAM_BUNDLE="${metal_graphics_program_test_manifest}"
-                        VERNON_METAL_RESOLUTION_PROGRAM_BUNDLE="${metal_resolution_program_test_manifest}")
-            add_dependencies(
-                VernonRuntimeTests
-                vernon-metal-compute-pipeline-test-bundle
-                vernon-metal-graphics-pipeline-test-bundle
-                vernon-metal-resolution-pipeline-test-bundle)
-            add_test(
-                NAME vernon-metal-mandelbulb-showcase
-                COMMAND
-                    ${Python_EXECUTABLE} "${VERNON_REPOSITORY_ROOT}/examples/mandelbulb_showcase.py" --architecture
-                    metal --headless --preset smoke --output "${VERNON_TEST_BINARY_ROOT}/metal_mandelbulb_showcase.png")
-            add_test(NAME vernon-metal-fractal-example
-                     COMMAND ${Python_EXECUTABLE} "${VERNON_REPOSITORY_ROOT}/examples/fractal.py" --architecture metal
-                             --headless --frames 1)
-            add_test(
-                NAME vernon-metal-pbr-example
-                COMMAND ${Python_EXECUTABLE} "${VERNON_REPOSITORY_ROOT}/examples/pbr.py" --architecture metal
-                        --headless --frames 1 --size 128 --output "${VERNON_TEST_BINARY_ROOT}/metal_pbr_example.png")
-            add_test(
-                NAME vernon-metal-complete-pipeline-example
-                COMMAND
-                    ${Python_EXECUTABLE} "${VERNON_REPOSITORY_ROOT}/examples/complete_pipeline.py" --architecture metal
-                    --headless --frames 1 --size 64 --instances 2 --output
-                    "${VERNON_TEST_BINARY_ROOT}/metal_complete_pipeline_example.png")
-            add_test(
-                NAME vernon-metal-dynamic-ocean-example
-                COMMAND
-                    ${Python_EXECUTABLE} "${VERNON_REPOSITORY_ROOT}/examples/dynamic_ocean.py" --arch metal --headless
-                    --frames 1 --size 64 --grid 16 --output "${VERNON_TEST_BINARY_ROOT}/metal_dynamic_ocean.png")
-            add_test(
-                NAME vernon-metal-dynamic-terrain-erosion-example
-                COMMAND
-                    ${Python_EXECUTABLE} "${VERNON_REPOSITORY_ROOT}/examples/dynamic_terrain_erosion.py" --arch metal
-                    --headless --frames 1 --size 64 --grid 16 --output
-                    "${VERNON_TEST_BINARY_ROOT}/metal_dynamic_terrain_erosion.png")
-            set_tests_properties(
-                vernon-metal-mandelbulb-showcase
-                vernon-metal-fractal-example
-                vernon-metal-pbr-example
-                vernon-metal-complete-pipeline-example
-                vernon-metal-dynamic-ocean-example
-                vernon-metal-dynamic-terrain-erosion-example
-                PROPERTIES ENVIRONMENT
-                           "PYTHONPATH=${VERNON_REPOSITORY_ROOT}/python"
-                           SKIP_REGULAR_EXPRESSION
-                           "Metal argument-buffer encoding is unavailable on this device")
-        endif()
-    endif()
-
-    if(VERNON_ENABLE_DIRECTX12_RUNTIME)
-        target_sources(VernonRuntimeTests PRIVATE runtime/runtime_directx12_test.cpp
-                                                  rhi/directx12_native_interop_test.cpp)
-        target_link_libraries(VernonRuntimeTests PRIVATE Vernon::RHI d3d12 dxgi)
-        if(TARGET vernon-dsl-native AND Python_FOUND)
-            vernon_add_program_asset_test_bundle(
-                directx-pipeline
-                directx
-                "${VERNON_REPOSITORY_ROOT}/python/tests/program_asset_fixture.py:sampled_depth_asset"
-                directx_program_bundle
-                directx_program_test_manifest)
-            vernon_add_program_asset_test_bundle(
-                directx-compute-pipeline
-                directx
-                "${VERNON_REPOSITORY_ROOT}/python/tests/program_asset_fixture.py:scale_asset"
-                directx_compute_program_bundle
-                directx_compute_program_test_manifest)
-            vernon_add_program_asset_test_bundle(
-                directx-resolution-pipeline
-                directx
-                "${VERNON_REPOSITORY_ROOT}/python/tests/program_asset_fixture.py:resolution_asset"
-                directx_resolution_program_bundle
-                directx_resolution_program_test_manifest)
-            target_sources(VernonRuntimeTests PRIVATE runtime/runtime_directx12_pipeline_test.cpp)
-            target_compile_definitions(
-                VernonRuntimeTests
-                PRIVATE VERNON_DIRECTX_PROGRAM_BUNDLE="${directx_program_test_manifest}"
-                        VERNON_DIRECTX_COMPUTE_PROGRAM_BUNDLE="${directx_compute_program_test_manifest}"
-                        VERNON_DIRECTX_RESOLUTION_PROGRAM_BUNDLE="${directx_resolution_program_test_manifest}")
-            target_link_libraries(VernonRuntimeTests PRIVATE VernonDSLCompiler)
-            add_dependencies(
-                VernonRuntimeTests
-                vernon-directx-pipeline-test-bundle
-                vernon-directx-compute-pipeline-test-bundle
-                vernon-directx-resolution-pipeline-test-bundle)
-        endif()
-    endif()
-
     if(VERNON_ENABLE_VULKAN_RUNTIME
        AND TARGET vernon-dsl-native
        AND Python_FOUND)
@@ -1050,6 +857,12 @@ if(TARGET VernonRuntime)
             "${VERNON_TEST_ROOT}/fixtures/language_contract_texture_asset.py:multiset_asset"
             vulkan_multiset_texture_bundle
             vulkan_multiset_texture_test_manifest)
+        vernon_add_program_asset_test_bundle(
+            vulkan-spilled-uniform
+            vulkan
+            "${VERNON_REPOSITORY_ROOT}/python/tests/program_asset_fixture.py:spilled_uniform_color_asset"
+            vulkan_spilled_uniform_bundle
+            vulkan_spilled_uniform_test_manifest)
         target_sources(VernonRuntimeTests PRIVATE runtime/runtime_vulkan_pipeline_test.cpp
                                                   runtime/runtime_vulkan_cube_map_test.cpp)
         target_compile_definitions(
@@ -1057,13 +870,15 @@ if(TARGET VernonRuntime)
             PRIVATE VERNON_VULKAN_PROGRAM_BUNDLE="${vulkan_program_test_manifest}"
                     VERNON_VULKAN_CUBE_MAP_BUNDLE="${vulkan_cube_map_test_manifest}"
                     VERNON_VULKAN_COMPUTE_PROGRAM_BUNDLE="${vulkan_compute_program_test_manifest}"
-                    VERNON_VULKAN_MULTISET_TEXTURE_BUNDLE="${vulkan_multiset_texture_test_manifest}")
+                    VERNON_VULKAN_MULTISET_TEXTURE_BUNDLE="${vulkan_multiset_texture_test_manifest}"
+                    VERNON_VULKAN_SPILLED_UNIFORM_BUNDLE="${vulkan_spilled_uniform_test_manifest}")
         add_dependencies(
             VernonRuntimeTests
             vernon-vulkan-pipeline-test-bundle
             vernon-vulkan-cube-map-test-bundle
             vernon-vulkan-compute-pipeline-test-bundle
-            vernon-vulkan-multiset-texture-test-bundle)
+            vernon-vulkan-multiset-texture-test-bundle
+            vernon-vulkan-spilled-uniform-test-bundle)
     endif()
 
     if(TARGET vernon-dsl-native AND Python_FOUND)
@@ -1104,6 +919,30 @@ if(TARGET VernonRuntime)
             opengl_explicit_sampler_bundle
             opengl_explicit_sampler_manifest)
         vernon_add_program_asset_test_bundle(
+            opengl-spilled-uniform
+            opengl
+            "${VERNON_REPOSITORY_ROOT}/python/tests/program_asset_fixture.py:spilled_uniform_asset"
+            opengl_spilled_uniform_bundle
+            opengl_spilled_uniform_manifest)
+        vernon_add_program_asset_test_bundle(
+            opengl-counter-clockwise-winding
+            opengl
+            "${VERNON_REPOSITORY_ROOT}/python/tests/program_asset_fixture.py:counter_clockwise_asset"
+            opengl_counter_clockwise_winding_bundle
+            opengl_counter_clockwise_winding_manifest)
+        vernon_add_program_asset_test_bundle(
+            opengl-clockwise-winding
+            opengl
+            "${VERNON_REPOSITORY_ROOT}/python/tests/program_asset_fixture.py:clockwise_asset"
+            opengl_clockwise_winding_bundle
+            opengl_clockwise_winding_manifest)
+        vernon_add_program_asset_test_bundle(
+            opengl-fixed-function-state
+            opengl
+            "${VERNON_REPOSITORY_ROOT}/python/tests/program_asset_fixture.py:fixed_function_state_asset"
+            opengl_fixed_function_state_bundle
+            opengl_fixed_function_state_manifest)
+        vernon_add_program_asset_test_bundle(
             opengl-indexed-vertex
             opengl
             "${VERNON_REPOSITORY_ROOT}/python/tests/program_asset_fixture.py:indexed_asset"
@@ -1141,19 +980,29 @@ if(TARGET VernonRuntime)
                     VERNON_OPENGL_SIGNED_UNIFORM_BUNDLE="${opengl_signed_uniform_manifest}"
                     VERNON_OPENGL_UNSIGNED_UNIFORM_BUNDLE="${opengl_unsigned_uniform_manifest}"
                     VERNON_OPENGL_EXPLICIT_SAMPLER_BUNDLE="${opengl_explicit_sampler_manifest}"
+                    VERNON_OPENGL_SPILLED_UNIFORM_BUNDLE="${opengl_spilled_uniform_manifest}"
+                    VERNON_OPENGL_COUNTER_CLOCKWISE_WINDING_BUNDLE="${opengl_counter_clockwise_winding_manifest}"
+                    VERNON_OPENGL_CLOCKWISE_WINDING_BUNDLE="${opengl_clockwise_winding_manifest}"
+                    VERNON_OPENGL_FIXED_FUNCTION_STATE_BUNDLE="${opengl_fixed_function_state_manifest}"
                     VERNON_OPENGL_INDEXED_VERTEX_BUNDLE="${opengl_indexed_vertex_manifest}"
                     VERNON_OPENGL_I32_VERTEX_BUNDLE="${opengl_i32_vertex_manifest}"
                     VERNON_OPENGL_U32_VERTEX_BUNDLE="${opengl_u32_vertex_manifest}"
                     VERNON_OPENGL_F32_VERTEX_BUNDLE="${opengl_f32_vertex_manifest}"
-                    VERNON_OPENGL_STORAGE_IMAGE_BUNDLE="${opengl_storage_image_manifest}")
+                    VERNON_OPENGL_STORAGE_IMAGE_BUNDLE="${opengl_storage_image_manifest}"
+                    VERNON_OPENGL_MODULE_GRAPHICS_BUNDLE="${module_graphics_opengl_manifest}")
         add_dependencies(
             VernonRuntimeTests
+            vernon-module-graphics-opengl-test-bundle
             vernon-opengl-runtime-acceptance-test-bundle
             vernon-opengl-matrix-uniform-test-bundle
             vernon-opengles-matrix-uniform-test-bundle
             vernon-opengl-signed-uniform-test-bundle
             vernon-opengl-unsigned-uniform-test-bundle
             vernon-opengl-explicit-sampler-test-bundle
+            vernon-opengl-spilled-uniform-test-bundle
+            vernon-opengl-counter-clockwise-winding-test-bundle
+            vernon-opengl-clockwise-winding-test-bundle
+            vernon-opengl-fixed-function-state-test-bundle
             vernon-opengl-indexed-vertex-test-bundle
             vernon-opengl-i32-vertex-test-bundle
             vernon-opengl-u32-vertex-test-bundle
@@ -1161,11 +1010,41 @@ if(TARGET VernonRuntime)
             vernon-opengl-storage-image-test-bundle)
     endif()
 
+    if(TARGET vernon-dsl-native AND Python_FOUND)
+        find_package(nanobind CONFIG QUIET)
+    endif()
+    if(TARGET vernon-dsl-native
+       AND Python_FOUND
+       AND nanobind_FOUND)
+        # One C++ consumer of a Host module asset, driven by asset id against the cooked object it links and against the
+        # table Python mode builds; both must print the same report.
+        set(host_systems_asset "${VERNON_REPOSITORY_ROOT}/python/tests/host_programs/systems_asset.py")
+        vernon_add_program_asset(
+            vernon-host-systems
+            SOURCE
+            "${host_systems_asset}:asset"
+            TARGET
+            cpu
+            OUTPUT_DIRECTORY
+            "${VERNON_TEST_BINARY_ROOT}/host_systems"
+            DEPENDS
+            "${VERNON_REPOSITORY_ROOT}/python/tests/host_programs/systems.py"
+            "${VERNON_REPOSITORY_ROOT}/python/tests/host_programs/abilities.py")
+        nanobind_add_module(VernonHostConsumerFixture NB_STATIC
+                            "${VERNON_TEST_ROOT}/fixtures/host_consumer_fixture.cpp")
+        set_target_properties(VernonHostConsumerFixture PROPERTIES OUTPUT_NAME vernon_host_consumer_fixture)
+        target_include_directories(VernonHostConsumerFixture PRIVATE "${VERNON_REPOSITORY_ROOT}/source/include")
+        target_link_libraries(VernonHostConsumerFixture PRIVATE vernon-host-systems Vernon::Runtime)
+        vernon_stage_target_files(VernonHostConsumerFixture VernonRuntime)
+        add_test(
+            NAME VernonPythonHostConsumerTest
+            COMMAND
+                "${Python_EXECUTABLE}" "${VERNON_TEST_ROOT}/python/host_consumer_runtime_test.py"
+                "$<TARGET_FILE_DIR:VernonHostConsumerFixture>" "${VERNON_REPOSITORY_ROOT}/python"
+                "${host_systems_asset}")
+    endif()
+
     file(MAKE_DIRECTORY "${VERNON_TEST_BINARY_ROOT}/generated")
-    file(
-        GENERATE
-        OUTPUT "${VERNON_TEST_BINARY_ROOT}/generated/program_fixture_registration_declarations.inc"
-        CONTENT "${VERNON_TEST_FIXTURE_REGISTRATION_DECLARATIONS}")
     file(
         GENERATE
         OUTPUT "${VERNON_TEST_BINARY_ROOT}/generated/program_fixture_manifest_rows.inc"
@@ -1235,6 +1114,33 @@ if(TARGET VernonDSLCompiler)
     add_dependencies(VernonCompilerTests vernon-opt vernon-compile)
     vernon_discover_gtests(VernonCompilerTests)
 
+    # The C API fuzz target, replayed over the lit modules and the checked-in seeds in every build; with
+    # VERNON_ENABLE_FUZZER it is also a libFuzzer binary.
+    set(vernon_compiler_fuzz_sources "${VERNON_REPOSITORY_ROOT}/source/lib/compiler/VernonCompiler.cpp"
+                                     compiler/compiler_c_api_fuzz_target.cpp)
+    add_executable(VernonCompilerCApiFuzzReplay ${vernon_compiler_fuzz_sources} compiler/compiler_c_api_fuzz_replay.cpp)
+    set(vernon_compiler_fuzz_targets VernonCompilerCApiFuzzReplay)
+    if(VERNON_ENABLE_FUZZER)
+        add_executable(compiler_c_api_fuzz_target ${vernon_compiler_fuzz_sources})
+        if(MSVC)
+            target_compile_options(compiler_c_api_fuzz_target PRIVATE /fsanitize=fuzzer /fsanitize=address)
+            target_link_options(compiler_c_api_fuzz_target PRIVATE /fsanitize=fuzzer)
+        else()
+            target_compile_options(compiler_c_api_fuzz_target PRIVATE -fsanitize=fuzzer,address,undefined)
+            target_link_options(compiler_c_api_fuzz_target PRIVATE -fsanitize=fuzzer,address,undefined)
+        endif()
+        list(APPEND vernon_compiler_fuzz_targets compiler_c_api_fuzz_target)
+    endif()
+    foreach(target IN LISTS vernon_compiler_fuzz_targets)
+        set_target_properties(${target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/source")
+        target_include_directories(${target} PRIVATE "${VERNON_REPOSITORY_ROOT}/source/lib/compiler")
+        target_link_libraries(${target} PRIVATE VernonCompilerEngine)
+        target_compile_definitions(${target} PRIVATE VERNON_DSL_COMPILER_STATIC)
+        vernon_stage_target_files(${target} VernonDSLCompiler)
+    endforeach()
+    add_test(NAME CompilerCApiFuzz.ReplaysSeeds COMMAND VernonCompilerCApiFuzzReplay "${VERNON_TEST_ROOT}/mlir"
+                                                        "${VERNON_TEST_ROOT}/fuzz/compiler_c_api")
+
     if(Python_Interpreter_FOUND)
         foreach(test_module IN ITEMS test_compiler.py test_shared_definitions.py test_blinn_phong_numeric.py)
             string(
@@ -1273,9 +1179,15 @@ if(TARGET VernonDSLCompiler)
         add_test(NAME vernon-python-compile-surface-parity
                  COMMAND ${Python_EXECUTABLE} "${VERNON_TEST_ROOT}/compiler/compile_surface_parity_test.py"
                          $<TARGET_FILE:VernonDSLCompiler> $<TARGET_FILE:vernon-compile>)
+        add_test(NAME CompilerCApiFuzz.ReplaysFrontendModules
+                 COMMAND ${Python_EXECUTABLE} "${VERNON_TEST_ROOT}/compiler/compiler_c_api_fuzz_modules.py"
+                         $<TARGET_FILE:VernonCompilerCApiFuzzReplay>)
         set_tests_properties(
-            vernon-python-native-compiled-program vernon-python-kernel-memory-phase-compile
-            vernon-python-compile-surface-parity PROPERTIES ENVIRONMENT "PYTHONPATH=${VERNON_REPOSITORY_ROOT}/python")
+            vernon-python-native-compiled-program
+            vernon-python-kernel-memory-phase-compile
+            vernon-python-compile-surface-parity
+            CompilerCApiFuzz.ReplaysFrontendModules
+            PROPERTIES ENVIRONMENT "PYTHONPATH=${VERNON_REPOSITORY_ROOT}/python")
     endif()
 
     if(WIN32)

@@ -1,28 +1,21 @@
 cmake_minimum_required(VERSION 3.20)
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../../cmake/VernonVersions.cmake")
-    include("${CMAKE_CURRENT_SOURCE_DIR}/../../../cmake/VernonVersions.cmake")
+    set(_vernon_runtime_cmake_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../../cmake")
 else()
-    include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/VernonVersions.cmake")
+    set(_vernon_runtime_cmake_dir "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 endif()
+include("${_vernon_runtime_cmake_dir}/VernonVersions.cmake")
+# Every project that adds VernonRuntime also gets build-time Program cooking; CMake functions are global.
+include("${_vernon_runtime_cmake_dir}/VernonProgramAsset.cmake")
+include("${_vernon_runtime_cmake_dir}/VernonBackends.cmake")
 set(_vernon_is_ios OFF)
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS" OR CMAKE_OSX_SYSROOT MATCHES "(^|/)(iphoneos|iphonesimulator)(\\.sdk)?$")
     set(_vernon_is_ios ON)
 endif()
-if(APPLE OR _vernon_is_ios)
-    set(_vernon_preproject_metal_default ON)
-    if(DEFINED VERNON_RUNTIME_PROFILE
-       AND NOT
-           VERNON_RUNTIME_PROFILE
-           STREQUAL
-           "desktop"
-       AND NOT (_vernon_is_ios AND VERNON_RUNTIME_PROFILE STREQUAL "mobile"))
-        set(_vernon_preproject_metal_default OFF)
-    endif()
-    option(VERNON_ENABLE_METAL_RUNTIME "Enable the Metal backend" ${_vernon_preproject_metal_default})
-endif()
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    if((APPLE OR _vernon_is_ios) AND VERNON_ENABLE_METAL_RUNTIME)
+    vernon_backends_metal_requested(${_vernon_is_ios} _vernon_metal_requested)
+    if((APPLE OR _vernon_is_ios) AND _vernon_metal_requested)
         project(
             VernonRuntime
             VERSION ${VERNON_PROJECT_VERSION}
@@ -114,55 +107,9 @@ if(_vernon_is_ios)
     endif()
 endif()
 
-set(_vernon_default_desktop_backend OFF)
-if(VERNON_RUNTIME_PROFILE STREQUAL "desktop")
-    set(_vernon_default_desktop_backend ON)
-endif()
-
-string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _vernon_target_processor)
-set(_vernon_cuda_runtime_supported OFF)
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND _vernon_target_processor MATCHES "^(aarch64|amd64|arm64|x86_64)$")
-    set(_vernon_cuda_runtime_supported ON)
-elseif(WIN32 AND _vernon_target_processor MATCHES "^(amd64|x64|x86_64)$")
-    set(_vernon_cuda_runtime_supported ON)
-endif()
-
-if(_vernon_cuda_runtime_supported)
-    option(VERNON_ENABLE_CUDA_RUNTIME "Enable the CUDA Driver backend" ${_vernon_default_desktop_backend})
-else()
-    set(VERNON_ENABLE_CUDA_RUNTIME
-        OFF
-        CACHE BOOL "Enable the CUDA Driver backend" FORCE)
-endif()
-option(VERNON_ENABLE_VULKAN_RUNTIME "Enable the Vulkan backend" ${_vernon_default_desktop_backend})
-if(NOT APPLE AND NOT _vernon_is_ios)
-    set(VERNON_ENABLE_METAL_RUNTIME
-        OFF
-        CACHE BOOL "Enable the Metal backend" FORCE)
-endif()
-if(WIN32)
-    option(VERNON_ENABLE_DIRECTX12_RUNTIME "Enable the DirectX 12 backend" ${_vernon_default_desktop_backend})
-else()
-    set(VERNON_ENABLE_DIRECTX12_RUNTIME
-        OFF
-        CACHE BOOL "Enable the DirectX 12 backend" FORCE)
-endif()
-if(VERNON_RUNTIME_PROFILE STREQUAL "web")
-    set(VERNON_ENABLE_CUDA_RUNTIME
-        OFF
-        CACHE BOOL "" FORCE)
-    set(VERNON_ENABLE_VULKAN_RUNTIME
-        OFF
-        CACHE BOOL "" FORCE)
-    set(VERNON_ENABLE_METAL_RUNTIME
-        OFF
-        CACHE BOOL "" FORCE)
-    set(VERNON_ENABLE_DIRECTX12_RUNTIME
-        OFF
-        CACHE BOOL "" FORCE)
-endif()
+vernon_resolve_backends("${VERNON_RUNTIME_PROFILE}" ${_vernon_is_ios})
 if(_vernon_is_ios AND NOT VERNON_ENABLE_METAL_RUNTIME)
-    message(FATAL_ERROR "The packaged iOS Runtime requires VERNON_ENABLE_METAL_RUNTIME=ON")
+    message(FATAL_ERROR "The packaged iOS Runtime requires the Metal backend: VERNON_GRAPHICS_BACKEND=METAL or AUTO")
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../include/VernonRuntime.h")
@@ -182,6 +129,10 @@ if(VERNON_ENABLE_VULKAN_RUNTIME AND NOT TARGET Vulkan::Headers)
     include("${_vernon_repository_root}/cmake/IncludeVulkanHeaders.cmake")
     include_vulkan_headers()
 endif()
+if(VERNON_ENABLE_CUDA_RUNTIME AND NOT TARGET nvtx3::nvtx3-c)
+    include("${_vernon_repository_root}/cmake/IncludeNvtx.cmake")
+    include_nvtx()
+endif()
 
 include("${_vernon_runtime_target_file}")
 vernon_add_runtime()
@@ -191,7 +142,7 @@ if(VERNON_HOST_TAPE_INSTRUMENTATION)
     target_compile_definitions(VernonRuntimeImplementation PRIVATE VERNON_HOST_TAPE_INSTRUMENTATION=1)
 endif()
 
-option(VERNON_BUILD_IOS_METAL_SMOKE_HOST "Build the iOS Metal RHI smoke-test application" OFF)
+option(VERNON_BUILD_IOS_METAL_SMOKE_HOST "Build the iOS Metal HAL smoke-test application" OFF)
 if(VERNON_BUILD_IOS_METAL_SMOKE_HOST)
     if(NOT _vernon_is_ios
        OR NOT
@@ -201,7 +152,7 @@ if(VERNON_BUILD_IOS_METAL_SMOKE_HOST)
         message(FATAL_ERROR "VERNON_BUILD_IOS_METAL_SMOKE_HOST is available only in standalone iOS Runtime builds")
     endif()
     add_executable(VernonIosMetalSmoke MACOSX_BUNDLE "${_VERNON_RUNTIME_IMPL_DIR}/tests/ios_metal_smoke.mm")
-    target_link_libraries(VernonIosMetalSmoke PRIVATE Vernon::RHI)
+    target_link_libraries(VernonIosMetalSmoke PRIVATE Vernon::Runtime)
     set_target_properties(
         VernonIosMetalSmoke
         PROPERTIES MACOSX_BUNDLE_BUNDLE_NAME "Vernon Metal Smoke"
@@ -241,13 +192,19 @@ if(SKBUILD)
         DESTINATION vernon_dsl/runtime_src
         COMPONENT VernonWheel)
     install(
-        FILES "${_vernon_runtime_target_file}" "${_vernon_repository_root}/cmake/VernonVersions.cmake"
+        FILES "${_vernon_runtime_target_file}"
+              "${_vernon_repository_root}/cmake/VernonVersions.cmake"
+              "${_vernon_repository_root}/cmake/VernonProgramAsset.cmake"
+              "${_vernon_repository_root}/cmake/VernonBackends.cmake"
+              "${_vernon_repository_root}/cmake/VernonArchiveCpuProgram.cmake"
         DESTINATION vernon_dsl/runtime_src/cmake
         COMPONENT VernonWheel)
     install(
         FILES "${_VERNON_RUNTIME_INCLUDE_DIR}/VernonVersions.h"
               "${_VERNON_RUNTIME_INCLUDE_DIR}/VernonCommon.h"
               "${_VERNON_RUNTIME_INCLUDE_DIR}/VernonCpuWorkgroupABI.h"
+              "${_VERNON_RUNTIME_INCLUDE_DIR}/VernonFormats.def"
+              "${_VERNON_RUNTIME_INCLUDE_DIR}/VernonFormats.hpp"
               "${_VERNON_RUNTIME_INCLUDE_DIR}/VernonGpuAutodiffAbi.h"
               "${_VERNON_RUNTIME_INCLUDE_DIR}/VernonResult.hpp"
               "${_VERNON_RUNTIME_INCLUDE_DIR}/VernonError.hpp"
@@ -256,15 +213,13 @@ if(SKBUILD)
               "${_VERNON_RUNTIME_INCLUDE_DIR}/VernonProgramPlanTypes.h"
               "${_VERNON_RUNTIME_INCLUDE_DIR}/VernonProgramSemanticTypes.h"
               "${_VERNON_RUNTIME_INCLUDE_DIR}/VernonGraphicsState.h"
+              "${_VERNON_RUNTIME_INCLUDE_DIR}/VernonHal.h"
               "${_VERNON_RUNTIME_INCLUDE_DIR}/VernonOpenGLContext.h"
-              "${_VERNON_RUNTIME_INCLUDE_DIR}/VernonRHI.h"
-              "${_VERNON_RUNTIME_INCLUDE_DIR}/VernonRHI.hpp"
               "${_VERNON_RUNTIME_INCLUDE_DIR}/VernonTextureTypes.h"
               "${_VERNON_RUNTIME_INCLUDE_DIR}/VernonRuntime.h"
               "${_VERNON_RUNTIME_INCLUDE_DIR}/VernonRuntime.hpp"
-              "${_VERNON_RUNTIME_INCLUDE_DIR}/VernonRuntimeCore.h"
               "${_VERNON_RUNTIME_INCLUDE_DIR}/VernonRuntimeProvider.h"
-              "${_VERNON_RUNTIME_INCLUDE_DIR}/VernonRuntimeRHIAdapter.h"
+              "${_VERNON_RUNTIME_INCLUDE_DIR}/VernonSchedule.h"
         DESTINATION vernon_dsl/runtime_src/include
         COMPONENT VernonWheel)
     install(
@@ -280,15 +235,8 @@ if(SKBUILD)
         PATTERN "*.mm"
         PATTERN "*.h")
     install(
-        DIRECTORY "${_VERNON_RUNTIME_IMPL_DIR}/../execution_graph/"
-        DESTINATION vernon_dsl/runtime_src/lib/execution_graph
-        COMPONENT VernonWheel
-        FILES_MATCHING
-        PATTERN "*.cpp"
-        PATTERN "*.h")
-    install(
-        DIRECTORY "${_VERNON_RUNTIME_IMPL_DIR}/../rhi/"
-        DESTINATION vernon_dsl/runtime_src/lib/rhi
+        DIRECTORY "${_VERNON_RUNTIME_IMPL_DIR}/../hal/"
+        DESTINATION vernon_dsl/runtime_src/lib/hal
         COMPONENT VernonWheel
         FILES_MATCHING
         PATTERN "*.cpp"
@@ -303,9 +251,10 @@ if(SKBUILD)
         PATTERN "*.cpp"
         PATTERN "*.h")
     install(
-        FILES "${_vernon_repository_root}/cmake/EmbedBinary.cmake"
-              "${_vernon_repository_root}/cmake/IncludeNlohmannJson.cmake"
+        FILES "${_vernon_repository_root}/cmake/IncludeNlohmannJson.cmake"
               "${_vernon_repository_root}/cmake/IncludeVulkanHeaders.cmake"
+              "${_vernon_repository_root}/cmake/IncludeNvtx.cmake"
+              "${_vernon_repository_root}/cmake/EmbedBinary.cmake"
         DESTINATION vernon_dsl/runtime_src/cmake
         COMPONENT VernonWheel)
 endif()

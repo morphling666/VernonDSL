@@ -5,13 +5,15 @@
 Published VernonDSL releases provide wheels for:
 
 - Windows x64;
-- Linux x64 with the wheel's declared manylinux baseline;
+- Linux x86_64 and aarch64 with glibc 2.17 or newer (manylinux2014);
 - Apple Silicon macOS 15 or newer;
 - CPython 3.11 through 3.14.
 
-Linux wheels are repaired with `auditwheel`; the platform tag in each wheel
-filename defines its manylinux and minimum-glibc compatibility. VernonDSL does
-not claim compatibility with an older baseline than that tag.
+Linux wheels are built in the manylinux2014 image and repaired with
+`auditwheel`, which rejects any symbol newer than glibc 2.17. Every release
+installs and runs them on Ubuntu 18.04 (glibc 2.27) and Rocky Linux 8 (glibc
+2.28). NumPy for Python 3.13 and 3.14 needs glibc 2.27, which makes that the
+practical floor for those Python versions.
 
 Python 3.11 and 3.12 installations require NumPy 1.26 or newer but below 2.0.
 Python 3.13 and 3.14 installations require NumPy 2.1 or newer but below 3.0.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Mapping
@@ -11,6 +12,7 @@ from .._versions import PROGRAM_VERSION
 from ..bundle import (
     BundlePlan,
     CompiledArtifact,
+    CompiledProgramVariant,
     CompiledStage,
     ProgramCompileError,
     TargetOptions,
@@ -28,6 +30,7 @@ from ..program_frontend import (
     ProviderChain,
 )
 from ..types import SpecializationAssignment
+from . import cook_profile, stage_cache
 from .capture import CapturedProgram
 from .deployment_validation import validate_canonical_deployment
 
@@ -101,26 +104,57 @@ def _cpu_stage_metadata(stage: CompiledStage) -> dict[str, Any]:
     return metadata
 
 
-def _compile_stage(
-    module_id: str,
-    entry: str,
-    stage: str,
-    variant: tuple[SpecializationAssignment, ...],
+@dataclasses.dataclass(frozen=True)
+class _StageJob:
+    module_id: str
+    role: str
+    compile: stage_cache.StageCompile
+
+
+def _stage_job(
+    module_id: str, entry: str, role: str, target: TargetOptions, mlir: str, graphics_binding_layout: str = ""
+) -> _StageJob:
+    key = stage_cache.stage_key(entry, target, mlir, graphics_binding_layout)
+    return _StageJob(module_id, role, stage_cache.StageCompile(key, entry, mlir, graphics_binding_layout))
+
+
+def _compile_stages(
+    jobs: Sequence[_StageJob],
     target: TargetOptions,
     compiler: Any,
+    native: Any,
     native_target: Any,
-    mlir: str,
-    retained_programs: list[tuple[CompiledStage, Any]] | None = None,
-) -> CompiledStage:
-    result = compiler.compile_program_result(mlir, native_target, **target.native_options)
-    compiled = compiled_stage_from_program(
-        result,
-        module=module_id,
-        entry=entry,
-        target=target,
-    )
-    if compiled.stage != stage:
-        raise ProgramCompileError(f"compiler reflected {entry} as {compiled.stage}, expected {stage}")
+    retained_programs: list[tuple[CompiledStage, Any]] | None,
+) -> list[CompiledStage]:
+    module_ids: dict[str, str] = {}
+    for job in jobs:
+        module_ids.setdefault(job.compile.key, job.module_id)
+    # The results are read-only native objects, so several Programs may hold one.
+    with cook_profile.phase("stage_compile"):
+        cached = stage_cache.compiled_stages(
+            [job.compile for job in jobs],
+            compiler=compiler,
+            native=native,
+            native_target=native_target,
+            options=target.native_options["options"],
+            build=lambda stage, result: (_native_stage(result, module_ids[stage.key], stage.entry, target), result),
+        )
+    compiled_stages: list[CompiledStage] = []
+    for job, (compiled, result) in zip(jobs, cached, strict=True):
+        if compiled.module != job.module_id:
+            compiled = dataclasses.replace(compiled, module=job.module_id)
+        if compiled.stage != job.role:
+            raise ProgramCompileError(
+                f"compiler reflected {job.compile.entry} as {compiled.stage}, expected {job.role}"
+            )
+        if retained_programs is not None:
+            retained_programs.append((compiled, result))
+        compiled_stages.append(compiled)
+    return compiled_stages
+
+
+def _native_stage(result: Any, module_id: str, entry: str, target: TargetOptions) -> CompiledStage:
+    compiled = compiled_stage_from_program(result, module=module_id, entry=entry, target=target)
     if target.target == "cpu":
         compiled = CompiledStage(
             compiled.module,
@@ -134,9 +168,20 @@ def _compile_stage(
         )
         if compiled.artifact.format != "relocatable_object":
             raise ProgramCompileError("CPU cooking requires the compiler relocatable object artifact")
-    if retained_programs is not None:
-        retained_programs.append((compiled, result))
     return compiled
+
+
+def _link_graphics_bindings(compiler: Any, modules: list[str], implementation: str) -> list[str]:
+    """Return one canonical layout per shader module of one graphics pipeline, in input order."""
+    linked = compiler.link_graphics_bindings_result(modules)
+    if not bool(linked.ok):
+        raise ProgramCompileError(
+            str(linked.diagnostics) or f"cannot link graphics bindings of Program implementation {implementation!r}"
+        )
+    layouts = parse_reflection_json(linked.reflection).get("layouts")
+    if not isinstance(layouts, list) or len(layouts) != len(modules):
+        raise ProgramCompileError(f"graphics binding link of {implementation!r} returned no layout per module")
+    return [canonical_json(layout) for layout in layouts]
 
 
 def _specialize_program_implementations(
@@ -147,26 +192,35 @@ def _specialize_program_implementations(
     for implementation in implementations:
         if not implementation.host_constants:
             specialized.append(implementation)
-            continue
-        names = [name for name, _ in implementation.host_constants]
-        values = [value for _, value in implementation.host_constants]
-        try:
-            mlir = native._specialize_kernel_constants(implementation.mlir, implementation.entry, names, values)
-        except ValueError as error:
-            raise ProgramCompileError(
-                f"cannot specialize Program callee {implementation.callee!r} host constants: {error}"
-            ) from None
-        specialized.append(
-            ProgramImplementation(
-                implementation.callee,
-                implementation.entry,
-                implementation.kind,
-                mlir,
-                implementation.host_constants,
-                implementation.graphics_stages,
+        elif implementation.graphics_stages:
+            stages = tuple(
+                (role, entry, _fold_host_constants(native, implementation, mlir, entry, declared), declared)
+                for role, entry, mlir, declared in implementation.graphics_stages
             )
-        )
+            specialized.append(dataclasses.replace(implementation, mlir=stages[0][2], graphics_stages=stages))
+        else:
+            names = tuple(name for name, _ in implementation.host_constants)
+            mlir = _fold_host_constants(native, implementation, implementation.mlir, implementation.entry, names)
+            specialized.append(dataclasses.replace(implementation, mlir=mlir))
     return tuple(specialized)
+
+
+def _fold_host_constants(
+    native: Any, implementation: ProgramImplementation, mlir: str, entry: str, declared: Sequence[str]
+) -> str:
+    """`mlir` with the implementation's host constants that `entry` declares folded in; a graphics stage declares
+    only some of its call's parameters."""
+    constants = [(name, value) for name, value in implementation.host_constants if name in declared]
+    if not constants:
+        return mlir
+    try:
+        return native._specialize_kernel_constants(
+            mlir, entry, [name for name, _ in constants], [value for _, value in constants]
+        )
+    except ValueError as error:
+        raise ProgramCompileError(
+            f"cannot specialize Program callee {implementation.callee!r} host constants: {error}"
+        ) from None
 
 
 def _compile_program_variant(
@@ -179,13 +233,9 @@ def _compile_program_variant(
     native: Any,
     native_target: Any,
     retained_programs: list[tuple[CompiledStage, Any]] | None = None,
-) -> tuple[
-    TargetOptions,
-    tuple[SpecializationAssignment, ...],
-    Mapping[str, CompiledStage],
-    Mapping[str, Any],
-]:
-    planned = compiler.plan_program_result(parsed.mlir)
+) -> tuple[TargetOptions, CompiledProgramVariant]:
+    with cook_profile.phase("plan"):
+        planned = compiler.plan_program_result(parsed.mlir)
     if not bool(planned.ok):
         raise ProgramCompileError(str(planned.diagnostics) or "Program planning failed")
     reflection = parse_reflection_json(planned.reflection)
@@ -197,7 +247,6 @@ def _compile_program_variant(
         raise ProgramCompileError("Program compiler reflection has no kernel compile requests")
 
     stages: dict[str, CompiledStage] = {}
-    compiled_implementations: dict[tuple[str, str], CompiledStage] = {}
     graphics_implementations: dict[str, tuple[CompiledStage, tuple[CompiledStage, ...]]] = {}
     finalize_rows: list[tuple[str, str, str, str]] = []
     reflected_values = execution.get("values")
@@ -208,7 +257,8 @@ def _compile_program_variant(
         for value in reflected_values
         if isinstance(value, Mapping) and isinstance(value.get("id"), int)
     }
-    implementations = _specialize_program_implementations(parsed.implementations, native)
+    with cook_profile.phase("specialize"):
+        implementations = _specialize_program_implementations(parsed.implementations, native)
     providers = ProviderChain(
         (
             CapturedDslProvider(implementations),
@@ -226,6 +276,11 @@ def _compile_program_variant(
             vjp_requests.append(request)
         else:
             other_requests.append(request)
+    # Every request lowers before any stage compiles, so one batch compiles all of the variant's stage misses.
+    jobs: list[_StageJob] = []
+    graphics_jobs: dict[str, range] = {}
+    compute_jobs: dict[tuple[str, str], int] = {}
+    lowered: list[tuple[str, str, ProgramImplementation]] = []
     for request in (*vjp_requests, *other_requests):
         request_id = request.get("id")
         hint = request.get("implementation_hint")
@@ -233,7 +288,8 @@ def _compile_program_variant(
         if not isinstance(request_id, str) or not isinstance(hint, str) or kind not in {"compute", "render"}:
             raise ProgramCompileError("Program planner returned incomplete kernel compile request metadata")
         try:
-            implementation = providers.lower(request, values)
+            with cook_profile.phase("lower"):
+                implementation = providers.lower(request, values)
         except ImplementationUnavailable as error:
             raise ProgramCompileError(
                 f"Python DSL provider cannot lower Program request {request_id!r}: {error}"
@@ -244,27 +300,41 @@ def _compile_program_variant(
             )
         if implementation.kind != ("compute" if kind == "compute" else "graphics"):
             raise ProgramCompileError(f"Program request {request_id!r} selected an incompatible implementation")
+        lowered.append((request_id, hint, implementation))
+        if implementation.kind == "graphics":
+            if hint in graphics_jobs:
+                continue
+            if not implementation.graphics_stages:
+                raise ProgramCompileError(f"graphics Program implementation {hint!r} has no shader stages")
+            with cook_profile.phase("link_graphics"):
+                layouts = _link_graphics_bindings(
+                    compiler, [stage_mlir for _, _, stage_mlir, _ in implementation.graphics_stages], hint
+                )
+            first = len(jobs)
+            jobs.extend(
+                _stage_job(f"{program_id}/{hint}/{entry}", entry, role, target, stage_mlir, layout)
+                for (role, entry, stage_mlir, _), layout in zip(implementation.graphics_stages, layouts, strict=True)
+            )
+            graphics_jobs[hint] = range(first, len(jobs))
+            continue
+        compile_key = (hint, implementation.entry)
+        if compile_key not in compute_jobs:
+            compute_jobs[compile_key] = len(jobs)
+            jobs.append(
+                _stage_job(
+                    f"{program_id}/{hint}/{implementation.entry}",
+                    implementation.entry,
+                    implementation.kind,
+                    target,
+                    implementation.mlir,
+                )
+            )
+    compiled_jobs = _compile_stages(jobs, target, compiler, native, native_target, retained_programs)
+    for request_id, hint, implementation in lowered:
         if implementation.kind == "graphics":
             cached_graphics = graphics_implementations.get(hint)
             if cached_graphics is None:
-                if not implementation.graphics_stages:
-                    raise ProgramCompileError(f"graphics Program implementation {hint!r} has no shader stages")
-                compiled_graphics: list[CompiledStage] = []
-                for role, entry, stage_mlir in implementation.graphics_stages:
-                    module_id = f"{program_id}/{hint}/{entry}"
-                    compiled_graphics.append(
-                        _compile_stage(
-                            module_id,
-                            entry,
-                            role,
-                            variant,
-                            target,
-                            compiler,
-                            native_target,
-                            stage_mlir,
-                            retained_programs,
-                        )
-                    )
+                compiled_graphics = [compiled_jobs[index] for index in graphics_jobs[hint]]
                 offsets: list[int] = []
                 payload = bytearray()
                 modules: list[dict[str, Any]] = []
@@ -308,22 +378,7 @@ def _compile_program_variant(
                 for compiled_stage in compiled_graphic_stages
             )
             continue
-        compile_key = (hint, implementation.entry)
-        stage = compiled_implementations.get(compile_key)
-        if stage is None:
-            module_id = f"{program_id}/{hint}/{implementation.entry}"
-            stage = _compile_stage(
-                module_id,
-                implementation.entry,
-                implementation.kind,
-                variant,
-                target,
-                compiler,
-                native_target,
-                implementation.mlir,
-                retained_programs,
-            )
-            compiled_implementations[compile_key] = stage
+        stage = compiled_jobs[compute_jobs[(hint, implementation.entry)]]
         stages[request_id] = stage
         finalize_rows.append(
             (
@@ -333,13 +388,15 @@ def _compile_program_variant(
                 canonical_json(dict(stage.reflection)),
             )
         )
-    finalized = compiler.finalize_program_result(
-        planned.reflection,
-        finalize_rows,
-    )
+    with cook_profile.phase("finalize"):
+        finalized = compiler.finalize_program_result(
+            planned.reflection,
+            finalize_rows,
+        )
     if not bool(finalized.ok):
         raise ProgramCompileError(str(finalized.diagnostics) or "Program finalization failed")
-    finalized_reflection = parse_reflection_json(finalized.reflection)
+    with cook_profile.phase("finalize"):
+        finalized_reflection = parse_reflection_json(finalized.reflection)
     reflected_targets = {stage.target for stage in stages.values()}
     if len(reflected_targets) != 1:
         raise ProgramCompileError("Program stages disagree on their reflected target")
@@ -347,43 +404,20 @@ def _compile_program_variant(
     contracts = finalized_reflection.get("stage_contracts")
     if not isinstance(canonical_program, Mapping) or not isinstance(contracts, Mapping):
         raise ProgramCompileError("C++ Program finalization returned no canonical deployment")
-    validate_canonical_deployment(canonical_program)
+    with cook_profile.phase("validate"):
+        validate_canonical_deployment(canonical_program)
     reflected_target = reflected_targets.pop()
     if set(contracts) != set(stages) or any(not isinstance(contract, Mapping) for contract in contracts.values()):
         raise ProgramCompileError("canonical stage contracts do not exactly cover logical compute requests")
-    contracts_by_implementation: dict[str, dict[str, Mapping[str, Any]]] = {}
-    implementations_by_stage: dict[str, dict[str, Mapping[str, Any]]] = {}
     target_implementations = finalized_reflection.get("target_implementations")
-    for logical_stage, stage in stages.items():
-        contracts_by_implementation.setdefault(stage.id, {})[logical_stage] = contracts[logical_stage]
-        implementation = (
-            target_implementations.get(logical_stage) if isinstance(target_implementations, Mapping) else None
+    implementations = {
+        logical_stage: implementation
+        for logical_stage, implementation in (
+            target_implementations.items() if isinstance(target_implementations, Mapping) else ()
         )
-        if isinstance(implementation, Mapping):
-            implementations_by_stage.setdefault(stage.id, {})[logical_stage] = implementation
-    canonical_stages = {
-        stage.id: CompiledStage(
-            stage.module,
-            stage.entry,
-            stage.stage,
-            stage.target,
-            stage.reflection,
-            stage.interface,
-            stage.artifact,
-            {
-                **stage.metadata,
-                "program_contracts": contracts_by_implementation[stage.id],
-                "program_implementations": implementations_by_stage.get(stage.id, {}),
-            },
-        )
-        for stage in {stage.id: stage for stage in stages.values()}.values()
+        if logical_stage in stages and isinstance(implementation, Mapping)
     }
-    return (
-        reflected_target,
-        variant,
-        {logical_stage: canonical_stages[stage.id] for logical_stage, stage in stages.items()},
-        canonical_program,
-    )
+    return reflected_target, CompiledProgramVariant(variant, stages, canonical_program, contracts, implementations)
 
 
 def compile_captured_program(
@@ -410,11 +444,13 @@ def compile_captured_program(
         )
         for variant in captured.variants
     ]
-    targets = {canonical_json(compiled[0].spec): compiled[0] for compiled in compiled_variants}
+    targets = {canonical_json(target.spec): target for target, _ in compiled_variants}
     if len(targets) != 1:
         raise ProgramCompileError("compiler returned inconsistent target options across Program variants")
-    variants = [(key, stages, program) for _, key, stages, program in compiled_variants]
-    return build_program_plan(captured.id, next(iter(targets.values())), variants)
+    with cook_profile.phase("bundle_plan"):
+        return build_program_plan(
+            captured.id, next(iter(targets.values())), [variant for _, variant in compiled_variants]
+        )
 
 
 __all__ = ["compile_captured_program"]

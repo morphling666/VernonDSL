@@ -4,9 +4,19 @@ import ast
 from dataclasses import dataclass
 from typing import Protocol
 
+from .._formats import TEXTURE_FORMATS_BY_NAME
 from ..language.ast_utils import dotted_name, subscript_items
-from ..language.scalar_types import SCALAR_ALIASES, SCALAR_TYPES
-from .model import ConcreteType, InterfaceMetadata, is_abi_stable_value, semantic_category
+from ..language.scalar_types import HOST_SCALAR_TYPES, SCALAR_ALIASES, SCALAR_TYPES
+from ..types import Interpolation
+from .model import (
+    HOST_STORAGE_ELEMENTS,
+    HOST_STORAGE_MAX_RANK,
+    ConcreteType,
+    InterfaceMetadata,
+    is_abi_stable_value,
+    semantic_category,
+)
+from .texture_dimensions import STORAGE_TEXTURE_DIMENSIONS, TEXTURE_DIMENSIONS, dimension_list
 
 
 class TypeContext(Protocol):
@@ -22,8 +32,10 @@ class AnnotatedType:
 
 
 class TypeParser:
-    def __init__(self, context: TypeContext):
+    def __init__(self, context: TypeContext, *, host: bool = False):
         self.context = context
+        # Host parsing also names opaque handles, 64-bit integers, str, and list; device code rejects all three.
+        self.host = host
 
     def parse(self, node: ast.AST) -> AnnotatedType:
         if isinstance(node, ast.Constant) and node.value is None:
@@ -43,6 +55,18 @@ class TypeParser:
         type_name = SCALAR_ALIASES.get(type_name, type_name)
         if type_name in SCALAR_TYPES:
             return ConcreteType("scalar", type_name)
+        if type_name in HOST_SCALAR_TYPES or type_name == "str":
+            if not self.host:
+                raise self.context.error(node, f"'{type_name}' is a Host-only type; device code cannot use it")
+            return ConcreteType("scalar", type_name) if type_name != "str" else ConcreteType("str", "str")
+        if type_name in getattr(self.context, "handles", ()):
+            if not self.host:
+                raise self.context.error(node, f"handle '{type_name}' is a Host-only type; device code cannot use it")
+            return ConcreteType("handle", type_name)
+        if type_name in getattr(self.context, "enums", ()):
+            if not self.host:
+                raise self.context.error(node, f"enum '{type_name}' is a Host-only type; device code cannot use it")
+            return ConcreteType("enum", type_name)
         if type_name in self.context.structs:
             return ConcreteType("struct", type_name)
         if type_name == "Sampler":
@@ -52,6 +76,18 @@ class TypeParser:
 
         constructor = (dotted_name(node.value) or "").split(".")[-1]
         items = subscript_items(node)
+        if constructor == "list" and dotted_name(node.value) == "list":
+            if not self.host:
+                raise self.context.error(node, "'list' is a Host-only type; device code cannot use it")
+            if len(items) != 1:
+                raise self.context.error(node, "list takes one element type")
+            return ConcreteType("list", "list", (self.parse_type(items[0]),))
+        if constructor == "dict" and dotted_name(node.value) == "dict":
+            if not self.host:
+                raise self.context.error(node, "'dict' is a Host-only type; device code cannot use it")
+            if len(items) != 2:
+                raise self.context.error(node, "dict takes a key type and a value type")
+            return ConcreteType("dict", "dict", (self.parse_type(items[0]), self.parse_type(items[1])))
         if constructor == "Tensor":
             if len(items) < 2:
                 raise self.context.error(node, "Tensor requires an element type and shape")
@@ -74,6 +110,23 @@ class TypeParser:
             if any(not is_abi_stable_value(element) for element in elements):
                 raise self.context.error(node, "Tuple elements must be ABI-stable Values")
             return ConcreteType("tuple", "Tuple", elements)
+        if constructor == "TensorStorage" and self.host:
+            # A Host storage owns its elements, so it has no access mode; its rank is static and each extent is
+            # a size or dyn.
+            if len(items) != 2 or not isinstance(items[1], ast.Tuple) or not items[1].elts:
+                raise self.context.error(
+                    node, "a Host TensorStorage takes an element type and a shape, as in TensorStorage[f32, (dyn, 4)]"
+                )
+            element = self.parse_type(items[0])
+            if element.kind != "scalar" or element.name not in HOST_STORAGE_ELEMENTS:
+                raise self.context.error(
+                    items[0],
+                    f"Host TensorStorage elements are bool, i32, u32, f32 or f64; {element.spelling} is not one",
+                )
+            if len(items[1].elts) > HOST_STORAGE_MAX_RANK:
+                raise self.context.error(items[1], f"a Host TensorStorage has at most {HOST_STORAGE_MAX_RANK} axes")
+            extents = tuple(self._host_storage_extent(item) for item in items[1].elts)
+            return ConcreteType("storage", "TensorStorage", (element, extents))
         if constructor == "TensorStorage":
             if len(items) not in {1, 3}:
                 raise self.context.error(
@@ -102,7 +155,8 @@ class TypeParser:
             access = self._string_or_name(items[2], "TensorView access")
             if access not in {"read", "write", "read_write"}:
                 raise self.context.error(items[2], "TensorView access must be read, write, or read_write")
-            return ConcreteType("tensor_view", "TensorView", (element, shape, access, "device"))
+            address_space = getattr(node, "_vernon_address_space", "device")
+            return ConcreteType("tensor_view", "TensorView", (element, shape, access, address_space))
         if constructor == "Texture":
             if len(items) not in {2, 3}:
                 raise self.context.error(
@@ -110,33 +164,29 @@ class TypeParser:
                     "Texture requires dimension and sample type, or dimension, storage format, and access",
                 )
             dimension = self._string_or_name(items[0], "texture dimension")
-            if dimension not in {"2d", "3d", "cube"}:
+            if dimension not in TEXTURE_DIMENSIONS:
                 raise self.context.error(
                     items[0],
-                    "texture dimension must be one of '2d', '3d', or 'cube'",
+                    f"texture dimension must be one of {dimension_list(TEXTURE_DIMENSIONS)}",
                 )
             if len(items) == 2:
                 element = self.parse_type(items[1])
                 if element.kind != "scalar" or element.name not in {"f32", "i32", "u32"}:
                     raise self.context.error(items[1], "sampled Texture type must be f32, i32, or u32")
                 return ConcreteType("texture", "Texture", (dimension, element, "unknown", "sampled"))
-            if dimension == "cube":
-                raise self.context.error(items[0], "storage Texture dimension must be '2d' or '3d'")
+            if dimension not in STORAGE_TEXTURE_DIMENSIONS:
+                raise self.context.error(
+                    items[0],
+                    f"storage Texture dimension must be one of {dimension_list(STORAGE_TEXTURE_DIMENSIONS)}",
+                )
             format_name = self._string_or_name(items[1], "storage texture format")
-            if format_name not in {
-                "r8_unorm",
-                "r16_float",
-                "r32_float",
-                "rg8_unorm",
-                "rgba8_unorm",
-                "rgba16_float",
-                "rgba32_float",
-            }:
+            texture_format = TEXTURE_FORMATS_BY_NAME.get(format_name)
+            if texture_format is None or not texture_format.storage:
                 raise self.context.error(items[1], "unsupported storage texture format")
             access = self._string_or_name(items[2], "storage Texture access")
             if access not in {"read", "write", "read_write"}:
                 raise self.context.error(items[2], "storage Texture access must be read, write, or read_write")
-            element = ConcreteType("scalar", "f32")
+            element = ConcreteType("scalar", texture_format.shader_scalar)
             return ConcreteType("texture", "Texture", (dimension, element, format_name, access))
         raise self.context.error(node, f"unknown DSL type constructor '{constructor}'")
 
@@ -174,6 +224,11 @@ class TypeParser:
             raise self.context.error(node, f"{description} must be a positive integer literal")
         return node.value
 
+    def _host_storage_extent(self, node: ast.AST) -> int | str:
+        if (dotted_name(node) or "").split(".")[-1] == "dyn":
+            return "?"
+        return self._positive_int(node, "TensorStorage extent")
+
     def _tensor_view_extent(self, node: ast.AST) -> int | str:
         if (dotted_name(node) or "").split(".")[-1] == "dyn":
             return "?"
@@ -191,12 +246,13 @@ class TypeParser:
         if not isinstance(node, ast.Call):
             raise self.context.error(node, "DSL annotation metadata must be a call")
         kind = (dotted_name(node.func) or "").split(".")[-1]
+        if kind == "varying":
+            return self._varying(node)
         arities: dict[str, int | tuple[int, ...]] = {
             "attribute": (0, 1, 2),
             "builtin": 1,
-            "uniform": (0, 2),
-            "varying": 0,
-            "resource": 2,
+            "uniform": (0, 1, 2),
+            "resource": (0, 1, 2),
         }
         if kind not in arities:
             raise self.context.error(node, f"unknown annotation metadata '{kind}'")
@@ -211,8 +267,8 @@ class TypeParser:
                     values.get("location", ast.Constant(value=-1)),
                     values.get("divisor", ast.Constant(value=0)),
                 ]
-            elif kind in {"resource", "uniform"} and not node.args:
-                args = [values[key] for key in ("set", "binding") if key in values]
+            elif kind in {"resource", "uniform"} and not node.args and set(values) <= {"set", "binding"}:
+                args = [values.get(key, ast.Constant(value=-1)) for key in ("set", "binding")]
             else:
                 raise self.context.error(node, f"{kind} metadata does not accept keyword arguments here")
         else:
@@ -240,4 +296,26 @@ class TypeParser:
                 raise self.context.error(node, "attribute location must be non-negative")
             if not isinstance(divisor, int) or divisor < 0:
                 raise self.context.error(node, "attribute divisor must be non-negative")
+        if kind in {"resource", "uniform"}:
+            parsed.extend([-1] * (2 - len(parsed)))
+            if any(not isinstance(value, int) or value < -1 for value in parsed):
+                raise self.context.error(node, f"{kind} set and binding must be non-negative")
         return InterfaceMetadata(kind, tuple(parsed))
+
+    def _varying(self, node: ast.Call) -> InterfaceMetadata:
+        values = list(node.args)
+        for keyword in node.keywords:
+            if keyword.arg is None:
+                raise self.context.error(keyword, "metadata does not support **kwargs")
+            if keyword.arg != "interpolation":
+                raise self.context.error(keyword, "varying metadata accepts only interpolation")
+            values.append(keyword.value)
+        if len(values) > 1:
+            raise self.context.error(node, "varying metadata has the wrong number of arguments")
+        if not values or (isinstance(values[0], ast.Constant) and values[0].value is None):
+            return InterfaceMetadata("varying", ())
+        owner, _, member = (dotted_name(values[0]) or "").rpartition(".")
+        if owner.split(".")[-1] != "Interpolation" or member not in Interpolation.__members__:
+            members = ", ".join(f"vd.Interpolation.{name}" for name in Interpolation.__members__)
+            raise self.context.error(values[0], f"varying interpolation must be one of {members}")
+        return InterfaceMetadata("varying", (Interpolation[member].value,))

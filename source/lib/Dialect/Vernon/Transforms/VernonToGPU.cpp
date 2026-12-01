@@ -3,7 +3,9 @@
 #include "mlir/AsmParser/AsmParser.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Func/Transforms/FuncConversions.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/SPIRV/IR/SPIRVDialect.h"
@@ -14,6 +16,7 @@
 #include "mlir/Dialect/Vernon/IR/VernonAttrs.h"
 #include "mlir/Dialect/Vernon/IR/VernonMetadataAbi.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonAggregateStorage.h"
+#include "mlir/Dialect/Vernon/Transforms/VernonConvertGPUToSPIRV.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonLowerAccumulation.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonStorageProjection.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -21,6 +24,7 @@
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/DialectConversion.h"
+#include "llvm/ADT/DenseSet.h"
 
 #include <limits>
 
@@ -51,6 +55,51 @@ LogicalResult publishWorkgroupReduction(ReduceSumOp reduce, OpBuilder &builder, 
     return success();
 }
 
+// Reduces a floating scalar, a static Tensor of them, or a Tuple of either one scalar at a time, so a Value
+// gradient of any derivative type takes the same workgroup tree a scalar does.
+FailureOr<Value> reduceScalars(OpBuilder &builder, Location location, Value value,
+                               llvm::function_ref<FailureOr<Value>(Value)> reduceScalar) {
+    Type type = value.getType();
+    if (isa<FloatType>(type))
+        return reduceScalar(value);
+    if (auto tensor = dyn_cast<RankedTensorType>(type); tensor && tensor.hasStaticShape()) {
+        SmallVector<Value> elements;
+        for (int64_t linear = 0; linear < tensor.getNumElements(); ++linear) {
+            SmallVector<Value> indices(tensor.getRank());
+            int64_t remainder = linear;
+            for (int64_t axis = tensor.getRank() - 1; axis >= 0; --axis) {
+                indices[axis] = arith::ConstantIndexOp::create(builder, location, remainder % tensor.getDimSize(axis));
+                remainder /= tensor.getDimSize(axis);
+            }
+            Value element = tensor::ExtractOp::create(builder, location, value, indices);
+            FailureOr<Value> reduced = reduceScalars(builder, location, element, reduceScalar);
+            if (failed(reduced))
+                return failure();
+            elements.push_back(*reduced);
+        }
+        return tensor::FromElementsOp::create(builder, location, tensor, elements).getResult();
+    }
+    if (auto tuple = dyn_cast<TupleType>(type)) {
+        SmallVector<Value> members;
+        for (auto [index, memberType] : llvm::enumerate(tuple.getTypes())) {
+            OperationState get(location, TupleGetOp::getOperationName());
+            get.addOperands(value);
+            get.addTypes(memberType);
+            get.addAttribute("index", builder.getI64IntegerAttr(static_cast<int64_t>(index)));
+            FailureOr<Value> reduced =
+                reduceScalars(builder, location, builder.create(get)->getResult(0), reduceScalar);
+            if (failed(reduced))
+                return failure();
+            members.push_back(*reduced);
+        }
+        OperationState create(location, TupleCreateOp::getOperationName());
+        create.addOperands(members);
+        create.addTypes(tuple);
+        return builder.create(create)->getResult(0);
+    }
+    return failure();
+}
+
 LogicalResult lowerWorkgroupReduction(ReduceSumOp reduce, OpBuilder &builder, IRMapping &mapping,
                                       bool useSpirvWorkgroupReduction) {
     auto strategy = reduce->getAttrOfType<StringAttr>(kAccumulationStrategyAttrName);
@@ -67,10 +116,15 @@ LogicalResult lowerWorkgroupReduction(ReduceSumOp reduce, OpBuilder &builder, IR
     }
     if (!value || !storage)
         return reduce.emitError("workgroup reduction operands are not mapped");
+    const Location location = reduce.getLoc();
     if (!useSpirvWorkgroupReduction) {
         auto add = gpu::AllReduceOperationAttr::get(builder.getContext(), gpu::AllReduceOperation::ADD);
-        Value reduced = gpu::AllReduceOp::create(builder, reduce.getLoc(), value, add, /*uniform=*/true).getResult();
-        return publishWorkgroupReduction(reduce, builder, storage, indices, reduced);
+        FailureOr<Value> reduced = reduceScalars(builder, location, value, [&](Value scalar) -> FailureOr<Value> {
+            return gpu::AllReduceOp::create(builder, location, scalar, add, /*uniform=*/true).getResult();
+        });
+        if (failed(reduced))
+            return reduce.emitError("workgroup reduction requires floating-point scalars");
+        return publishWorkgroupReduction(reduce, builder, storage, indices, *reduced);
     }
 
     auto kernel = dyn_cast<gpu::GPUFuncOp>(builder.getInsertionBlock()->getParentOp());
@@ -90,74 +144,84 @@ LogicalResult lowerWorkgroupReduction(ReduceSumOp reduce, OpBuilder &builder, IR
     gpu::GPUModuleOp gpuModule = kernel->getParentOfType<gpu::GPUModuleOp>();
     if (!gpuModule)
         return reduce.emitError("workgroup reduction has no enclosing GPU module");
-    if (!isa<FloatType>(value.getType()))
-        return reduce.emitError("workgroup reduction requires a floating-point value");
-    const unsigned elementBytes = value.getType().getIntOrFloatBitWidth() / 8;
-    auto arrayType = spirv::ArrayType::get(value.getType(), static_cast<unsigned>(laneCount), elementBytes);
-    auto pointerType = spirv::PointerType::get(arrayType, spirv::StorageClass::Workgroup);
-    const std::string globalName =
-        (Twine("__vernon_workgroup_reduce_") + kernel.getName() + "_f" + Twine(value.getType().getIntOrFloatBitWidth()))
-            .str();
-    spirv::GlobalVariableOp global;
-    for (spirv::GlobalVariableOp candidate : gpuModule.getOps<spirv::GlobalVariableOp>())
-        if (candidate.getSymName() == globalName) {
-            global = candidate;
-            break;
-        }
-    if (global && global.getType() != pointerType)
-        return reduce.emitError("reused workgroup reduction scratch has an incompatible type");
-    if (!global) {
-        OpBuilder globalBuilder(kernel);
-        global = spirv::GlobalVariableOp::create(globalBuilder, reduce.getLoc(), pointerType, globalName,
-                                                 FlatSymbolRefAttr(), IntegerAttr(), IntegerAttr(), IntegerAttr(),
-                                                 StringAttr(), spirv::LinkageAttributesAttr());
-    }
-    Value buffer = spirv::AddressOfOp::create(builder, reduce.getLoc(), global);
-    auto load = [&](OpBuilder &loadBuilder, Value index) -> Value {
-        Value converted = arith::IndexCastUIOp::create(loadBuilder, reduce.getLoc(), loadBuilder.getI32Type(), index);
-        Value pointer = spirv::AccessChainOp::create(loadBuilder, reduce.getLoc(), buffer, ValueRange{converted});
-        return spirv::LoadOp::create(loadBuilder, reduce.getLoc(), pointer);
-    };
-    auto store = [&](OpBuilder &storeBuilder, Value stored, Value index) {
-        Value converted = arith::IndexCastUIOp::create(storeBuilder, reduce.getLoc(), storeBuilder.getI32Type(), index);
-        Value pointer = spirv::AccessChainOp::create(storeBuilder, reduce.getLoc(), buffer, ValueRange{converted});
-        spirv::StoreOp::create(storeBuilder, reduce.getLoc(), pointer, stored);
-    };
-    Value threadX = gpu::ThreadIdOp::create(builder, reduce.getLoc(), gpu::Dimension::x);
-    Value threadY = gpu::ThreadIdOp::create(builder, reduce.getLoc(), gpu::Dimension::y);
-    Value threadZ = gpu::ThreadIdOp::create(builder, reduce.getLoc(), gpu::Dimension::z);
+    Value threadX = gpu::ThreadIdOp::create(builder, location, gpu::Dimension::x);
+    Value threadY = gpu::ThreadIdOp::create(builder, location, gpu::Dimension::y);
+    Value threadZ = gpu::ThreadIdOp::create(builder, location, gpu::Dimension::z);
     Value linear = arith::AddIOp::create(
-        builder, reduce.getLoc(), threadX,
+        builder, location, threadX,
         arith::MulIOp::create(
-            builder, reduce.getLoc(),
-            arith::AddIOp::create(builder, reduce.getLoc(), threadY,
-                                  arith::MulIOp::create(builder, reduce.getLoc(), threadZ,
-                                                        arith::ConstantIndexOp::create(builder, reduce.getLoc(),
-                                                                                       workgroup.asArrayRef()[1]))),
-            arith::ConstantIndexOp::create(builder, reduce.getLoc(), workgroup.asArrayRef()[0])));
-    store(builder, value, linear);
-    gpu::BarrierOp::create(builder, reduce.getLoc());
-    uint64_t span = 1;
-    while (span < laneCount)
-        span *= 2;
-    for (uint64_t offset = span / 2; offset; offset /= 2) {
-        Value offsetValue = arith::ConstantIndexOp::create(builder, reduce.getLoc(), offset);
-        Value peer = arith::AddIOp::create(builder, reduce.getLoc(), linear, offsetValue);
-        Value active = arith::AndIOp::create(
-            builder, reduce.getLoc(),
-            arith::CmpIOp::create(builder, reduce.getLoc(), arith::CmpIPredicate::ult, linear, offsetValue),
-            arith::CmpIOp::create(builder, reduce.getLoc(), arith::CmpIPredicate::ult, peer,
-                                  arith::ConstantIndexOp::create(builder, reduce.getLoc(), laneCount)));
-        scf::IfOp accumulate = scf::IfOp::create(builder, reduce.getLoc(), active, false);
-        OpBuilder accumulateBuilder(accumulate.getThenRegion().front().getTerminator());
-        Value left = load(accumulateBuilder, linear);
-        Value right = load(accumulateBuilder, peer);
-        Value sum = arith::AddFOp::create(accumulateBuilder, reduce.getLoc(), left, right);
-        store(accumulateBuilder, sum, linear);
-        gpu::BarrierOp::create(builder, reduce.getLoc());
-    }
-    Value reduced = load(builder, arith::ConstantIndexOp::create(builder, reduce.getLoc(), 0));
-    return publishWorkgroupReduction(reduce, builder, storage, indices, reduced);
+            builder, location,
+            arith::AddIOp::create(
+                builder, location, threadY,
+                arith::MulIOp::create(builder, location, threadZ,
+                                      arith::ConstantIndexOp::create(builder, location, workgroup.asArrayRef()[1]))),
+            arith::ConstantIndexOp::create(builder, location, workgroup.asArrayRef()[0])));
+    bool reducedBefore = false;
+    const auto reduceScalar = [&](Value scalar) -> FailureOr<Value> {
+        Type type = scalar.getType();
+        const unsigned elementBytes = type.getIntOrFloatBitWidth() / 8;
+        auto arrayType = spirv::ArrayType::get(type, static_cast<unsigned>(laneCount), elementBytes);
+        auto pointerType = spirv::PointerType::get(arrayType, spirv::StorageClass::Workgroup);
+        const std::string globalName =
+            (Twine("__vernon_workgroup_reduce_") + kernel.getName() + "_f" + Twine(type.getIntOrFloatBitWidth())).str();
+        spirv::GlobalVariableOp global;
+        for (spirv::GlobalVariableOp candidate : gpuModule.getOps<spirv::GlobalVariableOp>())
+            if (candidate.getSymName() == globalName) {
+                global = candidate;
+                break;
+            }
+        if (global && global.getType() != pointerType) {
+            reduce.emitError("reused workgroup reduction scratch has an incompatible type");
+            return failure();
+        }
+        if (!global) {
+            OpBuilder globalBuilder(kernel);
+            global = spirv::GlobalVariableOp::create(globalBuilder, location, pointerType, globalName,
+                                                     FlatSymbolRefAttr(), IntegerAttr(), IntegerAttr(), IntegerAttr(),
+                                                     StringAttr(), spirv::LinkageAttributesAttr());
+        }
+        Value buffer = spirv::AddressOfOp::create(builder, location, global);
+        auto load = [&](OpBuilder &loadBuilder, Value index) -> Value {
+            Value converted = arith::IndexCastUIOp::create(loadBuilder, location, loadBuilder.getI32Type(), index);
+            Value pointer = spirv::AccessChainOp::create(loadBuilder, location, buffer, ValueRange{converted});
+            return spirv::LoadOp::create(loadBuilder, location, pointer);
+        };
+        auto store = [&](OpBuilder &storeBuilder, Value stored, Value index) {
+            Value converted = arith::IndexCastUIOp::create(storeBuilder, location, storeBuilder.getI32Type(), index);
+            Value pointer = spirv::AccessChainOp::create(storeBuilder, location, buffer, ValueRange{converted});
+            spirv::StoreOp::create(storeBuilder, location, pointer, stored);
+        };
+        // Every lane reads the previous scalar's sum from slot 0 before any lane overwrites the scratch.
+        if (reducedBefore)
+            gpu::BarrierOp::create(builder, location);
+        reducedBefore = true;
+        store(builder, scalar, linear);
+        gpu::BarrierOp::create(builder, location);
+        uint64_t span = 1;
+        while (span < laneCount)
+            span *= 2;
+        for (uint64_t offset = span / 2; offset; offset /= 2) {
+            Value offsetValue = arith::ConstantIndexOp::create(builder, location, offset);
+            Value peer = arith::AddIOp::create(builder, location, linear, offsetValue);
+            Value active = arith::AndIOp::create(
+                builder, location,
+                arith::CmpIOp::create(builder, location, arith::CmpIPredicate::ult, linear, offsetValue),
+                arith::CmpIOp::create(builder, location, arith::CmpIPredicate::ult, peer,
+                                      arith::ConstantIndexOp::create(builder, location, laneCount)));
+            scf::IfOp accumulate = scf::IfOp::create(builder, location, active, false);
+            OpBuilder accumulateBuilder(accumulate.getThenRegion().front().getTerminator());
+            Value left = load(accumulateBuilder, linear);
+            Value right = load(accumulateBuilder, peer);
+            Value sum = arith::AddFOp::create(accumulateBuilder, location, left, right);
+            store(accumulateBuilder, sum, linear);
+            gpu::BarrierOp::create(builder, location);
+        }
+        return load(builder, arith::ConstantIndexOp::create(builder, location, 0));
+    };
+    FailureOr<Value> reduced = reduceScalars(builder, location, value, reduceScalar);
+    if (failed(reduced))
+        return reduce.emitError("workgroup reduction requires floating-point scalars");
+    return publishWorkgroupReduction(reduce, builder, storage, indices, *reduced);
 }
 
 Type convertStorageLeaf(Type type, bool useSpirvStorage) {
@@ -165,6 +229,66 @@ Type convertStorageLeaf(Type type, bool useSpirvStorage) {
         return MemRefType::get({ShapedType::kDynamic}, type);
     return MemRefType::get({ShapedType::kDynamic}, type, AffineMap(),
                            spirv::StorageClassAttr::get(type.getContext(), spirv::StorageClass::StorageBuffer));
+}
+
+bool isWordBufferScalar(Type type) {
+    if (!type.isIntOrFloat())
+        return false;
+    const unsigned width = type.getIntOrFloatBitWidth();
+    return width == 1 || width == 8 || width == 16 || width == 32 || width == 64;
+}
+
+// Struct, Tuple, and aggregate Tensor Values reach a GPU kernel as one buffer of 32-bit words holding their
+// canonical bytes, so each scalar is extracted from the words that contain it. Canonical alignment equals scalar
+// size, so a sub-word scalar (bool is one byte) never straddles a word and a 64-bit scalar starts on a word.
+FailureOr<SmallVector<Value>> loadWordBufferScalars(Value words, uint64_t recordByteOffset,
+                                                    const ValueAbiLayout &layout, OpBuilder &builder,
+                                                    Location location) {
+    constexpr uint64_t wordBytes = sizeof(uint32_t);
+    auto loadWord = [&](uint64_t wordIndex) -> Value {
+        Value index = arith::ConstantIndexOp::create(builder, location, static_cast<int64_t>(wordIndex));
+        return memref::LoadOp::create(builder, location, words, index);
+    };
+    SmallVector<Value> scalars;
+    for (const ValueAbiLeaf &leaf : layout.leaves) {
+        if (!isWordBufferScalar(leaf.scalarType))
+            return failure();
+        const unsigned width = leaf.scalarType.getIntOrFloatBitWidth();
+        const uint64_t scalarBytes = std::max<uint64_t>(width / 8, 1);
+        for (uint64_t scalar = 0; scalar < leaf.scalarCount; ++scalar) {
+            const uint64_t byteOffset = recordByteOffset + leaf.byteOffset + scalar * scalarBytes;
+            const uint64_t byteInWord = byteOffset % wordBytes;
+            if (scalarBytes >= wordBytes ? byteInWord != 0 : byteInWord + scalarBytes > wordBytes)
+                return failure();
+            Value bits;
+            if (width == 64) {
+                Type i64 = builder.getI64Type();
+                Value low = arith::ExtUIOp::create(builder, location, i64, loadWord(byteOffset / wordBytes));
+                Value high = arith::ExtUIOp::create(builder, location, i64, loadWord(byteOffset / wordBytes + 1));
+                Value shiftedHigh = arith::ShLIOp::create(builder, location, high,
+                                                          arith::ConstantIntOp::create(builder, location, 32, 64));
+                bits = arith::OrIOp::create(builder, location, shiftedHigh, low);
+            } else {
+                bits = loadWord(byteOffset / wordBytes);
+                if (byteInWord != 0)
+                    bits = arith::ShRUIOp::create(
+                        builder, location, bits,
+                        arith::ConstantIntOp::create(builder, location, static_cast<int64_t>(byteInWord) * 8, 32));
+                if (width == 1) {
+                    Value byte = arith::AndIOp::create(builder, location, bits,
+                                                       arith::ConstantIntOp::create(builder, location, 0xff, 32));
+                    bits = arith::CmpIOp::create(builder, location, arith::CmpIPredicate::ne, byte,
+                                                 arith::ConstantIntOp::create(builder, location, 0, 32));
+                } else if (width < 32) {
+                    bits = arith::TruncIOp::create(builder, location, builder.getIntegerType(width), bits);
+                }
+            }
+            if (isa<FloatType>(leaf.scalarType))
+                bits = arith::BitcastOp::create(builder, location, leaf.scalarType, bits);
+            scalars.push_back(bits);
+        }
+    }
+    return scalars;
 }
 
 struct PhysicalLoadConversion final : OpConversionPattern<PhysicalLoadOp> {
@@ -250,6 +374,54 @@ struct PhysicalAtomicConversion final : OpConversionPattern<PhysicalAtomicOp> {
     }
 };
 
+void addStorageLeafConversions(TypeConverter &converter, ModuleOp module, bool useSpirvStorage) {
+    converter.addConversion([](Type type) { return type; });
+    converter.addConversion([module, useSpirvStorage](TensorViewType view, SmallVectorImpl<Type> &converted) {
+        FailureOr<ValueAbiLayout> layout = getValueStorageLayout(view.getElementType(), module);
+        if (failed(layout) || layout->leaves.empty())
+            return failure();
+        for (const ValueAbiLeaf &leaf : layout->leaves)
+            converted.push_back(convertStorageLeaf(leaf.scalarType, useSpirvStorage));
+        return success();
+    });
+}
+
+// Replaces each TensorView argument of `function` with its storage leaves, and passes the leaves to the helpers it
+// calls with views.
+LogicalResult convertStorageToLeaves(Operation *function, TypeConverter &converter) {
+    MLIRContext *context = function->getContext();
+    RewritePatternSet patterns(context);
+    patterns.add<PhysicalLoadConversion, PhysicalStoreConversion, PhysicalAtomicConversion>(converter, context);
+    populateFunctionOpInterfaceTypeConversionPattern<gpu::GPUFuncOp>(patterns, converter);
+    populateFunctionOpInterfaceTypeConversionPattern<func::FuncOp>(patterns, converter);
+    populateCallOpTypeConversionPattern(patterns, converter);
+    populateReturnOpTypeConversionPattern(patterns, converter);
+
+    ConversionTarget target(*context);
+    auto isNonResourceStorage = [](Value storage) {
+        while (auto cast = storage.getDefiningOp<UnrealizedConversionCastOp>()) {
+            if (cast.getInputs().size() != 1)
+                break;
+            storage = cast.getInputs().front();
+        }
+        return !isa<BlockArgument>(storage);
+    };
+    target.addDynamicallyLegalOp<PhysicalLoadOp>(
+        [&](PhysicalLoadOp op) { return isNonResourceStorage(op.getStorage()); });
+    target.addDynamicallyLegalOp<PhysicalStoreOp>(
+        [&](PhysicalStoreOp op) { return isNonResourceStorage(op.getStorage()); });
+    target.addDynamicallyLegalOp<PhysicalAtomicOp>(
+        [&](PhysicalAtomicOp op) { return isNonResourceStorage(op.getStorage()); });
+    target.addDynamicallyLegalOp<gpu::GPUFuncOp>(
+        [&](gpu::GPUFuncOp op) { return converter.isSignatureLegal(op.getFunctionType()); });
+    target.addDynamicallyLegalOp<func::FuncOp>(
+        [&](func::FuncOp op) { return converter.isSignatureLegal(op.getFunctionType()); });
+    target.addDynamicallyLegalOp<func::CallOp, func::ReturnOp>([&](Operation *op) { return converter.isLegal(op); });
+    target.addIllegalOp<ReduceSumOp, ScatterAddOp>();
+    target.markUnknownOpDynamicallyLegal([](Operation *) { return true; });
+    return applyPartialConversion(function, target, std::move(patterns));
+}
+
 struct VernonToGPUPass : public PassWrapper<VernonToGPUPass, OperationPass<ModuleOp>> {
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(VernonToGPUPass)
 
@@ -313,6 +485,21 @@ struct VernonToGPUPass : public PassWrapper<VernonToGPUPass, OperationPass<Modul
         }
         OpBuilder moduleBuilder = OpBuilder::atBlockBegin(gpuModule.getBody());
 
+        // Helpers preparation kept are called by the kernels' bodies, so they move into the kernels' symbol table.
+        SmallVector<func::FuncOp> helpers;
+        OpBuilder helperBuilder = OpBuilder::atBlockEnd(gpuModule.getBody());
+        for (func::FuncOp function : module.getOps<func::FuncOp>())
+            if (!function->hasAttr(kEntryAttrName) && !function.isDeclaration()) {
+                auto helper = cast<func::FuncOp>(helperBuilder.clone(*function));
+                if (!useSpirvStorage) {
+                    // LLVM inlines each into its callers, so the kernels' code is the fully inlined code.
+                    helper->setAttr("llvm.linkage",
+                                    LLVM::LinkageAttr::get(module.getContext(), LLVM::Linkage::Internal));
+                    helper->setAttr("always_inline", helperBuilder.getUnitAttr());
+                }
+                helpers.push_back(helper);
+            }
+
         for (func::FuncOp source : computeEntries) {
             if (failed(appendTensorViewMetadataArgument(source))) {
                 source.emitError("cannot materialize aggregate TensorView metadata input");
@@ -322,6 +509,11 @@ struct VernonToGPUPass : public PassWrapper<VernonToGPUPass, OperationPass<Modul
             const MetadataPhysicalProfile metadataProfile = useSpirvStorage
                                                                 ? MetadataPhysicalProfile::PortableShaderMetadataI32
                                                                 : MetadataPhysicalProfile::CudaKernelMetadata;
+            // Runtime packs Tensor-by-value bytes with the profile it selects per backend, so the prologue must
+            // reload them with the same strides; native matrices are column-major only in the std430 layout.
+            const PhysicalAbiProfile inlineTensorProfile = useSpirvStorage
+                                                               ? PhysicalAbiProfile::VulkanStd430StorageBuffer
+                                                               : PhysicalAbiProfile::CudaKernelParameter;
             if (failed(semanticMetadata)) {
                 source.emitError("cannot build target TensorView metadata ABI plan");
                 return signalPassFailure();
@@ -334,8 +526,8 @@ struct VernonToGPUPass : public PassWrapper<VernonToGPUPass, OperationPass<Modul
             SmallVector<Type> kernelArgumentTypes;
             DenseMap<unsigned, std::pair<unsigned, unsigned>> sourceArgumentRanges;
             SmallVector<InlineTensorArgument> inlineTensorArguments;
-            DenseMap<unsigned, TensorType> aggregateTensorArguments;
-            SmallVector<std::pair<unsigned, std::pair<unsigned, unsigned>>> resourceBindings;
+            DenseMap<unsigned, Type> aggregateValueArguments;
+            SmallVector<unsigned> resourceArguments;
             std::optional<unsigned> metadataSourceIndex;
             std::optional<unsigned> metadataKernelIndex;
             DictionaryAttr metadataKernelAttrs;
@@ -356,32 +548,30 @@ struct VernonToGPUPass : public PassWrapper<VernonToGPUPass, OperationPass<Modul
                     metadataSourceIndex = index;
                     metadataKernelIndex = kernelIndex;
                     if (useSpirvStorage)
-                        resourceBindings.emplace_back(kernelIndex, std::make_pair(0u, kernelIndex));
+                        resourceArguments.push_back(kernelIndex);
+                    continue;
+                }
+                if (!attrs.builtin && isa<TensorType, StructType, TupleType>(type)) {
+                    auto tensor = dyn_cast<TensorType>(type);
+                    FailureOr<ValueAbiLayout> layout =
+                        getValueStorageLayout(tensor ? tensor.getElementType() : type, module);
+                    if (failed(layout) || layout->leaves.empty() ||
+                        !llvm::all_of(layout->leaves,
+                                      [](const ValueAbiLeaf &leaf) { return isWordBufferScalar(leaf.scalarType); })) {
+                        source.emitError() << "cannot lower aggregate Value argument #" << index
+                                           << ": its leaves must be bool or 8-, 16-, 32-, or 64-bit scalars";
+                        return signalPassFailure();
+                    }
+                    unsigned kernelIndex = kernelArgumentTypes.size();
+                    kernelArgumentTypes.push_back(convertStorageLeaf(moduleBuilder.getI32Type(), useSpirvStorage));
+                    resourceArguments.push_back(kernelIndex);
+                    sourceArgumentRanges[index] = {kernelIndex, 1};
+                    aggregateValueArguments[index] = type;
                     continue;
                 }
                 if (!attrs.builtin) {
-                    if (auto tensor = dyn_cast<TensorType>(type)) {
-                        FailureOr<ValueAbiLayout> layout = getValueStorageLayout(tensor.getElementType(), module);
-                        if (failed(layout) || layout->leaves.empty() || layout->size % sizeof(uint32_t) != 0 ||
-                            llvm::any_of(layout->leaves, [](const ValueAbiLeaf &leaf) {
-                                return leaf.scalarType.getIntOrFloatBitWidth() != 32 ||
-                                       leaf.byteOffset % sizeof(uint32_t) != 0;
-                            })) {
-                            source.emitError() << "cannot lower aggregate Tensor-by-value argument #" << index;
-                            return signalPassFailure();
-                        }
-                        unsigned kernelIndex = kernelArgumentTypes.size();
-                        kernelArgumentTypes.push_back(convertStorageLeaf(moduleBuilder.getI32Type(), useSpirvStorage));
-                        resourceBindings.emplace_back(kernelIndex, std::make_pair(0u, kernelIndex));
-                        sourceArgumentRanges[index] = {kernelIndex, 1};
-                        aggregateTensorArguments[index] = tensor;
-                        continue;
-                    }
-                }
-                if (!attrs.builtin) {
                     if (auto tensor = dyn_cast<RankedTensorType>(type)) {
-                        FailureOr<ByteTransportPlan> layout =
-                            getByteTransportPlan(tensor, module, PhysicalAbiProfile::VulkanStd430StorageBuffer);
+                        FailureOr<ByteTransportPlan> layout = getByteTransportPlan(tensor, module, inlineTensorProfile);
                         if (failed(layout) ||
                             layout->root->byteStrides.size() != static_cast<size_t>(tensor.getRank())) {
                             source.emitError() << "compute Tensor-by-value argument #" << index
@@ -390,17 +580,16 @@ struct VernonToGPUPass : public PassWrapper<VernonToGPUPass, OperationPass<Modul
                         }
                         unsigned kernelIndex = kernelArgumentTypes.size();
                         kernelArgumentTypes.push_back(convertStorageLeaf(tensor.getElementType(), useSpirvStorage));
-                        resourceBindings.emplace_back(kernelIndex, std::make_pair(0u, kernelIndex));
+                        resourceArguments.push_back(kernelIndex);
                         inlineTensorArguments.push_back({static_cast<unsigned>(index), kernelIndex, tensor});
                         continue;
                     }
                 }
                 if (kind && kind.getValue() == "resource") {
-                    if (isa<TextureType>(type)) {
+                    if (isa<TextureType, SamplerType>(type)) {
                         unsigned kernelIndex = kernelArgumentTypes.size();
-                        auto descriptorSet = cast<IntegerAttr>(attrs.descriptorSet);
                         kernelArgumentTypes.push_back(type);
-                        resourceBindings.emplace_back(kernelIndex, std::make_pair(descriptorSet.getInt(), kernelIndex));
+                        resourceArguments.push_back(kernelIndex);
                         sourceArgumentRanges[index] = {kernelIndex, 1};
                         continue;
                     }
@@ -412,9 +601,8 @@ struct VernonToGPUPass : public PassWrapper<VernonToGPUPass, OperationPass<Modul
                         return signalPassFailure();
                     }
                     unsigned kernelIndex = kernelArgumentTypes.size();
-                    auto descriptorSet = cast<IntegerAttr>(attrs.descriptorSet);
                     kernelArgumentTypes.push_back(view);
-                    resourceBindings.emplace_back(kernelIndex, std::make_pair(descriptorSet.getInt(), kernelIndex));
+                    resourceArguments.push_back(kernelIndex);
                     sourceArgumentRanges[index] = {kernelIndex, 1};
                 } else if (!attrs.builtin && (type.isIntOrIndexOrFloat() || isa<mlir::VectorType>(type))) {
                     unsigned kernelIndex = kernelArgumentTypes.size();
@@ -426,12 +614,12 @@ struct VernonToGPUPass : public PassWrapper<VernonToGPUPass, OperationPass<Modul
             auto kernel = gpu::GPUFuncOp::create(moduleBuilder, source.getLoc(), source.getSymName(), functionType);
             kernel->setAttr(gpu::GPUDialect::getKernelFuncAttrName(), moduleBuilder.getUnitAttr());
             for (const auto &[sourceIndex, range] : sourceArgumentRanges) {
-                for (StringRef name : {"vernon.autodiff_role", "vernon.autodiff_source", "vernon.autodiff_carrier"})
+                for (StringRef name : {"vernon.autodiff_role", "vernon.autodiff_source"})
                     if (Attribute value = source.getArgAttr(sourceIndex, name))
                         for (unsigned offset = 0; offset < range.second; ++offset)
                             kernel.setArgAttr(range.first + offset, name, value);
                 if (auto texture = dyn_cast<TextureType>(source.getArgument(sourceIndex).getType()))
-                    kernel.setArgAttr(range.first, "vernon.texture_access",
+                    kernel.setArgAttr(range.first, kResourceAccessAttrName,
                                       moduleBuilder.getStringAttr(texture.getAccess()));
             }
             if (metadataKernelIndex) {
@@ -491,45 +679,39 @@ struct VernonToGPUPass : public PassWrapper<VernonToGPUPass, OperationPass<Modul
             IRMapping mapping;
             for (auto [sourceIndex, range] : sourceArgumentRanges) {
                 Value first = entry->getArgument(range.first);
-                auto aggregateTensor = aggregateTensorArguments.find(sourceIndex);
-                if (aggregateTensor != aggregateTensorArguments.end()) {
-                    FailureOr<ValueAbiLayout> layout =
-                        getValueStorageLayout(aggregateTensor->second.getElementType(), module);
-                    if (failed(layout) || layout->size % sizeof(uint32_t) != 0)
+                auto aggregate = aggregateValueArguments.find(sourceIndex);
+                if (aggregate != aggregateValueArguments.end()) {
+                    auto tensor = dyn_cast<TensorType>(aggregate->second);
+                    Type elementType = tensor ? tensor.getElementType() : aggregate->second;
+                    FailureOr<ValueAbiLayout> layout = getValueStorageLayout(elementType, module);
+                    if (failed(layout) || layout->alignment == 0)
                         return signalPassFailure();
-                    Value recordStride = arith::ConstantIndexOp::create(
-                        bodyBuilder, source.getLoc(), static_cast<int64_t>(layout->size / sizeof(uint32_t)));
+                    const uint64_t recordStride = llvm::alignTo(layout->size, layout->alignment);
                     int64_t elementCount = 1;
-                    for (int64_t dimension : aggregateTensor->second.getShape())
-                        elementCount *= dimension;
+                    if (tensor)
+                        for (int64_t dimension : tensor.getShape())
+                            elementCount *= dimension;
                     SmallVector<Value> elements;
                     for (int64_t index = 0; index < elementCount; ++index) {
-                        Value recordIndex = arith::ConstantIndexOp::create(bodyBuilder, source.getLoc(), index);
-                        Value recordBase =
-                            arith::MulIOp::create(bodyBuilder, source.getLoc(), recordIndex, recordStride);
-                        SmallVector<Value> scalars;
-                        for (const ValueAbiLeaf &leaf : layout->leaves)
-                            for (uint64_t scalar = 0; scalar < leaf.scalarCount; ++scalar) {
-                                const uint64_t word = leaf.byteOffset / sizeof(uint32_t) + scalar;
-                                Value wordOffset = arith::ConstantIndexOp::create(bodyBuilder, source.getLoc(),
-                                                                                  static_cast<int64_t>(word));
-                                Value wordIndex =
-                                    arith::AddIOp::create(bodyBuilder, source.getLoc(), recordBase, wordOffset);
-                                Value loaded = memref::LoadOp::create(bodyBuilder, source.getLoc(), first, wordIndex);
-                                if (leaf.scalarType.isF32())
-                                    loaded =
-                                        arith::BitcastOp::create(bodyBuilder, source.getLoc(), leaf.scalarType, loaded);
-                                scalars.push_back(loaded);
-                            }
-                        FailureOr<Value> element = buildAggregateValueFromScalars(
-                            aggregateTensor->second.getElementType(), scalars, module, bodyBuilder, source.getLoc());
-                        if (failed(element))
+                        FailureOr<SmallVector<Value>> scalars = loadWordBufferScalars(
+                            first, static_cast<uint64_t>(index) * recordStride, *layout, bodyBuilder, source.getLoc());
+                        FailureOr<Value> element = failed(scalars)
+                                                       ? FailureOr<Value>(failure())
+                                                       : buildAggregateValueFromScalars(elementType, *scalars, module,
+                                                                                        bodyBuilder, source.getLoc());
+                        if (failed(element)) {
+                            source.emitError() << "cannot rebuild aggregate Value argument #" << sourceIndex;
                             return signalPassFailure();
+                        }
                         elements.push_back(*element);
+                    }
+                    if (!tensor) {
+                        mapping.map(source.getArgument(sourceIndex), elements.front());
+                        continue;
                     }
                     OperationState state(source.getLoc(), IntrinsicOp::getOperationName());
                     state.addOperands(elements);
-                    state.addTypes(aggregateTensor->second);
+                    state.addTypes(tensor);
                     state.addAttribute("name", bodyBuilder.getStringAttr("construct"));
                     mapping.map(source.getArgument(sourceIndex), bodyBuilder.create(state)->getResult(0));
                     continue;
@@ -543,8 +725,7 @@ struct VernonToGPUPass : public PassWrapper<VernonToGPUPass, OperationPass<Modul
             }
             for (const InlineTensorArgument &inlineTensor : inlineTensorArguments) {
                 RankedTensorType tensor = inlineTensor.type;
-                FailureOr<ByteTransportPlan> layout =
-                    getByteTransportPlan(tensor, module, PhysicalAbiProfile::VulkanStd430StorageBuffer);
+                FailureOr<ByteTransportPlan> layout = getByteTransportPlan(tensor, module, inlineTensorProfile);
                 if (failed(layout) || layout->root->byteStrides.size() != static_cast<size_t>(tensor.getRank()))
                     return signalPassFailure();
                 const uint64_t elementSize = std::max<uint64_t>(tensor.getElementType().getIntOrFloatBitWidth() / 8, 1);
@@ -608,21 +789,96 @@ struct VernonToGPUPass : public PassWrapper<VernonToGPUPass, OperationPass<Modul
                 }
             }
 
-            for (Operation &operation : source.front()) {
-                if (isa<func::ReturnOp>(operation)) {
-                    gpu::ReturnOp::create(bodyBuilder, operation.getLoc());
-                    continue;
+            // A TensorView's strides are kernel parameters, so every access multiplies by them. On CUDA the body is
+            // emitted twice under a uniform branch on whether every innermost stride is 1, and the first copy reads
+            // those strides as the constant 1. Both copies compute the same addresses. Workgroup storage reserved at
+            // the body's top level is reserved once, before the branch. Kernels with barriers, nested workgroup
+            // storage or workgroup reductions keep one copy: their lowering assumes the body is the function's.
+            SmallVector<int64_t> unitStrideMembers;
+            if (unitStrideVersions && !useSpirvStorage && metadataKernelIndex && metadataSourceIndex) {
+                bool versionable = true;
+                source.walk([&](Operation *operation) {
+                    if (isa<BarrierOp>(operation) ||
+                        (isa<WorkgroupAllocOp>(operation) && operation->getBlock() != &source.front()) ||
+                        (isa<ReduceSumOp>(operation) && operation->hasAttr(kAccumulationStrategyAttrName)))
+                        versionable = false;
+                });
+                for (const SemanticMetadataField &field : (*semanticMetadata)->getFields()) {
+                    if (!versionable || field.identity.kind != MetadataFieldKind::Stride || !field.identity.dimension ||
+                        field.identity.argumentIndex >= source.getNumArguments())
+                        continue;
+                    auto view = dyn_cast<TensorViewType>(source.getArgumentTypes()[field.identity.argumentIndex]);
+                    if (view && *field.identity.dimension + 1 == view.getShape().size())
+                        unitStrideMembers.push_back(field.ordinal);
                 }
-                if (auto reduce = dyn_cast<ReduceSumOp>(operation);
-                    reduce && reduce->hasAttr(kAccumulationStrategyAttrName)) {
-                    if (failed(lowerWorkgroupReduction(reduce, bodyBuilder, mapping, useSpirvWorkgroupReduction)))
-                        return signalPassFailure();
-                    continue;
+            }
+            scf::IfOp unitStrides;
+            if (!unitStrideMembers.empty()) {
+                Value carrier = entry->getArgument(*metadataKernelIndex);
+                auto carrierType = cast<TupleType>(carrier.getType());
+                Value allUnit;
+                for (int64_t member : unitStrideMembers) {
+                    OperationState state(source.getLoc(), TupleGetOp::getOperationName());
+                    state.addOperands(carrier);
+                    state.addTypes(carrierType.getType(member));
+                    state.addAttribute("index", bodyBuilder.getI64IntegerAttr(member));
+                    Value stride = bodyBuilder.create(state)->getResult(0);
+                    Value one = arith::ConstantOp::create(bodyBuilder, source.getLoc(),
+                                                          bodyBuilder.getIntegerAttr(stride.getType(), 1));
+                    Value unit =
+                        arith::CmpIOp::create(bodyBuilder, source.getLoc(), arith::CmpIPredicate::eq, stride, one);
+                    allUnit = allUnit ? arith::AndIOp::create(bodyBuilder, source.getLoc(), allUnit, unit) : unit;
                 }
-                bodyBuilder.clone(operation, mapping);
+                for (Operation &operation : source.front())
+                    if (isa<WorkgroupAllocOp>(operation))
+                        bodyBuilder.clone(operation, mapping);
+                unitStrides = scf::IfOp::create(bodyBuilder, source.getLoc(), allUnit, /*withElseRegion=*/true);
+                for (Region *region : {&unitStrides.getThenRegion(), &unitStrides.getElseRegion()}) {
+                    OpBuilder branchBuilder = OpBuilder::atBlockTerminator(&region->front());
+                    IRMapping branchMapping = mapping;
+                    for (Operation &operation : source.front())
+                        if (!isa<func::ReturnOp, WorkgroupAllocOp>(operation))
+                            branchBuilder.clone(operation, branchMapping);
+                }
+                gpu::ReturnOp::create(bodyBuilder, source.getLoc());
+            } else {
+                for (Operation &operation : source.front()) {
+                    if (isa<func::ReturnOp>(operation)) {
+                        gpu::ReturnOp::create(bodyBuilder, operation.getLoc());
+                        continue;
+                    }
+                    if (auto reduce = dyn_cast<ReduceSumOp>(operation);
+                        reduce && reduce->hasAttr(kAccumulationStrategyAttrName)) {
+                        if (failed(lowerWorkgroupReduction(reduce, bodyBuilder, mapping, useSpirvWorkgroupReduction)))
+                            return signalPassFailure();
+                        continue;
+                    }
+                    bodyBuilder.clone(operation, mapping);
+                }
             }
             if (failed(materializeTensorViewProjections(kernel)))
                 return signalPassFailure();
+            if (unitStrides) {
+                const llvm::DenseSet<int64_t> members(unitStrideMembers.begin(), unitStrideMembers.end());
+                SmallVector<TupleGetOp> unitReads;
+                unitStrides.getThenRegion().walk([&](TupleGetOp read) {
+                    auto input = dyn_cast<BlockArgument>(read.getInput());
+                    if (input && input.getOwner() == &kernel.front() && input.getArgNumber() == *metadataKernelIndex &&
+                        members.contains(read.getIndex()))
+                        unitReads.push_back(read);
+                });
+                for (TupleGetOp read : unitReads) {
+                    OpBuilder readBuilder(read);
+                    Type type = read.getResult().getType();
+                    Value one =
+                        type.isIndex()
+                            ? arith::ConstantIndexOp::create(readBuilder, read.getLoc(), 1).getResult()
+                            : arith::ConstantOp::create(readBuilder, read.getLoc(), readBuilder.getIntegerAttr(type, 1))
+                                  .getResult();
+                    read.getResult().replaceAllUsesWith(one);
+                    read.erase();
+                }
+            }
             SmallVector<TupleGetOp> nestedMetadataReads;
             kernel.walk([&](TupleGetOp read) {
                 auto input = dyn_cast<BlockArgument>(read.getInput());
@@ -650,45 +906,10 @@ struct VernonToGPUPass : public PassWrapper<VernonToGPUPass, OperationPass<Modul
             }
 
             TypeConverter storageConverter;
-            storageConverter.addConversion([](Type type) { return type; });
-            storageConverter.addConversion([&](TensorViewType view, SmallVectorImpl<Type> &converted) {
-                FailureOr<ValueAbiLayout> layout = getValueStorageLayout(view.getElementType(), module);
-                if (failed(layout) || layout->leaves.empty())
-                    return failure();
-                for (const ValueAbiLeaf &leaf : layout->leaves)
-                    converted.push_back(convertStorageLeaf(leaf.scalarType, useSpirvStorage));
-                return success();
-            });
-
-            if (llvm::any_of(kernelArgumentTypes, [](Type type) { return isa<TensorViewType>(type); })) {
-                RewritePatternSet storagePatterns(module.getContext());
-                storagePatterns.add<PhysicalLoadConversion, PhysicalStoreConversion, PhysicalAtomicConversion>(
-                    storageConverter, module.getContext());
-                populateFunctionOpInterfaceTypeConversionPattern<gpu::GPUFuncOp>(storagePatterns, storageConverter);
-
-                ConversionTarget storageTarget(*module.getContext());
-                auto isNonResourceStorage = [](Value storage) {
-                    while (auto cast = storage.getDefiningOp<UnrealizedConversionCastOp>()) {
-                        if (cast.getInputs().size() != 1)
-                            break;
-                        storage = cast.getInputs().front();
-                    }
-                    return !isa<BlockArgument>(storage);
-                };
-                storageTarget.addDynamicallyLegalOp<PhysicalLoadOp>(
-                    [&](PhysicalLoadOp op) { return isNonResourceStorage(op.getStorage()); });
-                storageTarget.addDynamicallyLegalOp<PhysicalStoreOp>(
-                    [&](PhysicalStoreOp op) { return isNonResourceStorage(op.getStorage()); });
-                storageTarget.addDynamicallyLegalOp<PhysicalAtomicOp>(
-                    [&](PhysicalAtomicOp op) { return isNonResourceStorage(op.getStorage()); });
-                storageTarget.addDynamicallyLegalOp<gpu::GPUFuncOp>([&](gpu::GPUFuncOp function) {
-                    return storageConverter.isSignatureLegal(function.getFunctionType());
-                });
-                storageTarget.addIllegalOp<ReduceSumOp, ScatterAddOp>();
-                storageTarget.markUnknownOpDynamicallyLegal([](Operation *) { return true; });
-                if (failed(applyPartialConversion(kernel, storageTarget, std::move(storagePatterns))))
-                    return signalPassFailure();
-            }
+            addStorageLeafConversions(storageConverter, module, useSpirvStorage);
+            if (llvm::any_of(kernelArgumentTypes, [](Type type) { return isa<TensorViewType>(type); }) &&
+                failed(convertStorageToLeaves(kernel, storageConverter)))
+                return signalPassFailure();
 
             SmallVector<std::pair<unsigned, unsigned>> convertedArgumentRanges;
             unsigned convertedIndex = 0;
@@ -711,7 +932,7 @@ struct VernonToGPUPass : public PassWrapper<VernonToGPUPass, OperationPass<Modul
                 for (NamedAttribute attribute : metadataKernelAttrs)
                     kernel.setArgAttr(first, attribute.getName(), attribute.getValue());
             }
-            for (auto [originalIndex, binding] : resourceBindings) {
+            for (unsigned originalIndex : resourceArguments) {
                 if (originalIndex >= convertedArgumentRanges.size()) {
                     source.emitError() << "resource argument index " << originalIndex
                                        << " exceeds converted kernel signature size " << convertedArgumentRanges.size();
@@ -725,18 +946,31 @@ struct VernonToGPUPass : public PassWrapper<VernonToGPUPass, OperationPass<Modul
                                            << " exceeds kernel argument count " << kernel.getNumArguments();
                         return signalPassFailure();
                     }
-                    kernel.setArgAttr(
-                        index, spirv::getInterfaceVarABIAttrName(),
-                        spirv::getInterfaceVarABIAttr(binding.first, index, std::nullopt, source.getContext()));
+                    kernel.setArgAttr(index, spirv::getInterfaceVarABIAttrName(),
+                                      spirv::getInterfaceVarABIAttr(0, index, std::nullopt, source.getContext()));
                 }
             }
             if (useSpirvStorage) {
+                auto setStorageAccess = [&](unsigned originalIndex, StringRef access) {
+                    auto [first, count] = convertedArgumentRanges[originalIndex];
+                    for (unsigned offset = 0; offset < count; ++offset)
+                        kernel.setArgAttr(first + offset, kResourceAccessAttrName, moduleBuilder.getStringAttr(access));
+                };
+                for (auto [index, type] : llvm::enumerate(kernelArgumentTypes))
+                    if (auto view = dyn_cast<TensorViewType>(type))
+                        setStorageAccess(index, view.getAccess());
+                for (const InlineTensorArgument &inlineTensor : inlineTensorArguments)
+                    setStorageAccess(inlineTensor.kernelIndex, "read");
+                for (const auto &aggregate : aggregateValueArguments)
+                    setStorageAccess(sourceArgumentRanges[aggregate.first].first, "read");
                 for (unsigned index = 0; index < kernel.getNumArguments(); ++index) {
                     if (kernel.getArgAttr(index, spirv::getInterfaceVarABIAttrName()))
                         continue;
                     std::optional<spirv::StorageClass> storageClass;
-                    if (kernel.getArgument(index).getType().isIntOrIndexOrFloat())
+                    if (kernel.getArgument(index).getType().isIntOrIndexOrFloat()) {
                         storageClass = spirv::StorageClass::StorageBuffer;
+                        kernel.setArgAttr(index, kResourceAccessAttrName, moduleBuilder.getStringAttr("read"));
+                    }
                     kernel.setArgAttr(index, spirv::getInterfaceVarABIAttrName(),
                                       spirv::getInterfaceVarABIAttr(0, index, storageClass, source.getContext()));
                 }
@@ -745,6 +979,13 @@ struct VernonToGPUPass : public PassWrapper<VernonToGPUPass, OperationPass<Modul
             if (failed(lowerGpuAggregateWorkgroupStorage(kernel, module)))
                 return signalPassFailure();
         }
+
+        TypeConverter storageConverter;
+        addStorageLeafConversions(storageConverter, module, useSpirvStorage);
+        for (func::FuncOp helper : helpers)
+            if (failed(expandTensorViewMetadataCarrier(helper, gpuModule)) ||
+                failed(convertStorageToLeaves(helper, storageConverter)))
+                return signalPassFailure();
     }
 
     Option<bool> useSpirvStorage{*this, "use-spirv-storage", llvm::cl::desc("Use SPIR-V storage-buffer ABI types"),
@@ -752,6 +993,10 @@ struct VernonToGPUPass : public PassWrapper<VernonToGPUPass, OperationPass<Modul
     Option<bool> useSpirvWorkgroupReduction{
         *this, "use-spirv-workgroup-reduction",
         llvm::cl::desc("Lower workgroup reductions to explicit SPIR-V shared-memory trees"), llvm::cl::init(false)};
+    Option<bool> unitStrideVersions{
+        *this, "unit-stride-versions",
+        llvm::cl::desc("On CUDA, add a copy of each kernel body that reads innermost TensorView strides as 1"),
+        llvm::cl::init(true)};
 };
 
 } // namespace

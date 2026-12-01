@@ -12,7 +12,8 @@ WHEEL_PATTERN = re.compile(
 PYTHON_TAGS = {"cp311", "cp312", "cp313", "cp314"}
 PLATFORMS = {
     "windows-x64": lambda value: value == "win_amd64",
-    "linux-x64": lambda value: "manylinux" in value and value.endswith("_x86_64"),
+    "linux-x64": lambda value: value == "manylinux_2_17_x86_64.manylinux2014_x86_64",
+    "linux-arm64": lambda value: value == "manylinux_2_17_aarch64.manylinux2014_aarch64",
     "macos-arm64": lambda value: value == "macosx_15_0_arm64",
 }
 

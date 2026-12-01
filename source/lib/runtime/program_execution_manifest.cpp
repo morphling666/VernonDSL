@@ -1,5 +1,6 @@
 #include "program_execution_manifest.h"
 
+#include "VernonFormats.hpp"
 #include "content_hash.h"
 #include "shape_layout.h"
 #include "target_implementation_metadata.h"
@@ -62,6 +63,20 @@ bool uint32Value(const nlohmann::json &value, uint32_t &result) {
 
 bool digestValue(const nlohmann::json &value) {
     return value.is_string() && isSha256Hex(value.get_ref<const std::string &>());
+}
+
+bool sampleResultClassValue(const nlohmann::json &object, bool sampled, VernonImageSampleResultClass &result) {
+    result = VERNON_IMAGE_SAMPLE_NONE;
+    if (!object.contains("sample_result_class"))
+        return !sampled;
+    const nlohmann::json &value = object["sample_result_class"];
+    const std::optional<VernonImageSampleResultClass> parsed =
+        value.is_string() ? vernon::formats::parseSampleResultClass(value.get_ref<const std::string &>())
+                          : std::nullopt;
+    if (!sampled || !parsed)
+        return false;
+    result = *parsed;
+    return true;
 }
 
 bool uint64Value(const nlohmann::json &value, uint64_t &result) {
@@ -235,10 +250,12 @@ bool parseGraphicsPipelineState(const nlohmann::json &value, GraphicsPipelineSta
 }
 
 bool parseTextureFormat(const nlohmann::json &value, VernonTextureFormat &format) {
-    return enumName(value,
-                    {"rgba8_unorm", "rgba8_srgb", "rgba16_float", "rgba32_float", "r8_unorm", "r16_float", "r32_float",
-                     "rg8_unorm", "rgb8_unorm", "r11g11b10_float", "depth32_float", "depth32_float_stencil8"},
-                    format);
+    const vernon::formats::Format *entry =
+        value.is_string() ? vernon::formats::find(std::string_view(value.get_ref<const std::string &>())) : nullptr;
+    if (!entry)
+        return false;
+    format = entry->texture;
+    return true;
 }
 
 bool parseAttachmentSignature(const nlohmann::json &value, bool color, GraphicsAttachmentSignature &signature,
@@ -703,11 +720,11 @@ static bool parseProgram(const nlohmann::json &value, Program &program, Diagnost
                                              ? exactObject(descriptor,
                                                            {"tag", "dimension", "format", "sample_count", "mip_levels",
                                                             "array_layers", "aspects", "usage"},
-                                                           {}, diagnostic, path + "/descriptor")
+                                                           {"sample_result_class"}, diagnostic, path + "/descriptor")
                                              : exactObject(descriptor,
                                                            {"tag", "dimension", "extent", "format", "sample_count",
                                                             "mip_levels", "array_layers", "aspects", "usage"},
-                                                           {}, diagnostic, path + "/descriptor");
+                                                           {"sample_result_class"}, diagnostic, path + "/descriptor");
             if (!exactDescriptor || !descriptor["dimension"].is_string() ||
                 (!borrowedImage && (!descriptor["extent"].is_array() || descriptor["extent"].size() != 3)) ||
                 !descriptor["format"].is_string() ||
@@ -755,6 +772,13 @@ static bool parseProgram(const nlohmann::json &value, Program &program, Diagnost
                     return fail(diagnostic, "PROGRAM_NON_CANONICAL_ORDER", "parse", path + "/descriptor/" + key,
                                 "entries must be sorted and unique");
             }
+            const bool sampled = std::binary_search(storage.image.usage.begin(), storage.image.usage.end(), "sampled");
+            if (!sampleResultClassValue(descriptor, sampled, storage.image.sampleResultClass) ||
+                (sampled && vernon::formats::find(storage.image.format) &&
+                 !vernon::formats::providesSampleResultClass(storage.image.format, storage.image.sampleResultClass)))
+                return fail(diagnostic, "PROGRAM_STORAGE_DESCRIPTOR", "parse", path + "/descriptor/sample_result_class",
+                            "a sampled image Storage, and only a sampled one, names the sample result class of its "
+                            "format");
         } else if (descriptorTag == "opaque") {
             storage.descriptorKind = StorageDescriptorKind::Opaque;
             if (!exactObject(descriptor, {"tag", "contract", "contract_hash", "usage"}, {}, diagnostic,
@@ -1097,7 +1121,8 @@ static bool parseProgram(const nlohmann::json &value, Program &program, Diagnost
             const std::string operationTag = operation["tag"].get<std::string>();
             if (operationTag == "compute") {
                 ComputeOperation compute;
-                if (!exactObject(operation, {"tag", "workgroups"}, {}, diagnostic, nodePath + "/operation") ||
+                if (!exactObject(operation, {"tag", "workgroups"}, {"workgroup_counts"}, diagnostic,
+                                 nodePath + "/operation") ||
                     !operation["workgroups"].is_array() || operation["workgroups"].size() != 3)
                     return fail(diagnostic, "PROGRAM_OPERATION_UNSUPPORTED", "parse", nodePath + "/operation",
                                 "compute node must be a direct dispatch");
@@ -1105,6 +1130,13 @@ static bool parseProgram(const nlohmann::json &value, Program &program, Diagnost
                     if (!parseControl(operation["workgroups"][axis], compute.workgroups[axis], diagnostic,
                                       nodePath + "/operation/workgroups/" + std::to_string(axis)))
                         return false;
+                if (operation.contains("workgroup_counts")) {
+                    uint32_t access = 0;
+                    if (!uint32Value(operation["workgroup_counts"], access))
+                        return fail(diagnostic, "PROGRAM_OPERATION_UNSUPPORTED", "parse",
+                                    nodePath + "/operation/workgroup_counts", "workgroup counts name no access");
+                    compute.workgroupCounts = access;
+                }
                 node.operation = std::move(compute);
             } else if (operationTag == "graphics") {
                 GraphicsOperation graphics;
@@ -1446,8 +1478,7 @@ static bool parseProgram(const nlohmann::json &value, Program &program, Diagnost
             !parseTapeCarriers(row["optional_carriers"], plan.optionalCarriers) ||
             plan.requiredCarriers != std::vector<program_plan::TapeCarrier>{program_plan::TapeCarrier::TapeData,
                                                                             program_plan::TapeCarrier::ReplaySegment} ||
-            plan.optionalCarriers != std::vector<program_plan::TapeCarrier>{program_plan::TapeCarrier::LaunchMetadata,
-                                                                            program_plan::TapeCarrier::ReplayStatus})
+            plan.optionalCarriers != std::vector<program_plan::TapeCarrier>{program_plan::TapeCarrier::ReplayStatus})
             return fail(diagnostic, "PROGRAM_ABI_MISMATCH", "parse", path, "invalid typed tape plan");
         uint64_t valueMinimumStride = 0;
         if (!uint64Value(value["values"][plan.value]["minimum_tape_stride_bytes"], valueMinimumStride) ||
@@ -1829,7 +1860,7 @@ static bool parseArtifactSystemImpl(const nlohmann::json &target, const nlohmann
 
         const auto &reflection = row["reflection"];
         std::vector<std::string> reflectedFeatures;
-        if (!exactObject(reflection, {"required_features", "endpoints", operation}, {"metadata_carrier"}, diagnostic,
+        if (!exactObject(reflection, {"required_features", "endpoints", operation}, {"metadata_carriers"}, diagnostic,
                          path + "/reflection") ||
             !reflection["endpoints"].is_array() ||
             !stringArray(reflection["required_features"], reflectedFeatures, diagnostic,
@@ -1838,14 +1869,20 @@ static bool parseArtifactSystemImpl(const nlohmann::json &target, const nlohmann
         if (reflectedFeatures != stage.requiredFeatures)
             return fail(diagnostic, "PROGRAM_RUNTIME_REQUIREMENTS", "parse", path + "/runtime_requirements/features",
                         "Runtime requirements must equal reflected features");
-        if (reflection.contains("metadata_carrier")) {
-            if (operation != "compute")
-                return fail(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "parse", path + "/reflection/metadata_carrier",
-                            "graphics reflection cannot declare a compute metadata carrier");
-            stage.metadataCarrier.emplace();
-            if (!parseSemanticMetadataCarrier(reflection["metadata_carrier"], *stage.metadataCarrier, diagnostic,
-                                              path + "/reflection/metadata_carrier"))
-                return false;
+        if (reflection.contains("metadata_carriers")) {
+            const auto &carriers = reflection["metadata_carriers"];
+            const std::string carriersPath = path + "/reflection/metadata_carriers";
+            if (!carriers.is_object() || carriers.empty())
+                return fail(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "parse", carriersPath,
+                            "metadata carriers must be a non-empty object keyed by module role");
+            for (const auto &[role, carrierValue] : carriers.items()) {
+                if (!moduleRoles.count(role))
+                    return fail(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "parse", carriersPath + "/" + role,
+                                "metadata carrier names a module the artifact does not contain");
+                if (!parseSemanticMetadataCarrier(carrierValue, stage.metadataCarriers[role], diagnostic,
+                                                  carriersPath + "/" + role))
+                    return false;
+            }
         }
         for (size_t endpointIndex = 0; endpointIndex < reflection["endpoints"].size(); ++endpointIndex) {
             const auto &endpointValue = reflection["endpoints"][endpointIndex];
@@ -1934,8 +1971,8 @@ static bool parseArtifactSystemImpl(const nlohmann::json &target, const nlohmann
                 uint64_t minimumAlignment{};
                 if (image) {
                     uint32_t sampleCount = 0;
-                    if (!exactObject(layout, {"tag", "dimension", "format", "sample_count", "aspects"}, {}, diagnostic,
-                                     endpointPath + "/layout") ||
+                    if (!exactObject(layout, {"tag", "dimension", "format", "sample_count", "aspects"},
+                                     {"sample_result_class"}, diagnostic, endpointPath + "/layout") ||
                         !layout["dimension"].is_string() || !layout["format"].is_string() ||
                         !uint32Value(layout["sample_count"], sampleCount) || !layout["aspects"].is_array() ||
                         layout["aspects"].empty())
@@ -1947,13 +1984,16 @@ static bool parseArtifactSystemImpl(const nlohmann::json &target, const nlohmann
                                         endpointPath + "/layout/aspects", "image aspects must be strings");
                     endpoint.imageDimension = layout["dimension"].get<std::string>();
                     endpoint.imageFormat = layout["format"].get<std::string>();
+                    if (!sampleResultClassValue(layout, endpoint.role == "sampled", endpoint.imageSampleResultClass))
+                        return fail(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "parse",
+                                    endpointPath + "/layout/sample_result_class",
+                                    "a sampled image endpoint, and only a sampled one, names its sample result class");
                 } else if (sampler) {
                     if (!exactObject(layout, {"tag"}, {}, diagnostic, endpointPath + "/layout"))
                         return fail(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "parse", endpointPath + "/layout",
                                     "invalid sampler endpoint layout");
                 } else if (!exactObject(layout, {"tag", "view_rank", "element_layout_hash", "minimum_alignment"},
-                                        {"shape", "descriptor", "autodiff_carrier"}, diagnostic,
-                                        endpointPath + "/layout") ||
+                                        {"shape", "descriptor"}, diagnostic, endpointPath + "/layout") ||
                            !layout["tag"].is_string() || layout["tag"] != "buffer" ||
                            !uint32Value(layout["view_rank"], endpoint.viewRank) ||
                            !digestValue(layout["element_layout_hash"]) ||
@@ -1963,12 +2003,6 @@ static bool parseArtifactSystemImpl(const nlohmann::json &target, const nlohmann
                 }
                 endpoint.viewDescriptor =
                     !image && !sampler && (!layout.contains("descriptor") || layout["descriptor"] == true);
-                if (!image && !sampler && layout.contains("autodiff_carrier")) {
-                    if (!layout["autodiff_carrier"].is_string() || layout["autodiff_carrier"] != "invocation_linear")
-                        return fail(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "parse",
-                                    endpointPath + "/layout/autodiff_carrier", "invalid autodiff carrier");
-                    endpoint.autodiffCarrier = layout["autodiff_carrier"].get<std::string>();
-                }
                 if (layout.contains("descriptor") && !layout["descriptor"].is_boolean())
                     return fail(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "parse", endpointPath + "/layout/descriptor",
                                 "invalid descriptor marker");
@@ -2115,35 +2149,44 @@ static bool parseArtifactSystemImpl(const nlohmann::json &target, const nlohmann
             }
             stage.endpoints.push_back(std::move(endpoint));
         }
-        std::vector<vernon::runtime::MetadataFieldIdentity> expectedMetadataFields;
-        std::vector<const ReflectedEndpoint *> descriptorEndpoints;
-        for (const ReflectedEndpoint &endpoint : stage.endpoints)
-            if (endpoint.viewDescriptor)
-                descriptorEndpoints.push_back(&endpoint);
-        std::sort(
-            descriptorEndpoints.begin(), descriptorEndpoints.end(),
-            [](const ReflectedEndpoint *left, const ReflectedEndpoint *right) { return left->index < right->index; });
-        for (const ReflectedEndpoint *endpoint : descriptorEndpoints) {
-            expectedMetadataFields.push_back(
-                {endpoint->index, vernon::runtime::MetadataFieldKind::Offset, std::nullopt});
-            for (uint32_t dimension = 0; dimension < endpoint->viewRank; ++dimension)
-                expectedMetadataFields.push_back(
-                    {endpoint->index, vernon::runtime::MetadataFieldKind::Extent, dimension});
-            for (uint32_t dimension = 0; dimension < endpoint->viewRank; ++dimension)
-                expectedMetadataFields.push_back(
-                    {endpoint->index, vernon::runtime::MetadataFieldKind::Stride, dimension});
-        }
-        const auto sameField = [](const vernon::runtime::MetadataFieldIdentity &left,
-                                  const vernon::runtime::MetadataFieldIdentity &right) {
-            return left.argument == right.argument && left.kind == right.kind && left.dimension == right.dimension;
+        const auto expectedMetadataFields = [&](const std::string &module) {
+            std::vector<vernon::runtime::MetadataFieldIdentity> fields;
+            std::vector<const ReflectedEndpoint *> descriptorEndpoints;
+            for (const ReflectedEndpoint &endpoint : stage.endpoints)
+                if (endpoint.viewDescriptor && endpoint.module == module)
+                    descriptorEndpoints.push_back(&endpoint);
+            std::sort(descriptorEndpoints.begin(), descriptorEndpoints.end(),
+                      [](const ReflectedEndpoint *left, const ReflectedEndpoint *right) {
+                          return left->index < right->index;
+                      });
+            for (const ReflectedEndpoint *endpoint : descriptorEndpoints) {
+                fields.push_back({endpoint->index, vernon::runtime::MetadataFieldKind::Offset, std::nullopt});
+                for (uint32_t dimension = 0; dimension < endpoint->viewRank; ++dimension)
+                    fields.push_back({endpoint->index, vernon::runtime::MetadataFieldKind::Extent, dimension});
+                for (uint32_t dimension = 0; dimension < endpoint->viewRank; ++dimension)
+                    fields.push_back({endpoint->index, vernon::runtime::MetadataFieldKind::Stride, dimension});
+            }
+            return fields;
         };
-        if (expectedMetadataFields.empty() != !stage.metadataCarrier ||
-            (stage.metadataCarrier &&
-             (stage.metadataCarrier->fields.size() != expectedMetadataFields.size() ||
-              !std::equal(stage.metadataCarrier->fields.begin(), stage.metadataCarrier->fields.end(),
-                          expectedMetadataFields.begin(), sameField))))
-            return fail(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "parse", path + "/reflection/metadata_carrier",
-                        "entry metadata fields are not the canonical argument/kind/dimension sequence");
+        const auto canonicalCarrier = [](const vernon::runtime::MetadataCarrier *carrier,
+                                         const std::vector<vernon::runtime::MetadataFieldIdentity> &expected) {
+            const auto sameField = [](const vernon::runtime::MetadataFieldIdentity &left,
+                                      const vernon::runtime::MetadataFieldIdentity &right) {
+                return left.argument == right.argument && left.kind == right.kind && left.dimension == right.dimension;
+            };
+            if (!carrier)
+                return expected.empty();
+            return carrier->fields.size() == expected.size() &&
+                   std::equal(carrier->fields.begin(), carrier->fields.end(), expected.begin(), sameField);
+        };
+        for (const std::string &role : moduleRoles) {
+            const auto carrier = stage.metadataCarriers.find(role);
+            if (!canonicalCarrier(carrier == stage.metadataCarriers.end() ? nullptr : &carrier->second,
+                                  expectedMetadataFields(role)))
+                return fail(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "parse",
+                            path + "/reflection/metadata_carriers/" + role,
+                            "module metadata fields are not the canonical argument/kind/dimension sequence");
+        }
         std::vector<uint32_t> allSlots;
         for (const ReflectedEndpoint &endpoint : stage.endpoints) {
             for (const EndpointAbiBinding &binding : endpoint.abiBindings) {
@@ -2158,7 +2201,7 @@ static bool parseArtifactSystemImpl(const nlohmann::json &target, const nlohmann
         if (row.contains("implementation")) {
             const auto &implementation = row["implementation"];
             const std::string implementationPath = path + "/implementation";
-            if (!exactObject(implementation, {"target", "metadata", "endpoints"}, {"metadata_carrier"}, diagnostic,
+            if (!exactObject(implementation, {"target", "metadata", "endpoints"}, {"metadata_carriers"}, diagnostic,
                              implementationPath) ||
                 !implementation["target"].is_string() || implementation["target"] != stage.backend ||
                 !implementation["metadata"].is_object() || !implementation["endpoints"].is_array())
@@ -2169,30 +2212,37 @@ static bool parseArtifactSystemImpl(const nlohmann::json &target, const nlohmann
             if (!parseTargetImplementationMetadata(stage.backend, metadata, stage.nativeSlots, targetError))
                 return fail(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "parse", implementationPath + "/metadata",
                             std::move(targetError));
-            if (stage.metadataCarrier) {
-                if (!implementation.contains("metadata_carrier") ||
-                    !parsePhysicalMetadataCarrier(implementation["metadata_carrier"], *stage.metadataCarrier,
-                                                  diagnostic, implementationPath + "/metadata_carrier"))
-                    return false;
+            const std::string carriersPath = implementationPath + "/metadata_carriers";
+            if (stage.metadataCarriers.empty() != !implementation.contains("metadata_carriers"))
+                return fail(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "parse", carriersPath,
+                            "compiled metadata carriers must match the reflected module carriers");
+            if (!stage.metadataCarriers.empty()) {
+                const auto &carriers = implementation["metadata_carriers"];
+                if (!carriers.is_object() || carriers.size() != stage.metadataCarriers.size())
+                    return fail(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "parse", carriersPath,
+                                "compiled metadata carriers must match the reflected module carriers");
                 const std::string expectedProfile = stage.backend == "cpu"    ? "host_metadata"
                                                     : stage.backend == "cuda" ? "cuda_kernel_metadata_i64"
                                                                               : "portable_shader_metadata_i32";
-                if (stage.metadataCarrier->profile != expectedProfile)
-                    return fail(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "parse",
-                                implementationPath + "/metadata_carrier/profile",
-                                "compiled metadata profile does not match the artifact target");
-            } else if (implementation.contains("metadata_carrier")) {
-                return fail(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "parse",
-                            implementationPath + "/metadata_carrier",
-                            "compiled metadata carrier has no semantic entry carrier");
+                for (auto &[role, carrier] : stage.metadataCarriers) {
+                    if (!carriers.contains(role))
+                        return fail(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "parse", carriersPath + "/" + role,
+                                    "reflected metadata carrier has no compiled physical carrier");
+                    if (!parsePhysicalMetadataCarrier(carriers[role], carrier, diagnostic, carriersPath + "/" + role))
+                        return false;
+                    if (carrier.profile != expectedProfile)
+                        return fail(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "parse",
+                                    carriersPath + "/" + role + "/profile",
+                                    "compiled metadata profile does not match the artifact target");
+                }
             }
             for (size_t index = 0; index < implementation["endpoints"].size(); ++index) {
                 const auto &rowValue = implementation["endpoints"][index];
                 const std::string endpointPath = implementationPath + "/endpoints/" + std::to_string(index);
                 CompiledEndpointAbi compiled;
                 if (!exactObject(rowValue, {"module", "interface", "index"},
-                                 {"builtin", "value_transport", "set", "binding", "interface_plan",
-                                  "packed_frame_offset", "element_layout", "sampled_image_bindings"},
+                                 {"builtin", "value_transport", "access", "set", "binding", "interface_plan",
+                                  "packed_frame_offset", "element_layout", "sampled_image_bindings", "storage_leaves"},
                                  diagnostic, endpointPath) ||
                     !rowValue["module"].is_string() || !rowValue["interface"].is_string() ||
                     !uint32Value(rowValue["index"], compiled.index))
@@ -2211,6 +2261,13 @@ static bool parseArtifactSystemImpl(const nlohmann::json &target, const nlohmann
                         return fail(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "parse",
                                     endpointPath + "/value_transport", "invalid compiled value transport");
                     compiled.valueTransport = rowValue["value_transport"].get<std::string>();
+                }
+                if (rowValue.contains("access")) {
+                    const auto &access = rowValue["access"];
+                    if (!access.is_string() || (access != "read" && access != "write" && access != "read_write"))
+                        return fail(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "parse", endpointPath + "/access",
+                                    "invalid compiled resource access");
+                    compiled.access = access.get<std::string>();
                 }
                 if (rowValue.contains("set") && !uint32Value(rowValue["set"], compiled.descriptorSet))
                     return fail(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "parse", endpointPath + "/set",
@@ -2259,12 +2316,36 @@ static bool parseArtifactSystemImpl(const nlohmann::json &target, const nlohmann
                         compiled.sampledImageBindings.push_back({descriptorSet, descriptorBinding});
                     }
                 }
+                if (rowValue.contains("storage_leaves")) {
+                    const auto &leaves = rowValue["storage_leaves"];
+                    if (!leaves.is_array() || leaves.empty())
+                        return fail(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "parse",
+                                    endpointPath + "/storage_leaves", "storage leaves must be a non-empty array");
+                    for (size_t leafIndex = 0; leafIndex < leaves.size(); ++leafIndex) {
+                        const auto &leaf = leaves[leafIndex];
+                        const std::string leafPath = endpointPath + "/storage_leaves/" + std::to_string(leafIndex);
+                        uint64_t elementSize{};
+                        uint64_t byteOffset{};
+                        uint32_t binding{};
+                        if (!exactObject(leaf, {"binding", "byte_offset", "element_size"}, {}, diagnostic, leafPath) ||
+                            !uint32Value(leaf["binding"], binding) || !uint64Value(leaf["byte_offset"], byteOffset) ||
+                            !uint64Value(leaf["element_size"], elementSize) || !elementSize ||
+                            elementSize > std::numeric_limits<size_t>::max() ||
+                            byteOffset > std::numeric_limits<size_t>::max())
+                            return fail(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "parse", leafPath,
+                                        "storage leaf requires a binding, byte offset, and nonzero element size");
+                        compiled.storageLeaves.push_back(
+                            {static_cast<size_t>(elementSize), static_cast<size_t>(byteOffset), binding});
+                    }
+                }
                 stage.compiledAbi.push_back(std::move(compiled));
             }
         }
-        if (stage.metadataCarrier && stage.metadataCarrier->profile.empty())
-            return fail(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "parse", path + "/implementation/metadata_carrier",
-                        "semantic metadata carrier has no compiled physical carrier");
+        for (const auto &[role, carrier] : stage.metadataCarriers)
+            if (carrier.profile.empty())
+                return fail(diagnostic, "PROGRAM_REFLECTION_MISMATCH", "parse",
+                            path + "/implementation/metadata_carriers/" + role,
+                            "semantic metadata carrier has no compiled physical carrier");
         if (operation == "graphics") {
             const auto &graphics = reflection["graphics"];
             if (!exactObject(graphics,
@@ -2617,6 +2698,18 @@ static bool resolveProgram(Program program, const ArtifactSystem &artifacts, Res
                                         "dispatch Value is unavailable");
                         expectedOperands.insert(control.reference);
                     }
+                }
+                if (const std::optional<uint32_t> counts = computeOperation(node).workgroupCounts) {
+                    const ResourceAccess *access = *counts < node.accesses.size() ? &node.accesses[*counts] : nullptr;
+                    const auto written = [&](const ResourceAccess &other) {
+                        return other.kind != AccessKind::Read && other.before == access->value;
+                    };
+                    if (!access || access->kind != AccessKind::Read || access->value >= program.values.size() ||
+                        program.values[access->value].type != "tensor_view<3xu32>" ||
+                        std::any_of(node.accesses.begin(), node.accesses.end(), written))
+                        return fail(diagnostic, "PROGRAM_OPERATION_UNSUPPORTED", "resolve",
+                                    nodePath + "/operation/workgroup_counts",
+                                    "workgroup counts are no u32 TensorView of shape (3,) the node only reads");
                 }
             } else {
                 const GraphicsOperation &graphics = graphicsOperation(node);

@@ -9,8 +9,11 @@ from typing import Any, Mapping
 
 import numpy as np
 
+from ._formats import TEXTURE_FORMATS_BY_NAME
 from ._runtime.tensor import TensorStorage, TensorView
 from ._runtime.texture import RenderTarget, TextureView
+from ._texture_format import TextureFormat
+from .types import Specialization, SpecializationAssignment, format_kind
 
 
 class LoadOperation(Enum):
@@ -211,6 +214,9 @@ class GraphicsTargetFormats:
     graphics-only field. Cooking requires them, because an asset has no render target to read them from. A live
     pipeline does have one, so there they are optional: when declared, the bound RenderPass is checked against them,
     the same way a Vulkan pipeline created with a set of formats may only be used in a compatible render pass.
+
+    A color target may name a `vd.format` specialization instead of a format, so one declaration cooks a pipeline
+    per format a presentable surface may be configured with; `resolved` substitutes a key's formats.
     """
 
     colors: tuple[tuple[int, Any], ...] = ()
@@ -218,16 +224,18 @@ class GraphicsTargetFormats:
     samples: int = 1
 
     def __post_init__(self) -> None:
-        from ._runtime.texture import TextureFormat
-
         locations = tuple(location for location, _ in self.colors)
         if locations != tuple(sorted(set(locations))):
             raise ValueError("color target locations must be unique and sorted")
         if any(location < 0 for location in locations):
             raise ValueError("color target locations must be non-negative")
         for _, format in self.colors:
+            if isinstance(format, Specialization):
+                if format.type is not format_kind:
+                    raise TypeError(f"color target specialization {format.name!r} must be declared as vd.format")
+                continue
             if not isinstance(format, TextureFormat):
-                raise TypeError("color target formats must be TextureFormat values")
+                raise TypeError("color target formats must be TextureFormat values or vd.format specializations")
             if "color" not in format.aspects:
                 raise ValueError(f"color target format {format.name!r} is not a color format")
         if self.depth is not None:
@@ -239,6 +247,34 @@ class GraphicsTargetFormats:
             raise ValueError("graphics target formats require at least one color or depth target")
         if isinstance(self.samples, bool) or not isinstance(self.samples, int) or self.samples < 1:
             raise ValueError("graphics target sample count must be a positive integer")
+
+    @property
+    def format_specializations(self) -> frozenset[str]:
+        return frozenset(format.name for _, format in self.colors if isinstance(format, Specialization))
+
+    def resolved(self, key: tuple[SpecializationAssignment, ...]) -> GraphicsTargetFormats:
+        """These targets with every format specialization replaced by its value in `key`.
+
+        A key must assign exactly the format specializations these targets name, since a format assignment changes
+        nothing but a target format.
+        """
+
+        formats = {assignment.name: assignment.value for assignment in key if assignment.type == "format"}
+        unknown = sorted(set(formats) - self.format_specializations)
+        if unknown:
+            raise ValueError(
+                "requested format specialization(s) the pipeline's color targets do not name: " + ", ".join(unknown)
+            )
+        missing = sorted(self.format_specializations - set(formats))
+        if missing:
+            raise ValueError("missing format specialization(s): " + ", ".join(missing))
+        if not formats:
+            return self
+        colors = tuple(
+            (location, TEXTURE_FORMATS_BY_NAME[formats[format.name]] if isinstance(format, Specialization) else format)
+            for location, format in self.colors
+        )
+        return GraphicsTargetFormats(colors, self.depth, self.samples)
 
 
 def target_formats(
@@ -287,6 +323,45 @@ def _graphics_pipeline_state_data(value: GraphicsPipelineState) -> dict[str, Any
     return normalize(value)
 
 
+def _integer_clear_range(texture_format: TextureFormat, component: int) -> tuple[int, int]:
+    """Components the format stores clear within their width; the rest are dropped, so any 32-bit value clears them."""
+    bits = texture_format.integer_bits[component] if component < len(texture_format.integer_bits) else 32
+    if texture_format.component_class == "uint":
+        return 0, 2**bits - 1
+    return -(2 ** (bits - 1)), 2 ** (bits - 1) - 1
+
+
+def _validate_color_clear_value(value: Any, texture_format: TextureFormat | None) -> None:
+    """Clear values follow the target's component class: integers for uint/sint formats, finite numbers otherwise."""
+    components = list(value) if isinstance(value, (tuple, list, np.ndarray)) else None
+    if texture_format is not None and texture_format.integer:
+        ranges = [_integer_clear_range(texture_format, index) for index in range(4)]
+        if (
+            components is None
+            or len(components) != 4
+            or any(
+                not isinstance(component, (int, np.integer))
+                or isinstance(component, bool)
+                or not low <= int(component) <= high
+                for component, (low, high) in zip(components, ranges, strict=True)
+            )
+        ):
+            bounds = ", ".join(f"[{low}, {high}]" for low, high in ranges)
+            raise ValueError(f"{texture_format.name} clear values must contain four integers in {bounds}")
+        return
+    if (
+        components is None
+        or len(components) != 4
+        or any(
+            not isinstance(component, (int, float, np.integer, np.floating))
+            or isinstance(component, bool)
+            or not np.isfinite(float(component))
+            for component in components
+        )
+    ):
+        raise ValueError("color clear values must contain four finite numbers")
+
+
 @dataclass(frozen=True)
 class AttachmentOperation:
     load: LoadOperation
@@ -318,18 +393,12 @@ class RenderPass:
             or self.render_area[3] == 0
         ):
             raise ValueError("render_area must contain x, y, non-zero width, and non-zero height")
-        for _, operation in self.colors:
+        formats = {location: view.format for location, view in self.target._color_attachments()}
+        for location, operation in self.colors:
             if not isinstance(operation, AttachmentOperation):
                 raise TypeError("color attachments require AttachmentOperation values")
-            if operation.load is LoadOperation.CLEAR and (
-                not isinstance(operation.clear_value, (tuple, list, np.ndarray))
-                or len(operation.clear_value) != 4
-                or any(
-                    not isinstance(value, (int, float)) or isinstance(value, bool) or not np.isfinite(float(value))
-                    for value in operation.clear_value
-                )
-            ):
-                raise ValueError("color clear values must contain four finite numbers")
+            if operation.load is LoadOperation.CLEAR:
+                _validate_color_clear_value(operation.clear_value, formats.get(location))
         if self.depth is not None:
             if not isinstance(self.depth, AttachmentOperation):
                 raise TypeError("depth attachment requires an AttachmentOperation")
@@ -461,12 +530,8 @@ class DrawCommand:
             not isinstance(self.vertex_count, int) or isinstance(self.vertex_count, bool) or self.vertex_count <= 0
         ):
             raise ValueError("vertex_count must be a positive integer")
-        if (
-            not isinstance(self.instance_count, int)
-            or isinstance(self.instance_count, bool)
-            or self.instance_count <= 0
-        ):
-            raise ValueError("instance_count must be a positive integer")
+        if not isinstance(self.instance_count, int) or isinstance(self.instance_count, bool) or self.instance_count < 0:
+            raise ValueError("instance_count must be a non-negative integer; a draw of no instances draws nothing")
         if self.index_buffer is not None and self.vertex_count is not None:
             raise ValueError("indexed draw cannot also specify vertex_count")
 

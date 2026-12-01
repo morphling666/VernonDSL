@@ -2,10 +2,12 @@
 
 #include "VernonGpuAutodiffAbi.h"
 #include "compiler_frontend.h"
+#include "compiler_host.h"
 #include "compiler_internal.h"
 #include "compiler_program_builtin.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Vernon/IR/VernonValueAbi.h"
+#include "mlir/Dialect/Vernon/Transforms/VernonAutodiffAnalysis.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonInlineHelpers.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonSpecializeKernelConstants.h"
 #include "mlir/Dialect/Vernon/Transforms/VernonStructuredVjp.h"
@@ -14,6 +16,7 @@
 #include "mlir/Parser/Parser.h"
 #include "mlir/Pass/PassManager.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/TargetParser/Host.h"
 
 #include <algorithm>
 #include <memory>
@@ -53,7 +56,25 @@ void appendLayoutTree(const mlir::vernon::CanonicalAbiNode &node, std::vector<Va
 
 VernonStringView viewOf(const std::string &value) { return {value.data(), value.size()}; }
 
+llvm::StringRef stringRefOf(VernonStringView value) {
+    return value.data ? llvm::StringRef(value.data, value.size) : llvm::StringRef();
+}
+
+// A module returned to Python is compiled again, so it keeps its source locations for that compile's diagnostics.
+// Identities leave them out (`without_locations`), wherever the printer places their aliases.
+void printForCompilation(mlir::ModuleOp module, std::string &text) {
+    llvm::raw_string_ostream stream(text);
+    module.print(stream, mlir::OpPrintingFlags().enableDebugInfo(/*enable=*/true, /*prettyForm=*/false));
+    stream << '\n';
+}
+
 } // namespace
+
+struct VernonPythonHostObject {
+    VernonStatus status{VERNON_STATUS_INTERNAL_ERROR};
+    std::string diagnostics;
+    vernon::compiler::HostObject object;
+};
 
 struct VernonPythonValueAbiPlan {
     VernonStatus status{VERNON_STATUS_INTERNAL_ERROR};
@@ -86,6 +107,13 @@ struct VernonPythonSpecializedKernel {
     VernonStatus status{VERNON_STATUS_INTERNAL_ERROR};
     std::string diagnostics;
     std::string module;
+};
+
+struct VernonPythonOverwrittenStorage {
+    VernonStatus status{VERNON_STATUS_INTERNAL_ERROR};
+    std::string diagnostics;
+    std::vector<std::string> arguments;
+    std::vector<VernonStringView> argumentViews;
 };
 
 struct VernonPythonProgramBuiltin {
@@ -336,9 +364,7 @@ VernonPythonStructuredVjp *vernonCompilerBuildPythonStructuredVjp(VernonStringVi
         if (mlir::failed(mlir::verify(*profile)))
             return mlir::failure();
         std::string text;
-        llvm::raw_string_ostream stream(text);
-        profile->print(stream, mlir::OpPrintingFlags().enableDebugInfo(false));
-        stream << '\n';
+        printForCompilation(*profile, text);
         return text;
     };
     mlir::FailureOr<std::string> forward =
@@ -376,9 +402,7 @@ VernonStatus vernonCompilerFinalizePythonStructuredVjp(VernonPythonStructuredVjp
         profile->getOperation()->setAttr("vernon.ad_profiles_identity", mlir::StringAttr::get(&context, identity));
         if (mlir::failed(mlir::verify(*profile)))
             return mlir::failure();
-        llvm::raw_string_ostream stream(finalized);
-        profile->print(stream, mlir::OpPrintingFlags().enableDebugInfo(false));
-        stream << '\n';
+        printForCompilation(*profile, finalized);
         return mlir::success();
     };
     std::string forward;
@@ -419,13 +443,12 @@ VernonPythonStructuredVjpView vernonCompilerGetPythonStructuredVjpView(const Ver
             result->wholeDispatchRetentionPermitted ? 1u : 0u};
 }
 
-VernonPythonSpecializedKernel *
-vernonCompilerSpecializeKernelHostConstants(VernonStringView module, VernonStringView entry,
-                                            const VernonStringView *names, const int32_t *kinds,
-                                            const int64_t *integers, const double *floats, size_t count) {
+VernonPythonSpecializedKernel *vernonCompilerSpecializeKernelHostConstants(
+    VernonStringView module, VernonStringView entry, const VernonStringView *names, const size_t *leafCounts,
+    size_t count, const int32_t *kinds, const int64_t *integers, const double *floats, size_t leafCount) {
     auto result = std::make_unique<VernonPythonSpecializedKernel>();
     if ((!module.data && module.size != 0) || (!entry.data && entry.size != 0) ||
-        (count != 0 && (!names || !kinds || !integers || !floats))) {
+        (count != 0 && (!names || !leafCounts)) || (leafCount != 0 && (!kinds || !integers || !floats))) {
         result->status = VERNON_STATUS_INVALID_ARGUMENT;
         result->diagnostics = "kernel host-constant specialization requires a module, entry, and constant arrays";
         return result.release();
@@ -457,35 +480,47 @@ vernonCompilerSpecializeKernelHostConstants(VernonStringView module, VernonStrin
         result->diagnostics = "kernel host-constant specialization entry was not found";
         return result.release();
     }
+    using Leaf = mlir::vernon::KernelHostConstantLeaf;
     std::vector<mlir::vernon::KernelHostConstant> constants;
     constants.reserve(count);
+    size_t next = 0;
     for (size_t index = 0; index < count; ++index) {
-        if (!names[index].data && names[index].size != 0) {
+        if ((!names[index].data && names[index].size != 0) || leafCounts[index] > leafCount - next) {
             result->status = VERNON_STATUS_INVALID_ARGUMENT;
-            result->diagnostics = "kernel host constant name is invalid";
+            result->diagnostics = "kernel host constant name or leaf count is invalid";
             return result.release();
         }
         mlir::vernon::KernelHostConstant constant;
         constant.name.assign(names[index].data, names[index].size);
-        switch (kinds[index]) {
-        case 0:
-            constant.kind = mlir::vernon::KernelHostConstant::Kind::Integer;
-            constant.integer = integers[index];
-            break;
-        case 1:
-            constant.kind = mlir::vernon::KernelHostConstant::Kind::Float;
-            constant.floating = floats[index];
-            break;
-        case 2:
-            constant.kind = mlir::vernon::KernelHostConstant::Kind::Boolean;
-            constant.boolean = integers[index] != 0;
-            break;
-        default:
-            result->status = VERNON_STATUS_INVALID_ARGUMENT;
-            result->diagnostics = "kernel host constant kind is invalid";
-            return result.release();
+        constant.leaves.reserve(leafCounts[index]);
+        for (size_t end = next + leafCounts[index]; next < end; ++next) {
+            Leaf leaf;
+            switch (kinds[next]) {
+            case 0:
+                leaf.kind = Leaf::Kind::Integer;
+                leaf.integer = integers[next];
+                break;
+            case 1:
+                leaf.kind = Leaf::Kind::Float;
+                leaf.floating = floats[next];
+                break;
+            case 2:
+                leaf.kind = Leaf::Kind::Boolean;
+                leaf.boolean = integers[next] != 0;
+                break;
+            default:
+                result->status = VERNON_STATUS_INVALID_ARGUMENT;
+                result->diagnostics = "kernel host constant leaf kind is invalid";
+                return result.release();
+            }
+            constant.leaves.push_back(leaf);
         }
         constants.push_back(std::move(constant));
+    }
+    if (next != leafCount) {
+        result->status = VERNON_STATUS_INVALID_ARGUMENT;
+        result->diagnostics = "kernel host constant leaf counts do not cover the leaves";
+        return result.release();
     }
     if (mlir::failed(mlir::vernon::specializeKernelHostConstants(function, constants))) {
         result->status = VERNON_STATUS_VERIFICATION_ERROR;
@@ -499,9 +534,7 @@ vernonCompilerSpecializeKernelHostConstants(VernonStringView module, VernonStrin
             result->diagnostics = "specialized kernel failed verification";
         return result.release();
     }
-    llvm::raw_string_ostream stream(result->module);
-    parsed->print(stream, mlir::OpPrintingFlags().enableDebugInfo(false));
-    stream << '\n';
+    printForCompilation(*parsed, result->module);
     result->status = VERNON_STATUS_OK;
     return result.release();
 }
@@ -512,6 +545,97 @@ VernonPythonSpecializedKernelView vernonCompilerGetSpecializedKernelView(const V
     if (!result)
         return {VERNON_STATUS_INVALID_ARGUMENT, {}, {}};
     return {result->status, viewOf(result->diagnostics), viewOf(result->module)};
+}
+
+VernonPythonOverwrittenStorage *vernonCompilerFindOverwrittenStorage(VernonStringView module, VernonStringView entry) {
+    auto result = std::make_unique<VernonPythonOverwrittenStorage>();
+    if ((!module.data && module.size != 0) || (!entry.data && entry.size != 0)) {
+        result->status = VERNON_STATUS_INVALID_ARGUMENT;
+        result->diagnostics = "overwritten Storage analysis requires a module and an entry";
+        return result.release();
+    }
+    FrontendPtr &frontend = planningFrontend();
+    if (!frontend) {
+        result->diagnostics = "cannot create compiler frontend for overwritten Storage analysis";
+        return result.release();
+    }
+    mlir::MLIRContext &context = vernon::compiler::compilerMlirContext(*frontend);
+    mlir::ScopedDiagnosticHandler diagnostics(&context, [&](mlir::Diagnostic &diagnostic) {
+        vernon::compiler::appendDiagnostic(result->diagnostics, diagnostic);
+        return mlir::success();
+    });
+    mlir::OwningOpRef<mlir::ModuleOp> parsed =
+        mlir::parseSourceString<mlir::ModuleOp>(llvm::StringRef(module.data, module.size), &context);
+    if (!parsed) {
+        result->status = VERNON_STATUS_PARSE_ERROR;
+        return result.release();
+    }
+    // The structured VJP analyzes the entry after helper inlining; a helper's stores are the entry's.
+    mlir::PassManager normalization(&context);
+    normalization.addPass(mlir::vernon::createVernonInlineHelpersPass());
+    if (mlir::failed(mlir::verify(*parsed)) || mlir::failed(normalization.run(*parsed))) {
+        result->status = VERNON_STATUS_VERIFICATION_ERROR;
+        return result.release();
+    }
+    mlir::func::FuncOp function = parsed->lookupSymbol<mlir::func::FuncOp>(llvm::StringRef(entry.data, entry.size));
+    if (!function) {
+        result->status = VERNON_STATUS_INVALID_ARGUMENT;
+        result->diagnostics = "overwritten Storage analysis entry was not found";
+        return result.release();
+    }
+    for (unsigned argument : mlir::vernon::getOverwrittenStorageArguments(function)) {
+        auto name = function.getArgAttrOfType<mlir::StringAttr>(argument, "vernon.source_name");
+        if (!name) {
+            result->status = VERNON_STATUS_VERIFICATION_ERROR;
+            result->diagnostics = "overwritten Storage argument has no source name";
+            return result.release();
+        }
+        result->arguments.push_back(name.str());
+    }
+    for (const std::string &argument : result->arguments)
+        result->argumentViews.push_back(viewOf(argument));
+    result->status = VERNON_STATUS_OK;
+    return result.release();
+}
+
+void vernonCompilerDestroyOverwrittenStorage(VernonPythonOverwrittenStorage *result) { delete result; }
+
+VernonPythonOverwrittenStorageView
+vernonCompilerGetOverwrittenStorageView(const VernonPythonOverwrittenStorage *result) {
+    if (!result)
+        return {VERNON_STATUS_INVALID_ARGUMENT, {}, nullptr, 0};
+    return {result->status, viewOf(result->diagnostics), result->argumentViews.data(), result->argumentViews.size()};
+}
+
+VernonStringView vernonCompilerDefaultHostTriple(void) {
+    static const std::string triple = vernon::compiler::defaultHostTriple();
+    return viewOf(triple);
+}
+
+VernonStringView vernonCompilerNativeCpu(void) {
+    static const std::string cpu = llvm::sys::getHostCPUName().str() + " " + vernon::compiler::hostCpuFeatures();
+    return viewOf(cpu);
+}
+
+VernonPythonHostObject *vernonCompilerCompilePythonHost(VernonStringView ir, VernonStringView triple,
+                                                        VernonStringView cpu, VernonStringView features) {
+    std::unique_ptr<VernonPythonHostObject> result(new (std::nothrow) VernonPythonHostObject());
+    if (!result)
+        return nullptr;
+    result->status = vernon::compiler::compileHostObject(stringRefOf(ir), stringRefOf(triple), stringRefOf(cpu),
+                                                         stringRefOf(features), result->object, result->diagnostics)
+                         ? VERNON_STATUS_OK
+                         : VERNON_STATUS_INVALID_ARGUMENT;
+    return result.release();
+}
+
+void vernonCompilerDestroyPythonHostObject(VernonPythonHostObject *result) { delete result; }
+
+VernonPythonHostObjectView vernonCompilerGetPythonHostObjectView(const VernonPythonHostObject *result) {
+    if (!result)
+        return {VERNON_STATUS_INVALID_ARGUMENT, {}, {}, {}, {}};
+    return {result->status, viewOf(result->diagnostics), viewOf(result->object.object), viewOf(result->object.triple),
+            viewOf(result->object.optimizedIr)};
 }
 
 } // extern "C"

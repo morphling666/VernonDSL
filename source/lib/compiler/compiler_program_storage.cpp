@@ -1,5 +1,6 @@
 #include "compiler_program_storage.h"
 
+#include "VernonFormats.hpp"
 #include "VernonProgramSemanticTypes.h"
 #include "compiler_json.h"
 
@@ -68,7 +69,7 @@ int64_t walkLikeSource(const llvm::json::Array &values, int64_t root, llvm::Stri
             error = "owned Program Storage like-source cycle";
             return -1;
         }
-        const llvm::json::Object *value = findJsonObjectByIntegerId(values, current);
+        const llvm::json::Object *value = programValueById(values, current);
         if (!value) {
             error = "owned Program Storage like-source is unknown";
             return -1;
@@ -83,7 +84,7 @@ int64_t walkLikeSource(const llvm::json::Array &values, int64_t root, llvm::Stri
             error = "owned Program Storage like-source is not a ControlValueRef";
             return -1;
         }
-        const llvm::json::Object *allocated = findJsonObjectByIntegerId(values, programStorageRoot(parents, current));
+        const llvm::json::Object *allocated = programValueById(values, programStorageRoot(parents, current));
         if (allocated)
             if (const std::optional<int64_t> like = allocated->getInteger("like"); like && *like != current) {
                 current = *like;
@@ -178,7 +179,7 @@ bool indexProgramResources(const llvm::json::Array &values, const std::vector<Ca
                     index.allocationGraph.try_emplace(*id, view.name);
             for (const llvm::json::Value &value : *nodeResults) {
                 const std::optional<int64_t> id = value.getAsInteger();
-                if (!id || !findJsonObjectByIntegerId(values, *id) ||
+                if (!id || !programValueById(values, *id) ||
                     !index.producerByValue
                          .emplace(*id, ProgramValueProducer{view.name, node->getInteger("id").value_or(-1)})
                          .second) {
@@ -195,7 +196,7 @@ bool indexProgramResources(const llvm::json::Array &values, const std::vector<Ca
                     error = "canonical Program node has an invalid resource access";
                     return false;
                 }
-                const llvm::json::Object *logicalValue = findJsonObjectByIntegerId(values, *value);
+                const llvm::json::Object *logicalValue = programValueById(values, *value);
                 const llvm::StringRef type = logicalValue ? logicalValue->getString("type").value_or("") : "";
                 const bool actualResource = isProgramTensorViewType(type) || isProgramTextureType(type) ||
                                             isProgramSamplerType(type) || isProgramAdTapeType(type);
@@ -289,7 +290,7 @@ bool materializeProgramStoragePlan(const llvm::json::Array &rawValues,
     for (const auto &[id, graphName] : index.allocationGraph) {
         if (index.graphDirections[graphName] != "backward")
             continue;
-        const llvm::json::Object *allocated = findJsonObjectByIntegerId(rawValues, id);
+        const llvm::json::Object *allocated = programValueById(rawValues, id);
         const llvm::json::Array *shape = allocated ? allocated->getArray("shape") : nullptr;
         bool needsRuntimeExtents = false;
         if (shape)
@@ -333,7 +334,7 @@ bool materializeProgramStoragePlan(const llvm::json::Array &rawValues,
     for (const auto &[owner, versions] : plan.aliases.versionsByOwner) {
         (void)versions;
         const int64_t root = owner.value;
-        const llvm::json::Object *value = findJsonObjectByIntegerId(rawValues, root);
+        const llvm::json::Object *value = programValueById(rawValues, root);
         const llvm::json::Object *layout = value ? value->getObject("value_layout") : nullptr;
         const llvm::json::Array *shape = value ? value->getArray("shape") : nullptr;
         const llvm::StringRef type = value ? value->getString("type").value_or("") : "";
@@ -362,6 +363,13 @@ bool materializeProgramStoragePlan(const llvm::json::Array &rawValues,
             if (spatialRank == 0)
                 spatialRank = *dimension == "3d" ? 3 : 2;
             const bool borrowed = index.argumentSlots.count(root);
+            // Program values carry no layer count, so layered images can only be borrowed; for those the Storage
+            // layer count is the minimum a bound view must expose.
+            const bool cube = *dimension == "cube" || *dimension == "cube_array";
+            if (!borrowed && *dimension != "2d" && *dimension != "3d") {
+                error = "owned Program textures must be 2d or 3d; bind layered textures as Program arguments";
+                return false;
+            }
             llvm::json::Array extent;
             llvm::json::Array dynamicExtents;
             bool hasDynamic = false;
@@ -399,30 +407,17 @@ bool materializeProgramStoragePlan(const llvm::json::Array &rawValues,
             }
             const bool colorAttachment = colorAttachmentRoots.count(root);
             const bool depthAttachment = depthAttachmentRoots.count(root);
-            bool computeImage = false;
-            for (const auto &[stageName, resources] : index.resourcesByStage) {
-                const auto compiled = index.compiledByRequest.find(stageName);
-                if (compiled == index.compiledByRequest.end() ||
-                    compiled->second->operation != ProgramStageOperation::Compute)
-                    continue;
-                computeImage |= llvm::any_of(resources, [&](const auto &entry) {
-                    const auto owner = plan.aliases.ownerByValue.find(entry.second.before);
-                    return owner != plan.aliases.ownerByValue.end() && owner->second.value == root;
-                });
-            }
             llvm::json::Array usage;
             if (colorAttachment)
                 usage.emplace_back("color_attachment");
             else if (depthAttachment)
                 usage.emplace_back("depth_stencil_attachment");
-            else if (computeImage)
-                usage.emplace_back("storage");
             descriptor = llvm::json::Object{{"tag", "image"},
                                             {"dimension", dimension->str()},
                                             {"format", semantic->parameter},
                                             {"sample_count", int64_t{1}},
                                             {"mip_levels", int64_t{1}},
-                                            {"array_layers", int64_t{1}},
+                                            {"array_layers", int64_t{cube ? 6 : 1}},
                                             {"aspects", llvm::json::Array{depthAttachment ? "depth" : "color"}},
                                             {"usage", std::move(usage)}};
             if (!borrowed)
@@ -480,8 +475,8 @@ bool materializeProgramStoragePlan(const llvm::json::Array &rawValues,
     for (const auto &[owner, versions] : plan.aliases.versionsByOwner) {
         const int64_t root = owner.value;
         for (int64_t version : versions) {
-            const llvm::json::Object *initial = findJsonObjectByIntegerId(rawValues, root);
-            const llvm::json::Object *current = findJsonObjectByIntegerId(rawValues, version);
+            const llvm::json::Object *initial = programValueById(rawValues, root);
+            const llvm::json::Object *current = programValueById(rawValues, version);
             const llvm::json::Object *initialLayout = initial ? initial->getObject("value_layout") : nullptr;
             const llvm::json::Object *currentLayout = current ? current->getObject("value_layout") : nullptr;
             const llvm::json::Array *initialShape = initial ? initial->getArray("shape") : nullptr;
@@ -508,7 +503,7 @@ bool materializeProgramStoragePlan(const llvm::json::Array &rawValues,
             resource.storage = plan.storageByValue[before];
     }
     for (size_t expectedId = 0; expectedId < rawValues.size(); ++expectedId) {
-        const llvm::json::Object *value = findJsonObjectByIntegerId(rawValues, static_cast<int64_t>(expectedId));
+        const llvm::json::Object *value = programValueById(rawValues, static_cast<int64_t>(expectedId));
         const llvm::json::Object *layout = value ? value->getObject("value_layout") : nullptr;
         const llvm::json::Array *shape = value ? value->getArray("shape") : nullptr;
         const std::optional<llvm::StringRef> type = value ? value->getString("type") : std::nullopt;
@@ -595,7 +590,7 @@ bool planOwnedDynamicExtents(const llvm::json::Array &values, int64_t root, llvm
         controlValueReference(like, allocationGraph, captureLegal, argumentSlots, captures, producerByValue, error);
     if (!reference)
         return false;
-    const llvm::json::Object *likeValue = findJsonObjectByIntegerId(values, like);
+    const llvm::json::Object *likeValue = programValueById(values, like);
     const llvm::json::Array *likeShape = likeValue ? likeValue->getArray("shape") : nullptr;
     if (!likeShape || likeShape->size() != shape.size()) {
         error = "owned Program Storage like-source rank does not match the allocated value";
@@ -630,7 +625,20 @@ bool applyProgramStorageUsageRequirements(llvm::json::Array &storages,
             error = "Program storage usage requirement has no canonical descriptor";
             return false;
         }
-        std::set<std::string> merged = required;
+        if (required.sampleResultClass) {
+            const std::string name(vernon::formats::sampleResultClassName(*required.sampleResultClass));
+            const std::string_view format(descriptor->getString("format").value_or(""));
+            const std::optional<llvm::StringRef> recorded = descriptor->getString("sample_result_class");
+            if ((vernon::formats::find(format) &&
+                 !vernon::formats::providesSampleResultClass(format, *required.sampleResultClass)) ||
+                (recorded && *recorded != name)) {
+                error = "Program Storage '" + storage->getString("name").value_or("").str() + "' is sampled as " +
+                        name + " but its format or another sampled use provides a different class";
+                return false;
+            }
+            (*descriptor)["sample_result_class"] = name;
+        }
+        std::set<std::string> merged = required.usage;
         for (const llvm::json::Value &value : *usage) {
             const std::optional<llvm::StringRef> name = value.getAsString();
             if (!name || name->empty()) {
@@ -644,6 +652,58 @@ bool applyProgramStorageUsageRequirements(llvm::json::Array &storages,
             canonical.emplace_back(name);
         *usage = std::move(canonical);
     }
+    return true;
+}
+
+bool planProgramImageEndpoint(const llvm::json::Object &row, const ProgramLogicalResource &resource,
+                              const llvm::json::Array &storages, ProgramStorageUsageRequirements &requirements,
+                              llvm::json::Object &layout, std::string &error) {
+    const llvm::json::Object *storage = resource.storage >= 0 && static_cast<size_t>(resource.storage) < storages.size()
+                                            ? storages[static_cast<size_t>(resource.storage)].getAsObject()
+                                            : nullptr;
+    const llvm::json::Object *descriptor = storage ? storage->getObject("descriptor") : nullptr;
+    const llvm::json::Array *aspects = descriptor ? descriptor->getArray("aspects") : nullptr;
+    if (!descriptor || descriptor->getString("tag") != "image" || !descriptor->getArray("usage") || !aspects) {
+        error = "compiled image endpoint has no canonical image Storage";
+        return false;
+    }
+    ProgramStorageRequirement &requirement = requirements[resource.storage];
+    layout = llvm::json::Object{{"tag", "image"},
+                                {"dimension", descriptor->getString("dimension").value_or("").str()},
+                                {"sample_count", descriptor->getInteger("sample_count").value_or(0)},
+                                {"aspects", copyJsonArray(*aspects)}};
+    const std::optional<llvm::StringRef> role = row.getString("binding_role");
+    if (role == "storage") {
+        const std::string_view format(row.getString("exact_storage_format").value_or(""));
+        const vernon::formats::Format *entry = vernon::formats::find(format);
+        if (!entry || !entry->allows(VERNON_HAL_FORMAT_STORAGE)) {
+            error = "compiled storage image endpoint has no storage-capable exact format";
+            return false;
+        }
+        requirement.usage.insert("storage");
+        layout["format"] = std::string(format);
+        return true;
+    }
+    if (role != "sampled") {
+        error = "compiled image endpoint has an unknown binding role";
+        return false;
+    }
+    const std::optional<VernonImageSampleResultClass> resultClass =
+        vernon::formats::parseSampleResultClass(std::string_view(row.getString("sample_result_class").value_or("")));
+    if (!resultClass) {
+        error = "compiled sampled image endpoint has no sample result class";
+        return false;
+    }
+    if (requirement.sampleResultClass && *requirement.sampleResultClass != *resultClass) {
+        error = "Program Storage is sampled with both " +
+                std::string(vernon::formats::sampleResultClassName(*requirement.sampleResultClass)) + " and " +
+                std::string(vernon::formats::sampleResultClassName(*resultClass)) + " result classes";
+        return false;
+    }
+    requirement.usage.insert("sampled");
+    requirement.sampleResultClass = resultClass;
+    layout["format"] = descriptor->getString("format").value_or("any").str();
+    layout["sample_result_class"] = std::string(vernon::formats::sampleResultClassName(*resultClass));
     return true;
 }
 

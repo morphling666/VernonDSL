@@ -11,7 +11,7 @@ Normative Program fields are defined by
 [`../program/execution_manifest.md`](../program/execution_manifest.md).
 Runtime ownership and execution are defined by [`design.md`](design.md).
 TensorView metadata transport is defined by
-[`tensor_view_metadata_abi_plan.md`](tensor_view_metadata_abi_plan.md).
+[`tensor_view_metadata_abi.md`](tensor_view_metadata_abi.md).
 This document does not introduce a second manifest schema.
 
 ## 1. Decision summary
@@ -21,10 +21,10 @@ The correct architecture has four independent authorities:
 1. the Program owns logical Values, Storages, endpoint identity, and portable
    ABI slots;
 2. the compiler owns target code and the physical ABI expected by that code;
-3. RuntimeCore owns Program-to-endpoint projection and invocation
+3. Runtime owns Program-to-endpoint projection and invocation
    materialization;
-4. the provider owns native resource creation, command encoding, submission,
-   completion, and native limit validation.
+4. the HAL device owns native resource creation, command recording,
+   submission, completion, and native limit validation.
 
 These authorities must not be collapsed. In particular:
 
@@ -56,8 +56,8 @@ typed Vernon entry IR
   -> PreparedComputeBindingPlan or PreparedGraphicsBindingPlan
   -> PlannedComputeLaunch metadataPayload or PlannedGraphicsInvocation
   -> shared invocation binding materialization
-  -> RuntimeCore binding revision
-  -> RHI adapter / CPU provider
+  -> linked schedule pass plan
+  -> HAL device (CPU, CUDA, Vulkan, OpenGL)
   -> native API encoding
 ```
 
@@ -136,9 +136,8 @@ legal for the selected target. Representative profiles are:
 - `cuda_kernel_parameter`;
 - `vulkan_std430_storage_buffer`;
 - `vulkan_std140_uniform_buffer`;
-- `vulkan_push_constant`;
+- `vulkan_push_constant`, also the DirectX root-constant layout;
 - `opengl_native_uniform`;
-- `directx_constant_buffer`;
 - `metal_constant_buffer`.
 
 Entry metadata uses a separate profile family:
@@ -185,9 +184,11 @@ at deployment into each StageArtifact `compiled_abi` row:
 - element layout;
 - sampled-image binding provenance.
 
-Compute StageArtifacts with TensorView metadata additionally carry one
-entry-owned semantic `metadata_carrier` and one matching target implementation
-carrier. It is not represented as per-argument descriptor bindings.
+StageArtifacts with TensorView metadata additionally carry
+`metadata_carriers`: one semantic carrier per owning module role in reflection
+and one matching physical carrier per role in the target implementation.
+Compute and graphics use the same map and the same Runtime path. Carriers are
+not represented as per-argument descriptor bindings.
 
 `source/lib/runtime/program_execution_manifest.cpp` parses this object
 fail-closed into `CompiledEndpointAbi`, declared in
@@ -207,8 +208,9 @@ The repository has two intentionally different reflection products:
    entry-level `metadata_carrier`; it is parsed by `pipeline_metadata.cpp`
    into `ReflectedEntry`;
 2. Program StageArtifact reflection uses portable `endpoints[].abi.bindings`
-   plus semantic `reflection.metadata_carrier` and target-selected
-   `implementation.metadata_carrier`; it is parsed by
+   plus semantic `reflection.metadata_carriers` and target-selected
+   `implementation.metadata_carriers`, both keyed by module role; it is
+   parsed by
    `program_execution_manifest.cpp`, merged with Program graph projections,
    and only then projected into `TargetBindingPlan`.
 
@@ -328,8 +330,8 @@ compute argument index and creates `PlannedComputeLaunch`.
 Materialization performs these operations:
 
 - validate Program argument kind and resource range;
-- preserve an existing RHI Tensor resource for true storage;
-- preserve host Tensor storage for the CPU provider;
+- preserve an existing device Tensor resource for true storage;
+- preserve host Tensor storage for the CPU device;
 - pack canonical Value bytes with `compileWholeValueCopyPlan()` or
   `compileElementStreamCopyPlan()` and `packTensor()`;
 - retain packed bytes in invocation-owned `hostTensorStorage`;
@@ -339,7 +341,7 @@ Materialization performs these operations:
 - prove TensorView projection bounds and selected integer-width
   representability, then materialize one `metadataPayload` from the reflected
   semantic-to-physical mapping;
-- retain the command encoder and concrete dispatch grid.
+- retain the concrete dispatch grid.
 
 `commitComputeResults()` unpacks host Value results only after successful
 execution. Device Storage writes remain device-resident and are published by
@@ -377,18 +379,15 @@ for shader reference behavior only where explicitly supported.
 
 ### 7.2 CUDA
 
-`runtime_pipeline_cuda.cpp` creates the ordered `cuLaunchKernel` argument
-sequence. True storage and ranked Value carriers use storage-buffer provider
-bindings; scalar kernel values remain inline. All TensorView offset, extent,
-and stride fields are packed into one reflected
-`cuda_kernel_metadata_i64` aggregate parameter.
-
-`rhi_adapter/adapter_cuda.cpp` converts storage bindings to the five-word
-memref descriptor expected by lowered kernels. Packed host Values whose
-physical carrier is storage use
-`VERNON_RUNTIME_PROVIDER_BINDING_HOST_STORAGE`: the adapter owns aligned device
-storage, uploads the compiler-packed bytes, and passes the resulting memref.
-It does not reinterpret canonical layout.
+The kernel's schedule fragment (`schedule/fragment.cpp`,
+`cudaKernelFragment`) lays out the ordered `cuLaunchKernel` parameters in the
+call record, following the reflected bindings. Storage bindings are the
+five-word memref descriptor expected by lowered kernels; scalar kernel values
+remain inline. All TensorView offset, extent, and stride fields are packed
+into one reflected `cuda_kernel_metadata_i64` aggregate parameter. A packed
+Struct, Tuple or ranked Tensor Value is passed by pointer: its compiler-packed
+bytes are record bytes, and the device writes their device address into the
+descriptor before the launch. Neither reinterprets canonical layout.
 
 CUDA is compute-only.
 
@@ -402,33 +401,29 @@ Value tensors transported through buffers are packed with their
 
 Graphics uses reflected vertex leaves, descriptor-backed resources, packed
 uniforms, generated resolution, and explicit sampler provenance.
-`adapter_vulkan.cpp` owns descriptor sets, pipeline layouts, barriers, and
-native command encoding.
+`hal/vulkan/vulkan_device.cpp` owns descriptor sets, pipeline layouts,
+barriers, and native command recording.
 
 ### 7.4 DirectX 12
 
-`runtime_pipeline_directx12.cpp` maps the provider binding plan to root
-constants, constant buffers, SRV/UAV descriptors, vertex buffers, images, and
-samplers. The Runtime consumes compiler-generated DXIL and never runs DXC.
-TensorView metadata uses one constant-buffer view; the compute root signature
-classifies that binding as CBV rather than UAV.
-
-Graphics resources currently require descriptor set zero and a stricter
-single-use parameter shape than the general Stage model. Depth-only graphics
-pipelines are valid and must produce a complete PSO even when there are no
-color attachments.
+The DirectX 12 HAL device (`hal/d3d12/d3d12_device.cpp`) maps the provider
+binding plan to per-stage root constant buffer views, constant buffers,
+SRV/UAV descriptors, vertex buffers, images, and samplers, and
+consumes compiler-generated DXIL without running DXC. TensorView metadata
+uses one constant-buffer view; the compute root signature classifies that
+binding as CBV rather than UAV. Depth-only graphics pipelines are valid and
+must produce a complete PSO even when there are no color attachments.
 
 ### 7.5 Metal
 
 `runtime_pipeline_metal.cpp` resolves portable `(stage, kind, set, binding)`
 facts through `NativeResourceSlot` into Metal argument-buffer indices and
-member IDs. It maps Values to inline constants or reflected buffers, vertex
-inputs to Metal vertex buffer indices, and images/samplers to their native
-indices. TensorView metadata uses one constant-buffer binding carrying the
-portable 32-bit aggregate.
-
-`adapter_metal.mm` owns `MTLArgumentEncoder`, pipeline state, render/compute
-encoders, and completion lifetime.
+member IDs, per stage, because each stage's argument buffer holds only the
+members that stage reads; graphics layouts are therefore not merged across
+stages. It maps Values to inline constants at buffer 15 or reflected buffers,
+vertex inputs to Metal vertex buffer indices, and images/samplers to their
+argument-buffer members. TensorView metadata uses one
+constant-buffer binding carrying the portable 32-bit aggregate.
 
 ### 7.6 OpenGL and OpenGL ES
 
@@ -438,9 +433,10 @@ the provider layout. Native uniforms use the reflected `uniform_name` and
 physical scalar/vector/matrix shape. Buffered Values are packed from their
 `InterfacePlan`. TensorView metadata uses one uniform-buffer binding.
 
-`adapter_opengl.cpp` performs `glUniform*`, indexed buffer binding,
-texture/image unit, sampler, vertex attribute, framebuffer, and draw encoding
-after making the associated context current. It uses `glBindBufferRange` when
+`hal/opengl/opengl_device.cpp` encodes `glUniform*`, indexed buffer binding,
+texture/image unit, sampler, vertex attribute, framebuffer, and draw commands
+when a schedule is built, and replays them with the associated context
+current. It uses `glBindBufferRange` when
 the prepared resource has a non-zero offset and validates native range
 alignment. OpenGL ES uses the same architecture with its stricter
 storage-image and language-version constraints.
@@ -649,15 +645,11 @@ Backend and provider mapping:
 
 - `source/lib/runtime/runtime_pipeline_dispatch.cpp`
 - `source/lib/runtime/runtime_pipeline_backend.h`
-- `source/lib/runtime/runtime_pipeline_cpu.cpp`
 - `source/lib/runtime/runtime_pipeline_cuda.cpp`
 - `source/lib/runtime/runtime_pipeline_vulkan.cpp`
-- `source/lib/runtime/runtime_pipeline_directx12.cpp`
-- `source/lib/runtime/runtime_pipeline_metal.cpp`
 - `source/lib/runtime/runtime_pipeline_opengl.cpp`
-- `source/lib/runtime/runtime_core.cpp`
 - `source/lib/runtime/backend_cpu.cpp`
-- `source/lib/runtime/rhi_adapter/adapter_*.cpp`
+- `source/lib/hal/*/`
 
 ## 12. Build and binary boundaries
 
@@ -670,10 +662,13 @@ Windows visibility according to the final library type:
   export visibility. Compiler tests compile that façade with static visibility
   and reuse the engine objects.
 - `VernonRuntimeImplementation` contains reusable implementation sources and
-  always uses static visibility. `VernonRuntime` compiles
-  `VernonRuntime.cpp` and `autodiff/runtime_autodiff.cpp` with export
-  visibility; `VernonRuntimeTestHost` compiles the same two public translation
-  units with static visibility.
+  always uses static visibility. `VernonRuntime` compiles the translation
+  units that define the C API (`VernonRuntime.cpp`, `capi/*.cpp` and
+  `autodiff/runtime_autodiff.cpp`) with export visibility;
+  `VernonRuntimeTestHost` compiles the same public translation units with
+  static visibility. `capi/boundary.h` holds the exception and diagnostic
+  boundary every C API entry runs through, and `capi/program_state.h` the
+  internal state of the opaque Program handles.
 - `VernonRuntimeUtilities` remains a separate static target because both the
   Runtime and Python native module consume it. Static Runtime packages export
   this target with the other transitive static dependencies.

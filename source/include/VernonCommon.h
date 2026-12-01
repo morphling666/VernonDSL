@@ -21,7 +21,9 @@ typedef enum VernonStatus {
     VERNON_STATUS_PARSE_ERROR = 2,
     VERNON_STATUS_VERIFICATION_ERROR = 3,
     VERNON_STATUS_UNSUPPORTED_TARGET = 4,
-    VERNON_STATUS_INTERNAL_ERROR = 5
+    VERNON_STATUS_INTERNAL_ERROR = 5,
+    /* The queried result belongs to work that has not completed; retry after it completes. */
+    VERNON_STATUS_NOT_READY = 6
 } VernonStatus;
 
 // CPU entry points are emitted by the compiler but invoked by the standalone
@@ -41,6 +43,27 @@ typedef struct VernonCpuInvocation {
 } VernonCpuInvocation;
 
 typedef VernonStatus (*VernonCpuEntryPoint)(const VernonCpuInvocation *invocation);
+
+/*
+ * Every lane of workgroups [group_begin, group_end), in workgroup-linear order (x fastest), for a kernel with no
+ * barriers, workgroup or lane storage, results or texture sampling. A kernel compiles a chunk entry only then.
+ */
+typedef struct VernonCpuChunk {
+    size_t struct_size;
+    const void *arguments;
+    size_t arguments_size;
+    uint32_t grid[3];
+    uint32_t workgroup[3];
+    uint64_t group_begin;
+    uint64_t group_end;
+} VernonCpuChunk;
+
+typedef VernonStatus (*VernonCpuChunkEntryPoint)(const VernonCpuChunk *chunk);
+
+typedef struct VernonStaticCpuEntry {
+    VernonStringView symbol;
+    VernonCpuEntryPoint entry_point;
+} VernonStaticCpuEntry;
 
 #ifdef __cplusplus
 }

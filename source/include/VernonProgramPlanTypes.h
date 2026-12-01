@@ -10,14 +10,12 @@ namespace vernon::program_plan {
 enum class TapeCarrier {
     TapeData,
     ReplaySegment,
-    LaunchMetadata,
     ReplayStatus,
 };
 
-inline constexpr std::array<TapeCarrier, 4> tapeCarriers{
+inline constexpr std::array<TapeCarrier, 3> tapeCarriers{
     TapeCarrier::TapeData,
     TapeCarrier::ReplaySegment,
-    TapeCarrier::LaunchMetadata,
     TapeCarrier::ReplayStatus,
 };
 
@@ -27,8 +25,6 @@ constexpr std::string_view tapeCarrierPlanName(TapeCarrier carrier) {
         return "tape_data";
     case TapeCarrier::ReplaySegment:
         return "replay_segment";
-    case TapeCarrier::LaunchMetadata:
-        return "launch_metadata";
     case TapeCarrier::ReplayStatus:
         return "replay_status";
     }

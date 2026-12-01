@@ -6,11 +6,15 @@
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Vernon/IR/Vernon.h"
+#include "mlir/Dialect/Vernon/IR/VernonAttrs.h"
+#include "mlir/Dialect/Vernon/IR/VernonValueAbi.h"
 #include "mlir/IR/DialectRegistry.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/Pass/Pass.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 
 #include <algorithm>
@@ -19,6 +23,10 @@
 
 namespace mlir::vernon {
 namespace {
+
+// Marks the subgroup emulation's scratch, which the portable workgroup storage limit does not count: GPU targets
+// exchange subgroup values without workgroup storage.
+constexpr llvm::StringLiteral kSubgroupScratchAttrName = "vernon.subgroup_scratch";
 
 struct CpuAllocation {
     uint64_t site{};
@@ -77,9 +85,121 @@ func::FuncOp declareCpuHelper(ModuleOp module, StringRef name, FunctionType type
     return function;
 }
 
+// A CPU subgroup is 32 consecutive workgroup-linear lanes. Each collective operation publishes the lane's value in
+// workgroup scratch, waits at a barrier, reads its subgroup's values in lane order, and waits again so that the next
+// operation cannot overwrite a value a peer has yet to read. Validation guarantees whole subgroups and
+// workgroup-uniform control flow, so every lane reaches both barriers.
+LogicalResult expandCpuSubgroups(func::FuncOp function, IRRewriter &rewriter, func::FuncOp laneHelper) {
+    constexpr int64_t subgroupSize = 32;
+    SmallVector<Operation *> operations;
+    unsigned scratchBits = 32;
+    function.walk([&](Operation *operation) {
+        if (!isSubgroupOperation(operation))
+            return;
+        operations.push_back(operation);
+        if (isa<SubgroupReduceOp, SubgroupShuffleOp>(operation))
+            scratchBits = std::max(scratchBits, operation->getOperand(0).getType().getIntOrFloatBitWidth());
+    });
+    if (operations.empty())
+        return success();
+    auto workgroup = function->getAttrOfType<DenseI32ArrayAttr>(kWorkgroupSizeAttrName);
+    if (!workgroup || workgroup.size() != 3)
+        return function.emitError("CPU subgroup emulation requires a static workgroup size");
+    int64_t lanes = 1;
+    for (int32_t extent : workgroup.asArrayRef())
+        lanes *= extent;
+
+    Location location = function.getLoc();
+    Type bitsType = rewriter.getIntegerType(scratchBits);
+    WorkgroupAllocOp scratch;
+    auto index = [&](int64_t value) { return arith::ConstantIndexOp::create(rewriter, location, value).getResult(); };
+    auto toBits = [&](Value value) -> Value {
+        Type type = value.getType();
+        if (type.isInteger(1))
+            value = arith::ExtUIOp::create(rewriter, location, rewriter.getI32Type(), value);
+        else if (isa<FloatType>(type))
+            value = arith::BitcastOp::create(rewriter, location, rewriter.getIntegerType(type.getIntOrFloatBitWidth()),
+                                             value);
+        if (value.getType() != bitsType)
+            value = arith::ExtUIOp::create(rewriter, location, bitsType, value);
+        return value;
+    };
+    auto fromBits = [&](OpBuilder &builder, Value bits, Type type) -> Value {
+        const unsigned width = type.isInteger(1) ? 32 : type.getIntOrFloatBitWidth();
+        if (width != scratchBits)
+            bits = arith::TruncIOp::create(builder, location, builder.getIntegerType(width), bits);
+        return isa<FloatType>(type) ? arith::BitcastOp::create(builder, location, type, bits).getResult() : bits;
+    };
+    for (Operation *operation : operations) {
+        rewriter.setInsertionPoint(operation);
+        if (isa<SubgroupSizeOp>(operation)) {
+            rewriter.replaceOp(
+                operation,
+                arith::ConstantOp::create(rewriter, location, rewriter.getI32IntegerAttr(subgroupSize)).getResult());
+            continue;
+        }
+        Value linear = arith::IndexCastUIOp::create(
+            rewriter, location, rewriter.getIndexType(),
+            func::CallOp::create(rewriter, location, laneHelper, ValueRange{}).getResult(0));
+        Value lane = arith::RemUIOp::create(rewriter, location, linear, index(subgroupSize));
+        if (isa<SubgroupLaneOp>(operation)) {
+            rewriter.replaceOp(
+                operation, arith::IndexCastUIOp::create(rewriter, location, rewriter.getI32Type(), lane).getResult());
+            continue;
+        }
+        if (!scratch) {
+            OpBuilder entry = OpBuilder::atBlockBegin(&function.getBody().front());
+            scratch = WorkgroupAllocOp::create(
+                entry, location,
+                TensorViewType::get(rewriter.getContext(), bitsType, {lanes}, "read_write", "workgroup"));
+            scratch->setAttr(kSubgroupScratchAttrName, rewriter.getUnitAttr());
+        }
+        Value base = arith::SubIOp::create(rewriter, location, linear, lane);
+        PhysicalStoreOp::create(rewriter, location, toBits(operation->getOperand(0)), scratch, linear);
+        BarrierOp::create(rewriter, location, "acquire_release", "workgroup");
+        Type type = operation->getResult(0).getType();
+        Value result;
+        auto load = [&](OpBuilder &builder, Value position) {
+            return PhysicalLoadOp::create(builder, location, bitsType, scratch, position).getResult();
+        };
+        if (auto shuffle = dyn_cast<SubgroupShuffleOp>(operation)) {
+            Value source = arith::IndexCastUIOp::create(rewriter, location, rewriter.getIndexType(), shuffle.getLane());
+            source = arith::AddIOp::create(rewriter, location, base,
+                                           arith::RemUIOp::create(rewriter, location, source, index(subgroupSize)));
+            result = fromBits(rewriter, load(rewriter, source), type);
+        } else if (auto reduce = dyn_cast<SubgroupReduceOp>(operation)) {
+            Value first = fromBits(rewriter, load(rewriter, base), type);
+            auto loop =
+                scf::ForOp::create(rewriter, location, index(1), index(subgroupSize), index(1), ValueRange{first});
+            OpBuilder body = OpBuilder::atBlockBegin(loop.getBody());
+            Value peer =
+                fromBits(body, load(body, arith::AddIOp::create(body, location, base, loop.getInductionVar())), type);
+            scf::YieldOp::create(
+                body, location,
+                combineSubgroupValues(body, location, reduce.getReduction(), loop.getRegionIterArg(0), peer));
+            result = loop.getResult(0);
+        } else {
+            auto count = cast<SubgroupCountOp>(operation);
+            Value zero = arith::ConstantOp::create(rewriter, location, rewriter.getI32IntegerAttr(0));
+            auto loop =
+                scf::ForOp::create(rewriter, location, index(0), count.getExclusive() ? lane : index(subgroupSize),
+                                   index(1), ValueRange{zero});
+            OpBuilder body = OpBuilder::atBlockBegin(loop.getBody());
+            Value flag = fromBits(body, load(body, arith::AddIOp::create(body, location, base, loop.getInductionVar())),
+                                  rewriter.getI32Type());
+            scf::YieldOp::create(body, location,
+                                 arith::AddIOp::create(body, location, loop.getRegionIterArg(0), flag).getResult());
+            result = loop.getResult(0);
+        }
+        BarrierOp::create(rewriter, location, "acquire_release", "workgroup");
+        rewriter.replaceOp(operation, result);
+    }
+    return success();
+}
+
 FailureOr<DenseMap<Value, CpuAllocation>> planCpuAllocations(SmallVectorImpl<WorkgroupAllocOp> &allocations) {
     constexpr uint64_t allocationAlignment = 16;
-    constexpr uint64_t storageLimit = 16 * 1024;
+    constexpr uint64_t storageLimit = kMaxWorkgroupStorageLimit;
     DenseMap<Value, CpuAllocation> result;
     uint64_t nextOffset = 0;
     for (auto [site, op] : llvm::enumerate(allocations)) {
@@ -103,13 +223,18 @@ FailureOr<DenseMap<Value, CpuAllocation>> planCpuAllocations(SmallVectorImpl<Wor
             return failure();
         }
         const uint64_t totalBytes = elementCount * elementBytes;
+        if (op->hasAttr(kSubgroupScratchAttrName)) {
+            result.insert({op.getResult(), CpuAllocation{site, elementBytes, totalBytes, allocationAlignment}});
+            continue;
+        }
         if (nextOffset > UINT64_MAX - (allocationAlignment - 1)) {
             op.emitError("CPU workgroup storage alignment overflows");
             return failure();
         }
         nextOffset = (nextOffset + allocationAlignment - 1) & ~(allocationAlignment - 1);
         if (nextOffset > storageLimit || totalBytes > storageLimit - nextOffset) {
-            op.emitError("combined CPU workgroup storage exceeds the portable 16 KiB limit");
+            op.emitError() << "combined CPU workgroup storage exceeds the CPU's " << storageLimit / 1024
+                           << " KiB limit";
             return failure();
         }
         nextOffset += totalBytes;
@@ -123,18 +248,45 @@ public:
     CpuSynchronizationLowering(Operation *root, IRRewriter &rewriter, func::FuncOp addressHelper)
         : root(root), rewriter(rewriter), addressHelper(addressHelper) {}
 
-    LogicalResult preflight(const DenseMap<Value, CpuAllocation> &allocations, func::FuncOp barrierHelper) {
+    // Establishes every allocation before the body runs, so an allocation failure skips the whole body. With
+    // barriers, the preflight ends in its own phase, after which the runtime seals the workgroup's allocation sites;
+    // without them, lanes never wait on each other, so the phase would only make the entry yield. The arena does not
+    // move once allocated, so the body addresses storage from the preflight's base addresses.
+    LogicalResult preflight(const DenseMap<Value, CpuAllocation> &allocations, func::FuncOp barrierHelper,
+                            bool hasBarriers) {
         if (allocations.empty())
             return success();
         auto function = dyn_cast<func::FuncOp>(root);
         if (!function || !function.getBody().hasOneBlock() || function.getNumResults() != 0)
             return root->emitError("CPU workgroup allocation preflight requires a single-block void compute entry");
 
+        // Static stack slots stay in the entry block ahead of the preflight: its barrier becomes the coroutine's first
+        // suspend, and LLVM's coroutine split breaks an alloca that follows a suspend point.
         Block &entry = function.getBody().front();
+        SmallVector<Operation *> stackSlots;
+        llvm::SmallPtrSet<Operation *, 16> kept;
+        for (Operation &operation : entry.without_terminator()) {
+            auto slot = dyn_cast<LLVM::AllocaOp>(operation);
+            if (!slot)
+                continue;
+            Operation *size = slot.getArraySize().getDefiningOp();
+            if (!size || size->getBlock() != &entry || !size->hasTrait<OpTrait::ConstantLike>())
+                continue;
+            if (kept.insert(size).second)
+                stackSlots.push_back(size);
+            kept.insert(slot);
+            stackSlots.push_back(slot);
+        }
         SmallVector<Operation *> bodyOperations;
         for (Operation &operation : entry.without_terminator())
-            bodyOperations.push_back(&operation);
-        rewriter.setInsertionPointToStart(&entry);
+            if (!kept.contains(&operation))
+                bodyOperations.push_back(&operation);
+        for (Operation *operation : llvm::reverse(stackSlots))
+            operation->moveBefore(&entry, entry.begin());
+        if (stackSlots.empty())
+            rewriter.setInsertionPointToStart(&entry);
+        else
+            rewriter.setInsertionPointAfter(stackSlots.back());
         Location location = function.getLoc();
         Type i64 = rewriter.getI64Type();
         auto constant = [&](uint64_t value) {
@@ -154,9 +306,11 @@ public:
                             .getResult(0);
             Value allocated = arith::CmpIOp::create(rewriter, location, arith::CmpIPredicate::ne, raw, constant(0));
             ready = arith::AndIOp::create(rewriter, location, ready, allocated);
+            bases[allocation.site] = raw;
         }
-        func::CallOp::create(rewriter, location, barrierHelper,
-                             ValueRange{constant(std::numeric_limits<uint64_t>::max())});
+        if (hasBarriers)
+            func::CallOp::create(rewriter, location, barrierHelper,
+                                 ValueRange{constant(std::numeric_limits<uint64_t>::max())});
         scf::IfOp execute = scf::IfOp::create(rewriter, location, ready, false);
         Operation *yield = execute.getThenRegion().front().getTerminator();
         for (Operation *operation : bodyOperations)
@@ -226,10 +380,12 @@ private:
         Value physicalIndex = arith::IndexCastOp::create(rewriter, operation->getLoc(), i64, index);
         Value offset =
             arith::MulIOp::create(rewriter, operation->getLoc(), physicalIndex, constant(allocation.elementBytes));
-        Value raw = func::CallOp::create(rewriter, operation->getLoc(), addressHelper,
-                                         ValueRange{constant(allocation.site), constant(allocation.totalBytes),
-                                                    constant(allocation.alignment), offset})
-                        .getResult(0);
+        const auto base = bases.find(allocation.site);
+        if (base == bases.end()) {
+            operation->emitError("CPU workgroup storage has no preflight allocation");
+            return failure();
+        }
+        Value raw = arith::AddIOp::create(rewriter, operation->getLoc(), base->second, offset);
         return LLVM::IntToPtrOp::create(rewriter, operation->getLoc(), LLVM::LLVMPointerType::get(root->getContext()),
                                         raw)
             .getResult();
@@ -239,10 +395,16 @@ private:
     IRRewriter &rewriter;
     func::FuncOp addressHelper;
     const DenseMap<Value, CpuAllocation> *allocations{};
+    DenseMap<uint64_t, Value> bases;
 };
 
 struct LowerCpuSynchronizationPass final : PassWrapper<LowerCpuSynchronizationPass, OperationPass<ModuleOp>> {
     MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LowerCpuSynchronizationPass)
+
+    StringRef getArgument() const override { return "vernon-lower-cpu-synchronization"; }
+    StringRef getDescription() const override {
+        return "Lower CPU workgroup storage and barriers to the workgroup runtime helpers";
+    }
 
     void getDependentDialects(DialectRegistry &registry) const override {
         registry.insert<arith::ArithDialect, func::FuncDialect, LLVM::LLVMDialect, scf::SCFDialect>();
@@ -260,9 +422,23 @@ struct LowerCpuSynchronizationPass final : PassWrapper<LowerCpuSynchronizationPa
             module.emitError("CPU workgroup helper declaration conflicts with an existing symbol");
             return signalPassFailure();
         }
-        for (func::FuncOp function : module.getOps<func::FuncOp>()) {
+        SmallVector<func::FuncOp> functions(module.getOps<func::FuncOp>());
+        for (func::FuncOp function : functions) {
             if (function.isDeclaration())
                 continue;
+            const bool usesSubgroups = function
+                                           .walk([](Operation *operation) {
+                                               return isSubgroupCollective(operation) || isa<SubgroupLaneOp>(operation)
+                                                          ? WalkResult::interrupt()
+                                                          : WalkResult::advance();
+                                           })
+                                           .wasInterrupted();
+            // Declared only for kernels that call it: the CPU wrapper keeps per-lane state for any kernel that does.
+            func::FuncOp laneHelper = usesSubgroups ? declareCpuHelper(module, VERNON_CPU_WORKGROUP_LANE_SYMBOL,
+                                                                       rewriter.getFunctionType({}, {i64}))
+                                                    : func::FuncOp();
+            if ((usesSubgroups && !laneHelper) || failed(expandCpuSubgroups(function, rewriter, laneHelper)))
+                return signalPassFailure();
             CpuSynchronizationOps ops;
             if (failed(collectCpuSynchronizationOps(function, ops)))
                 return signalPassFailure();
@@ -270,7 +446,7 @@ struct LowerCpuSynchronizationPass final : PassWrapper<LowerCpuSynchronizationPa
             if (failed(allocations))
                 return signalPassFailure();
             CpuSynchronizationLowering lowering(function, rewriter, addressHelper);
-            if (failed(lowering.preflight(*allocations, barrierHelper)))
+            if (failed(lowering.preflight(*allocations, barrierHelper, !ops.barriers.empty())))
                 return signalPassFailure();
             if (failed(lowering.lower(ops, *allocations, barrierHelper)))
                 return signalPassFailure();
@@ -283,5 +459,7 @@ struct LowerCpuSynchronizationPass final : PassWrapper<LowerCpuSynchronizationPa
 std::unique_ptr<Pass> createVernonLowerCPUSynchronizationPass() {
     return std::make_unique<LowerCpuSynchronizationPass>();
 }
+
+void registerVernonLowerCPUSynchronizationPass() { PassRegistration<LowerCpuSynchronizationPass>(); }
 
 } // namespace mlir::vernon
