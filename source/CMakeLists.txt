@@ -17,6 +17,13 @@ if(VERNON_ENABLE_GLFW_CONTEXT_OWNER)
     target_include_directories(VernonGlfwContextOwner PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/host"
                                                              "${CMAKE_CURRENT_SOURCE_DIR}/include")
     target_link_libraries(VernonGlfwContextOwner PRIVATE glfw)
+    # The window systems whose native handles GLFW was built to expose.
+    if(GLFW_BUILD_X11)
+        target_compile_definitions(VernonGlfwContextOwner PRIVATE VERNON_GLFW_X11=1)
+    endif()
+    if(GLFW_BUILD_WAYLAND)
+        target_compile_definitions(VernonGlfwContextOwner PRIVATE VERNON_GLFW_WAYLAND=1)
+    endif()
     if(APPLE)
         enable_language(OBJCXX)
         target_sources(VernonGlfwContextOwner PRIVATE host/glfw_window_owner_cocoa.mm)

@@ -614,6 +614,10 @@ VernonHalStatus vernonHalCreateSurface(VernonHalDevice *device, const VernonHalS
         *output = nullptr;
         if (!device || !descriptor || descriptor->struct_size < sizeof(*descriptor))
             return invalid("the surface descriptor is invalid");
+        if (descriptor->window_system != VERNON_HAL_WINDOW_SYSTEM_DEFAULT &&
+            descriptor->window_system != VERNON_HAL_WINDOW_SYSTEM_XLIB &&
+            descriptor->window_system != VERNON_HAL_WINDOW_SYSTEM_WAYLAND)
+            return invalid("the surface names an unknown window system");
         auto created = device->resources->createSurface(*descriptor);
         if (created.isErr())
             return report(created.error());

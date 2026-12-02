@@ -126,13 +126,8 @@ bool Driver::loadInstance(VkInstance instance) {
         getInstanceProcAddr(instance, "vkGetPhysicalDeviceSurfaceFormatsKHR"));
     getPhysicalDeviceSurfacePresentModes = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfacePresentModesKHR>(
         getInstanceProcAddr(instance, "vkGetPhysicalDeviceSurfacePresentModesKHR"));
-#if defined(_WIN32)
-    createPlatformSurface = getInstanceProcAddr(instance, "vkCreateWin32SurfaceKHR");
-#elif defined(__APPLE__)
-    createPlatformSurface = getInstanceProcAddr(instance, "vkCreateMetalSurfaceEXT");
-#else
-    createPlatformSurface = nullptr;
-#endif
+    for (size_t index = 0; index < surfaceSystems.size(); ++index)
+        createPlatformSurface[index] = getInstanceProcAddr(instance, surfaceSystems[index].constructor);
     return true;
 }
 

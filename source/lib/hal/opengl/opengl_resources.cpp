@@ -716,6 +716,9 @@ public:
 
     Done<std::unique_ptr<VernonHalSurface>> createSurface(const VernonHalSurfaceDescriptor &descriptor) override {
         using Created = Done<std::unique_ptr<VernonHalSurface>>;
+        if (descriptor.window_system != VERNON_HAL_WINDOW_SYSTEM_DEFAULT)
+            return fail<std::unique_ptr<VernonHalSurface>>(VERNON_HAL_UNSUPPORTED,
+                                                           "OpenGL presents through the host's surface callbacks");
         const VernonOpenGLSurfaceCallbacks *callbacks = descriptor.native.opengl;
         if (!callbacks || callbacks->struct_size < sizeof(*callbacks) || !callbacks->make_current ||
             !callbacks->swap_interval || !callbacks->swap_buffers || !callbacks->drawable_size)

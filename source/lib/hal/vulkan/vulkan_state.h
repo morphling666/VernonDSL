@@ -218,8 +218,10 @@ struct DeviceState {
     // An integrated or CPU device with device-local memory the host maps coherently. A discrete GPU's host-visible
     // device memory (resizable BAR) is excluded, since the host reads it across the bus.
     bool unifiedMemory{};
-    // VK_KHR_surface, the platform's surface extension and VK_KHR_swapchain are enabled.
+    // VK_KHR_surface, at least one of `surfaceSystems` and VK_KHR_swapchain are enabled.
     bool presentation{};
+    // The `surfaceSystems` whose extensions the instance enabled.
+    SurfaceSystemSet enabledSurfaceSystems{};
     bool portabilityEnumeration{};
     bool portabilitySubset{};
     // Null unless VALIDATION enabled the validation layer. The layer calls the messenger on whichever thread makes

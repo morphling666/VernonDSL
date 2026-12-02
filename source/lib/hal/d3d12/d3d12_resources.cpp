@@ -871,6 +871,8 @@ public:
 
     Done<std::unique_ptr<VernonHalSurface>> createSurface(const VernonHalSurfaceDescriptor &descriptor) override {
         using Created = Done<std::unique_ptr<VernonHalSurface>>;
+        if (descriptor.window_system != VERNON_HAL_WINDOW_SYSTEM_DEFAULT)
+            return fail<std::unique_ptr<VernonHalSurface>>(VERNON_HAL_UNSUPPORTED, "DirectX 12 presents Win32 windows");
         const auto window = static_cast<HWND>(descriptor.native.win32_window);
         if (!window || !IsWindow(window))
             return fail<std::unique_ptr<VernonHalSurface>>(VERNON_HAL_INVALID_ARGUMENT, "the window is invalid");

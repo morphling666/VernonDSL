@@ -878,13 +878,12 @@ public:
         if (!surface)
             return fail<std::unique_ptr<VernonHalSurface>>(VERNON_HAL_RESOURCE_EXHAUSTED, "cannot allocate a surface");
         std::string error;
-#if defined(__APPLE__)
-        void *const window = descriptor.native.metal_layer;
-#else
-        void *const window = descriptor.native.win32_window;
-#endif
-        if (!vulkan::createPlatformSurface(state_.instance, window, surface->surface, error))
+        const VernonHalStatus created = vulkan::createPlatformSurface(state_.instance, state_.enabledSurfaceSystems,
+                                                                      descriptor, surface->surface, error);
+        if (created == VERNON_HAL_INTERNAL_ERROR)
             return internal<std::unique_ptr<VernonHalSurface>>("cannot create the surface", error);
+        if (created != VERNON_HAL_OK)
+            return fail<std::unique_ptr<VernonHalSurface>>(created, error);
         VkBool32 presentable = VK_FALSE;
         if (vulkan::driver().getPhysicalDeviceSurfaceSupport(state_.physicalDevice, state_.queueFamily,
                                                              surface->surface, &presentable) != VK_SUCCESS ||

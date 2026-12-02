@@ -1,6 +1,7 @@
 #ifndef VERNON_HOST_GLFW_CONTEXT_OWNER_H
 #define VERNON_HOST_GLFW_CONTEXT_OWNER_H
 
+#include "VernonHal.h"
 #include "VernonOpenGLContext.h"
 
 #include <cstdint>
@@ -58,6 +59,10 @@ public:
     // On macOS, the CAMetalLayer that hosts the window's content view and tracks its size, created on first use;
     // null elsewhere.
     void *metalLayer() noexcept;
+    // Sets `descriptor`'s window system and native handles to this window's: its HWND on Windows, its CAMetalLayer on
+    // macOS, and its X11 or Wayland handles on Linux, whichever window system GLFW opened. False, leaving `descriptor`
+    // as it was, where the window has none of them.
+    bool describeSurface(VernonHalSurfaceDescriptor &descriptor) noexcept;
     // Resizes the window's client area and waits until the window system reports the new size.
     void resize(uint32_t width, uint32_t height);
 
