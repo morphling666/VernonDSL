@@ -10,10 +10,21 @@ WHEEL_PATTERN = re.compile(
     r"(?P<python>cp\d+)-(?P<abi>cp\d+)-(?P<platform>[^-]+)\.whl$"
 )
 PYTHON_TAGS = {"cp311", "cp312", "cp313", "cp314"}
+
+
+def _matches_platform_tags(value: str, expected: frozenset[str]) -> bool:
+    tags = value.split(".")
+    return len(tags) == len(expected) and frozenset(tags) == expected
+
+
 PLATFORMS = {
     "windows-x64": lambda value: value == "win_amd64",
-    "linux-x64": lambda value: value == "manylinux_2_17_x86_64.manylinux2014_x86_64",
-    "linux-arm64": lambda value: value == "manylinux_2_17_aarch64.manylinux2014_aarch64",
+    "linux-x64": lambda value: _matches_platform_tags(
+        value, frozenset({"manylinux_2_17_x86_64", "manylinux2014_x86_64"})
+    ),
+    "linux-arm64": lambda value: _matches_platform_tags(
+        value, frozenset({"manylinux_2_17_aarch64", "manylinux2014_aarch64"})
+    ),
     "macos-arm64": lambda value: value == "macosx_15_0_arm64",
 }
 
