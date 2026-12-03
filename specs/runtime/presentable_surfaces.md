@@ -290,7 +290,10 @@ creates surfaces:
 
 On Linux the test windows are shown, because presenting to a hidden window
 blocks (section 5), and the tests run on whichever of X11 or Wayland GLFW
-picks.
+picks; Linux CI runs them under Xvfb. A Linux Vulkan surface test skips only
+where the driver cannot present (no surface extension in the loader, no
+`VK_KHR_swapchain`, or a queue that cannot present the window); any other
+`UNSUPPORTED` fails it.
 
 The Engine's UI renderer draws into surface images through linked
 schedules on Vulkan and both OpenGL tiers. No backend renders into the

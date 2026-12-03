@@ -860,7 +860,7 @@ TEST_P(HalGraphicsSchedule, PassesDrawIntoAcquiredSurfaceImages) {
         } catch (const std::runtime_error &error) {
             GTEST_SKIP() << "no native window opens: " << error.what();
         }
-        native->describeSurface(descriptor);
+        ASSERT_TRUE(native->describeSurface(descriptor));
     }
 #endif
     VernonHalSurface *created = nullptr;

@@ -50,8 +50,21 @@ bool presentsNativeWindows(VernonRuntimeBackend backend) {
 #endif
 }
 
+// Whether the last surface creation failed because the machine's Vulkan cannot present: its loader lacks the window's
+// surface extension, its device lacks VK_KHR_swapchain, or its queue cannot present to the window. These are the
+// messages of hal/vulkan/vulkan_platform_surface.cpp and vulkan_resources.cpp.
+bool linuxDriverCannotPresent() {
+    const std::string error = lastError();
+    for (const char *reason : {"the Vulkan loader offers no ", "the device cannot present",
+                               "the device's queue cannot present to the window"})
+        if (error.find(reason) != std::string::npos)
+            return true;
+    return false;
+}
+
 #if defined(VERNON_GLFW_CONTEXT_OWNER_AVAILABLE)
-// A hidden native window, or null, skipping the test, where no window system runs, as on a headless Linux machine.
+// A native window, hidden except on Linux (glfw_context_owner.cpp), or null, skipping the test, where no window system
+// runs, as on a headless Linux machine.
 std::unique_ptr<vernon::host::GlfwWindowOwner> openNativeWindow(uint32_t width, uint32_t height) {
     try {
         return std::make_unique<vernon::host::GlfwWindowOwner>(width, height);
@@ -193,8 +206,10 @@ protected:
             EXPECT_EQ(created, VERNON_HAL_UNSUPPORTED);
             return nullptr;
         }
-        // A D3D12 process without a visible desktop, or a Linux Vulkan driver without the window's surface extension.
-        if (created == VERNON_HAL_UNSUPPORTED && (GetParam().runtime == VERNON_RUNTIME_DIRECTX12 || kLinuxDesktop)) {
+        // A D3D12 process without a visible desktop, or a Linux Vulkan driver that cannot present the window. A Linux
+        // surface the HAL rejects for any other reason, such as a window system it does not take, fails the test.
+        if (created == VERNON_HAL_UNSUPPORTED &&
+            (GetParam().runtime == VERNON_RUNTIME_DIRECTX12 || (kLinuxDesktop && linuxDriverCannotPresent()))) {
             [] { GTEST_SKIP() << "the device cannot present here: " << lastError(); }();
             return nullptr;
         }

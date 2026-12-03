@@ -121,8 +121,9 @@ jobs:
       - name: Build VernonDSL tests
         run: cmake --build build-ci --parallel 3
 
+      # The surface tests present to shown X11 windows (specs/runtime/presentable_surfaces.md), which need a display.
       - name: Run C++ and integration tests
-        run: ctest --test-dir build-ci --output-on-failure
+        run: xvfb-run --auto-servernum ctest --test-dir build-ci --output-on-failure
 
       - name: Run Python tests
         env:
