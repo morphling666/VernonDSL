@@ -33,6 +33,48 @@ bool opengl(VernonRuntimeBackend backend) {
     return backend == VERNON_RUNTIME_OPENGL || backend == VERNON_RUNTIME_OPENGL_ES;
 }
 
+#if defined(__linux__) && !defined(__ANDROID__)
+constexpr bool kLinuxDesktop = true;
+#else
+constexpr bool kLinuxDesktop = false;
+#endif
+
+// Whether the backend's device presents the platform's native windows rather than an OpenGL context's.
+bool presentsNativeWindows(VernonRuntimeBackend backend) {
+#if defined(_WIN32)
+    return backend == VERNON_RUNTIME_VULKAN || backend == VERNON_RUNTIME_DIRECTX12;
+#elif defined(__APPLE__)
+    return backend == VERNON_RUNTIME_VULKAN || backend == VERNON_RUNTIME_METAL;
+#else
+    return kLinuxDesktop && backend == VERNON_RUNTIME_VULKAN;
+#endif
+}
+
+// Whether the last surface creation failed because the machine's Vulkan cannot present: its loader lacks the window's
+// surface extension, its device lacks VK_KHR_swapchain, or its queue cannot present to the window. These are the
+// messages of hal/vulkan/vulkan_platform_surface.cpp and vulkan_resources.cpp.
+bool linuxDriverCannotPresent() {
+    const std::string error = lastError();
+    for (const char *reason : {"the Vulkan loader offers no ", "the device cannot present",
+                               "the device's queue cannot present to the window"})
+        if (error.find(reason) != std::string::npos)
+            return true;
+    return false;
+}
+
+#if defined(VERNON_GLFW_CONTEXT_OWNER_AVAILABLE)
+// A native window, hidden except on Linux (glfw_context_owner.cpp), or null, skipping the test, where no window system
+// runs, as on a headless Linux machine.
+std::unique_ptr<vernon::host::GlfwWindowOwner> openNativeWindow(uint32_t width, uint32_t height) {
+    try {
+        return std::make_unique<vernon::host::GlfwWindowOwner>(width, height);
+    } catch (const std::runtime_error &error) {
+        [&] { GTEST_SKIP() << "no native window opens: " << error.what(); }();
+        return nullptr;
+    }
+}
+#endif
+
 // Every backend row's device, created through VernonHal.h; an OpenGL device adopts a hidden window's context, which
 // is also the window its surface presents. A GPU device the machine lacks skips the test, the CPU device never does.
 class HalResources : public testing::TestWithParam<BackendTestRow> {
@@ -146,36 +188,29 @@ protected:
             descriptor.native.opengl = &surfaceCallbacks_;
             presents = true;
         }
-#if defined(_WIN32)
-        if (GetParam().runtime == VERNON_RUNTIME_VULKAN || GetParam().runtime == VERNON_RUNTIME_DIRECTX12) {
-            native_ = std::make_unique<vernon::host::GlfwWindowOwner>(kWidth, kHeight);
-            descriptor.native.win32_window = native_->win32Window();
-            presents = true;
-        }
-#elif defined(__APPLE__)
-        if (GetParam().runtime == VERNON_RUNTIME_METAL || GetParam().runtime == VERNON_RUNTIME_VULKAN) {
-            native_ = std::make_unique<vernon::host::GlfwWindowOwner>(kWidth, kHeight);
-            descriptor.native.metal_layer = native_->metalLayer();
-            presents = true;
+        if (presentsNativeWindows(GetParam().runtime)) {
+            native_ = openNativeWindow(kWidth, kHeight);
+            if (!native_)
+                return nullptr;
+            presents = native_->describeSurface(descriptor);
         }
 #endif
-#endif
-#if defined(_WIN32)
         // These devices present windows; only the test lacks one to give them.
-        if (!presents &&
-            (GetParam().runtime == VERNON_RUNTIME_VULKAN || GetParam().runtime == VERNON_RUNTIME_DIRECTX12)) {
-            [] { GTEST_SKIP() << "the test opens no window without the GLFW context owner"; }();
+        if (!presents && presentsNativeWindows(GetParam().runtime)) {
+            [] { GTEST_SKIP() << "the test opens no native window without the GLFW context owner"; }();
             return nullptr;
         }
-#endif
         VernonHalSurface *surface = nullptr;
         const VernonHalStatus created = vernonHalCreateSurface(device_, &descriptor, &surface);
         if (!presents) {
             EXPECT_EQ(created, VERNON_HAL_UNSUPPORTED);
             return nullptr;
         }
-        if (created == VERNON_HAL_UNSUPPORTED && GetParam().runtime == VERNON_RUNTIME_DIRECTX12) {
-            [] { GTEST_SKIP() << "DirectX 12 cannot present here: " << lastError(); }();
+        // A D3D12 process without a visible desktop, or a Linux Vulkan driver that cannot present the window. A Linux
+        // surface the HAL rejects for any other reason, such as a window system it does not take, fails the test.
+        if (created == VERNON_HAL_UNSUPPORTED &&
+            (GetParam().runtime == VERNON_RUNTIME_DIRECTX12 || (kLinuxDesktop && linuxDriverCannotPresent()))) {
+            [] { GTEST_SKIP() << "the device cannot present here: " << lastError(); }();
             return nullptr;
         }
         EXPECT_EQ(created, VERNON_HAL_OK) << lastError();
@@ -787,6 +822,12 @@ TEST_P(HalResources, ReportsOutOfDateAfterAResizeUntilConfiguredAgain) {
     VernonHalSurface *surface = createSurface();
     if (!surface)
         return;
+    VernonHalSurfaceCapabilities capabilities{};
+    ASSERT_EQ(vernonHalSurfaceGetCapabilities(surface, &capabilities), VERNON_HAL_OK) << lastError();
+    if (capabilities.current_width == UINT32_MAX) {
+        EXPECT_EQ(vernonHalDestroySurface(surface), VERNON_HAL_OK);
+        GTEST_SKIP() << "the configuration sets the window's size, as on Wayland, so no resize outdates it";
+    }
     const VernonHalSurfaceConfiguration configured = configure(surface);
     VernonHalSurfaceImage image{};
     ASSERT_EQ(vernonHalSurfaceAcquire(surface, &image), VERNON_HAL_OK) << lastError();
@@ -894,27 +935,18 @@ TEST_P(HalResources, ASurfaceImageIsReadOnlyOnceWritten) {
     EXPECT_EQ(vernonHalDestroySurface(surface), VERNON_HAL_OK);
 }
 
-#if defined(VERNON_GLFW_CONTEXT_OWNER_AVAILABLE) && (defined(_WIN32) || defined(__APPLE__))
+#if defined(VERNON_GLFW_CONTEXT_OWNER_AVAILABLE)
 // Each surface presents its own window and keeps its own images, so one device presents both in turn.
 TEST_P(HalResources, TwoSurfacesPresentTheirOwnImages) {
-#if defined(_WIN32)
-    if (GetParam().runtime != VERNON_RUNTIME_VULKAN && GetParam().runtime != VERNON_RUNTIME_DIRECTX12)
-        GTEST_SKIP() << "only Vulkan and DirectX 12 surfaces present windows the test opens";
-#else
-    if (GetParam().runtime != VERNON_RUNTIME_VULKAN && GetParam().runtime != VERNON_RUNTIME_METAL)
-        GTEST_SKIP() << "only Vulkan and Metal surfaces present windows the test opens";
-#endif
+    if (!presentsNativeWindows(GetParam().runtime))
+        GTEST_SKIP() << "only devices presenting native windows present the windows the test opens";
     VernonHalSurface *first = createSurface();
     if (!first)
         return;
     vernon::host::GlfwWindowOwner secondWindow(kWidth, kHeight);
     VernonHalSurfaceDescriptor descriptor{};
     descriptor.struct_size = sizeof(descriptor);
-#if defined(_WIN32)
-    descriptor.native.win32_window = secondWindow.win32Window();
-#else
-    descriptor.native.metal_layer = secondWindow.metalLayer();
-#endif
+    ASSERT_TRUE(secondWindow.describeSurface(descriptor));
     VernonHalSurface *second = nullptr;
     ASSERT_EQ(vernonHalCreateSurface(device_, &descriptor, &second), VERNON_HAL_OK) << lastError();
 

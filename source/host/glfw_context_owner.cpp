@@ -3,6 +3,14 @@
 #include <GLFW/glfw3.h>
 #if defined(_WIN32)
 #define GLFW_EXPOSE_NATIVE_WIN32
+#endif
+#if defined(VERNON_GLFW_X11)
+#define GLFW_EXPOSE_NATIVE_X11
+#endif
+#if defined(VERNON_GLFW_WAYLAND)
+#define GLFW_EXPOSE_NATIVE_WAYLAND
+#endif
+#if defined(_WIN32) || defined(VERNON_GLFW_X11) || defined(VERNON_GLFW_WAYLAND)
 #include <GLFW/glfw3native.h>
 #endif
 
@@ -127,7 +135,13 @@ GlfwWindowOwner::GlfwWindowOwner(uint32_t width, uint32_t height) {
     if (glfwOwnerCount == 0 && glfwInit() != GLFW_TRUE)
         throw std::runtime_error(glfwError("GLFW initialization failed"));
     glfwDefaultWindowHints();
+#if defined(__linux__)
+    // X11 and Wayland compositors release no presented buffer of an unmapped window, so a second FIFO present to a
+    // hidden window blocks inside vkQueuePresentKHR forever.
+    glfwWindowHint(GLFW_VISIBLE, GLFW_TRUE);
+#else
     glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+#endif
     glfwWindowHint(GLFW_DECORATED, GLFW_FALSE);
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
     // The framebuffer measures the window in points, the units of `resize`.
@@ -164,6 +178,38 @@ void *GlfwWindowOwner::win32Window() const noexcept {
 void *GlfwWindowOwner::metalLayer() noexcept { return nullptr; }
 #endif
 
+bool GlfwWindowOwner::describeSurface(VernonHalSurfaceDescriptor &descriptor) noexcept {
+    auto *window = static_cast<GLFWwindow *>(window_);
+    (void)window;
+#if defined(VERNON_GLFW_X11)
+    if (glfwGetPlatform() == GLFW_PLATFORM_X11) {
+        descriptor.window_system = VERNON_HAL_WINDOW_SYSTEM_XLIB;
+        descriptor.native.xlib.display = glfwGetX11Display();
+        descriptor.native.xlib.window = glfwGetX11Window(window);
+        return true;
+    }
+#endif
+#if defined(VERNON_GLFW_WAYLAND)
+    if (glfwGetPlatform() == GLFW_PLATFORM_WAYLAND) {
+        descriptor.window_system = VERNON_HAL_WINDOW_SYSTEM_WAYLAND;
+        descriptor.native.wayland.display = glfwGetWaylandDisplay();
+        descriptor.native.wayland.surface = glfwGetWaylandWindow(window);
+        return true;
+    }
+#endif
+    if (void *hwnd = win32Window()) {
+        descriptor.window_system = VERNON_HAL_WINDOW_SYSTEM_DEFAULT;
+        descriptor.native.win32_window = hwnd;
+        return true;
+    }
+    if (void *layer = metalLayer()) {
+        descriptor.window_system = VERNON_HAL_WINDOW_SYSTEM_DEFAULT;
+        descriptor.native.metal_layer = layer;
+        return true;
+    }
+    return false;
+}
+
 void GlfwWindowOwner::resize(uint32_t width, uint32_t height) {
     auto *window = static_cast<GLFWwindow *>(window_);
     glfwSetWindowSize(window, static_cast<int>(width), static_cast<int>(height));
@@ -173,7 +219,8 @@ void GlfwWindowOwner::resize(uint32_t width, uint32_t height) {
         glfwGetFramebufferSize(window, &current, &currentHeight);
         if (current == static_cast<int>(width) && currentHeight == static_cast<int>(height))
             return;
-        glfwPollEvents();
+        // An X server applies the resize asynchronously; polling alone can give up before it does.
+        glfwWaitEventsTimeout(0.01);
     }
 }
 

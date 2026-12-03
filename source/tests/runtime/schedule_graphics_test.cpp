@@ -848,17 +848,20 @@ TEST_P(HalGraphicsSchedule, PassesDrawIntoAcquiredSurfaceImages) {
         window = context_->surfaceCallbacks();
         descriptor.native.opengl = &window;
     }
-#if defined(_WIN32)
-    if (GetParam().runtime == VERNON_RUNTIME_VULKAN) {
-        native = std::make_unique<vernon::host::GlfwWindowOwner>(kSurfaceExtent, kSurfaceExtent);
-        descriptor.native.win32_window = native->win32Window();
-    }
-#elif defined(__APPLE__)
-    if (GetParam().runtime == VERNON_RUNTIME_VULKAN || GetParam().runtime == VERNON_RUNTIME_METAL) {
-        native = std::make_unique<vernon::host::GlfwWindowOwner>(kSurfaceExtent, kSurfaceExtent);
-        descriptor.native.metal_layer = native->metalLayer();
-    }
+#if defined(__APPLE__)
+    const bool nativeWindows =
+        GetParam().runtime == VERNON_RUNTIME_VULKAN || GetParam().runtime == VERNON_RUNTIME_METAL;
+#else
+    const bool nativeWindows = GetParam().runtime == VERNON_RUNTIME_VULKAN;
 #endif
+    if (nativeWindows) {
+        try {
+            native = std::make_unique<vernon::host::GlfwWindowOwner>(kSurfaceExtent, kSurfaceExtent);
+        } catch (const std::runtime_error &error) {
+            GTEST_SKIP() << "no native window opens: " << error.what();
+        }
+        ASSERT_TRUE(native->describeSurface(descriptor));
+    }
 #endif
     VernonHalSurface *created = nullptr;
     if (vernonHalCreateSurface(device_, &descriptor, &created) != VERNON_HAL_OK)

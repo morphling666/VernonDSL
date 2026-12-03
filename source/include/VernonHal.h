@@ -177,14 +177,33 @@ typedef enum VernonHalPresentMode {
     VERNON_HAL_PRESENT_IMMEDIATE = 2
 } VernonHalPresentMode;
 
+/* The window system whose handle a surface descriptor's `native` holds. DEFAULT is the platform's only one: a window on
+ * Windows, a layer on Apple platforms, and callbacks on OpenGL and OpenGL ES everywhere. Linux has no default: its
+ * Vulkan surfaces name X11 or Wayland. */
+typedef enum VernonHalWindowSystem {
+    VERNON_HAL_WINDOW_SYSTEM_DEFAULT = 0,
+    VERNON_HAL_WINDOW_SYSTEM_XLIB = 1,
+    VERNON_HAL_WINDOW_SYSTEM_WAYLAND = 2
+} VernonHalWindowSystem;
+
 /* The member of `native` the device's backend reads: a window on D3D12 and Windows Vulkan, a layer on Metal and Apple
- * Vulkan, callbacks on OpenGL and OpenGL ES, which are copied at creation. */
+ * Vulkan, the `window_system`'s handles on Linux Vulkan, callbacks on OpenGL and OpenGL ES, which are copied at
+ * creation. */
 typedef struct VernonHalSurfaceDescriptor {
     uint32_t struct_size;
+    VernonHalWindowSystem window_system;
     union {
         void *win32_window;                         /* HWND */
         void *metal_layer;                          /* CAMetalLayer */
         const VernonOpenGLSurfaceCallbacks *opengl; /* copied at creation */
+        struct {
+            void *display;   /* Display * */
+            uint64_t window; /* Window */
+        } xlib;
+        struct {
+            void *display; /* struct wl_display * */
+            void *surface; /* struct wl_surface * */
+        } wayland;
     } native;
     uint32_t reserved[4];
 } VernonHalSurfaceDescriptor;

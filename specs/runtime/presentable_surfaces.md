@@ -1,7 +1,7 @@
 # Presentable surfaces
 
-Status: implemented on Vulkan (Windows, and Apple platforms through
-MoltenVK), DirectX 12, Metal, OpenGL and OpenGL ES.
+Status: implemented on Vulkan (Windows, Linux through Xlib or Wayland, and
+Apple platforms through MoltenVK), DirectX 12, Metal, OpenGL and OpenGL ES.
 
 A presentable surface lets a linked schedule draw into an operating-system
 window. The HAL owns the surface and its images; the host owns the window
@@ -82,8 +82,12 @@ supports, `MAILBOX`, `IMMEDIATE`), and `vernonHalCreateSurface`,
 `vernonHalSurfaceAcquire`, `vernonHalSurfacePresent` and
 `vernonHalDestroySurface`. The descriptor's `native` member is the one the
 device's backend reads: a window on D3D12 and Windows Vulkan, a layer on
-Metal and Apple Vulkan, callbacks on OpenGL and OpenGL ES (section 5),
-copied at creation.
+Metal and Apple Vulkan, an Xlib display and window or a Wayland display and
+surface on Linux Vulkan, callbacks on OpenGL and OpenGL ES (section 5),
+copied at creation. `window_system` names the member: `DEFAULT` for the
+platform's single kind, `XLIB` or `WAYLAND` on Linux, where one process may
+run either. A backend that has no member of the named kind fails creation
+with `VERNON_HAL_UNSUPPORTED`.
 
 - A device that cannot present fails surface creation with
   `VERNON_HAL_UNSUPPORTED`. There is no capability bit for it, because no
@@ -119,20 +123,42 @@ submission:
 
 | Backend | Native input | Present |
 |---|---|---|
-| Vulkan | `HWND`; `CAMetalLayer` on Apple platforms | acquire a swapchain image, blit the surface image into it, `vkQueuePresentKHR` |
+| Vulkan | `HWND`; `CAMetalLayer` on Apple platforms; Xlib `Display *` and `Window`, or Wayland `wl_display *` and `wl_surface *`, on Linux | acquire a swapchain image, blit the surface image into it, `vkQueuePresentKHR` |
 | OpenGL, OpenGL ES | `VernonOpenGLSurfaceCallbacks` | make the window current, blit with rows reversed, swap |
 | DirectX 12 | `HWND` | flip-discard `IDXGISwapChain3` on the device's direct queue |
 | Metal | `CAMetalLayer` | `nextDrawable`, draw the surface image into it, `presentDrawable:` after the last submission |
 
 ### Vulkan
 
-The Vulkan device enables `VK_KHR_surface` and the platform surface
-extension when the loader offers them, and creates the `VkSurfaceKHR` from
-the window itself (`hal/vulkan/vulkan_platform_surface.cpp`:
-`VK_KHR_win32_surface` on Windows, `VK_EXT_metal_surface` on Apple
-platforms), as wgpu and Dawn do. Exposing the instance for the host to create the
-surface was rejected: the host would have to name instance extensions at
-device creation and link the platform's Vulkan surface code.
+The Vulkan device enables `VK_KHR_surface` and every platform surface
+extension the loader offers, and creates the `VkSurfaceKHR` from the window
+itself (`hal/vulkan/vulkan_platform_surface.cpp`: `VK_KHR_win32_surface` on
+Windows, `VK_EXT_metal_surface` on Apple platforms, `VK_KHR_xlib_surface`
+and `VK_KHR_wayland_surface` on Linux), as wgpu and Dawn do. Exposing the
+instance for the host to create the surface was rejected: the host would
+have to name instance extensions at device creation and link the platform's
+Vulkan surface code.
+
+On Linux the device enables both extensions because it is created before
+any window, and the window system is chosen by the host's windowing library
+at run time. Xlib was chosen over XCB because SDL and GLFW hand out Xlib
+handles; XCB, DRM display and headless surfaces are left out. The HAL
+declares the Xlib and Wayland handle types itself, so it needs no X11 or
+Wayland headers.
+
+Two Linux window-system behaviors reach the host:
+
+- A Wayland surface, and an Xwayland window under Mesa, report no current
+  extent (`current_width` is `UINT32_MAX`): the configuration sets the
+  window's size, so a resize never makes acquire report
+  `SURFACE_OUT_OF_DATE`; the host configures the new size itself.
+- A compositor releases no presented buffer of a window it does not show,
+  so a `FIFO` present to a hidden window blocks inside `vkQueuePresentKHR`,
+  which takes no timeout; `MAILBOX` does not block. No Vulkan query tells
+  the HAL a window is hidden, so the host, whose windowing library tracks
+  it (SDL's `HIDDEN`, `MINIMIZED` and `OCCLUDED` flags), skips the frames
+  of a window it does not show, as it skips a minimized window's
+  (section 3).
 
 The swapchain is the surface's private target. Present acquires a swapchain
 image with a semaphore, transitions the surface image for transfer, blits it
@@ -240,9 +266,6 @@ applies to transient textures.
 
 1. **Python.** Whether `RuntimeSession` exposes surfaces, or only the C++
    host path does.
-2. **Vulkan surfaces on Linux.** `vulkan_platform_surface.cpp` creates
-   Win32 and Metal surfaces only; Linux needs its platform surface
-   extensions and X11 or Wayland handles in the descriptor.
 
 ## 10. Acceptance
 
@@ -262,7 +285,15 @@ creates surfaces:
   mode (`INVALID_ARGUMENT`); a format, usage or image count outside the
   capabilities (`UNSUPPORTED`);
 - resize: acquire reports `SURFACE_OUT_OF_DATE`, and configure followed by
-  acquire succeeds at the new extent.
+  acquire succeeds at the new extent; skipped on a surface with no current
+  extent (section 5).
+
+On Linux the test windows are shown, because presenting to a hidden window
+blocks (section 5), and the tests run on whichever of X11 or Wayland GLFW
+picks; Linux CI runs without a display, so they skip there. Where a display
+runs, a Linux Vulkan surface test skips only where the driver cannot present
+(no surface extension in the loader, no `VK_KHR_swapchain`, or a queue that
+cannot present the window); any other `UNSUPPORTED` fails it.
 
 The Engine's UI renderer draws into surface images through linked
 schedules on Vulkan and both OpenGL tiers. No backend renders into the

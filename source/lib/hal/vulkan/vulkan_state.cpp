@@ -162,12 +162,18 @@ bool DeviceState::createInstanceAndDevice(uint32_t deviceIndex, uint32_t flags, 
         validationLayer && hasExtension(instanceExtensionProperties, VK_EXT_LAYER_SETTINGS_EXTENSION_NAME);
     if (layerSettings)
         instanceExtensions.push_back(VK_EXT_LAYER_SETTINGS_EXTENSION_NAME);
-    const bool surfaces = platformSurfaceExtension &&
-                          hasExtension(instanceExtensionProperties, VK_KHR_SURFACE_EXTENSION_NAME) &&
-                          hasExtension(instanceExtensionProperties, platformSurfaceExtension);
-    if (surfaces) {
-        instanceExtensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
-        instanceExtensions.push_back(platformSurfaceExtension);
+    bool surfaces = false;
+    enabledSurfaceSystems = {};
+    if (hasExtension(instanceExtensionProperties, VK_KHR_SURFACE_EXTENSION_NAME)) {
+        for (size_t index = 0; index < surfaceSystems.size(); ++index) {
+            enabledSurfaceSystems[index] = hasExtension(instanceExtensionProperties, surfaceSystems[index].extension);
+            if (enabledSurfaceSystems[index]) {
+                instanceExtensions.push_back(surfaceSystems[index].extension);
+                surfaces = true;
+            }
+        }
+        if (surfaces)
+            instanceExtensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
     }
     // Performance and general messages are advice, not misuse, so only validation messages fail operations. The
     // messenger chained into the instance create info also reports vkCreateInstance and vkDestroyInstance.
@@ -428,10 +434,14 @@ bool DeviceState::createInstanceAndDevice(uint32_t deviceIndex, uint32_t flags, 
     }
     dynamicRendering = dynamicRendering && api.cmdBeginRendering && api.cmdEndRendering;
     drawIndirectCount = drawIndirectCount && api.cmdDrawIndexedIndirectCount;
-    presentation = presentation && api.destroySurface && api.getPhysicalDeviceSurfaceSupport &&
-                   api.getPhysicalDeviceSurfaceCapabilities && api.getPhysicalDeviceSurfaceFormats &&
-                   api.getPhysicalDeviceSurfacePresentModes && api.createPlatformSurface && api.createSwapchain &&
-                   api.destroySwapchain && api.getSwapchainImages && api.acquireNextImage && api.queuePresent;
+    for (size_t index = 0; index < surfaceSystems.size(); ++index)
+        enabledSurfaceSystems[index] = enabledSurfaceSystems[index] && api.createPlatformSurface[index];
+    presentation =
+        presentation &&
+        std::find(enabledSurfaceSystems.begin(), enabledSurfaceSystems.end(), true) != enabledSurfaceSystems.end() &&
+        api.destroySurface && api.getPhysicalDeviceSurfaceSupport && api.getPhysicalDeviceSurfaceCapabilities &&
+        api.getPhysicalDeviceSurfaceFormats && api.getPhysicalDeviceSurfacePresentModes && api.createSwapchain &&
+        api.destroySwapchain && api.getSwapchainImages && api.acquireNextImage && api.queuePresent;
     api.getDeviceQueue(device, queueFamily, 0, &queue);
     api.getPhysicalDeviceMemoryProperties(physicalDevice, &memoryProperties);
     unifiedMemory = unifiedMemory && findMemoryType(~0u, kUnifiedMemory).has_value();
@@ -504,6 +514,7 @@ void DeviceState::shutdown() {
     shaderBufferFloat32AtomicAdd = false;
     computeSubgroups = false;
     presentation = false;
+    enabledSurfaceSystems = {};
     portabilityEnumeration = false;
     portabilitySubset = false;
     imageCubeArray = false;

@@ -1,14 +1,43 @@
 #ifndef VERNON_HAL_VULKAN_DRIVER_H
 #define VERNON_HAL_VULKAN_DRIVER_H
 
+#include "VernonHal.h"
 #include "platform/platform_library.h"
 
 #include <vulkan/vulkan.h>
 
+#include <array>
 #include <mutex>
 #include <string>
 
 namespace vernon::hal::vulkan {
+
+// A window system the device presents to: the instance extension that creates its surfaces and that extension's
+// constructor.
+struct SurfaceSystem {
+    VernonHalWindowSystem system;
+    const char *extension;
+    const char *constructor;
+};
+
+// The window systems of the platform's windows; empty where the device presents none. A device enables every one the
+// loader offers, since which one a window uses is only known when its surface is created.
+#if defined(_WIN32)
+inline constexpr std::array<SurfaceSystem, 1> surfaceSystems{
+    {{VERNON_HAL_WINDOW_SYSTEM_DEFAULT, "VK_KHR_win32_surface", "vkCreateWin32SurfaceKHR"}}};
+#elif defined(__APPLE__)
+inline constexpr std::array<SurfaceSystem, 1> surfaceSystems{
+    {{VERNON_HAL_WINDOW_SYSTEM_DEFAULT, "VK_EXT_metal_surface", "vkCreateMetalSurfaceEXT"}}};
+#elif defined(__linux__) && !defined(__ANDROID__)
+inline constexpr std::array<SurfaceSystem, 2> surfaceSystems{
+    {{VERNON_HAL_WINDOW_SYSTEM_XLIB, "VK_KHR_xlib_surface", "vkCreateXlibSurfaceKHR"},
+     {VERNON_HAL_WINDOW_SYSTEM_WAYLAND, "VK_KHR_wayland_surface", "vkCreateWaylandSurfaceKHR"}}};
+#else
+inline constexpr std::array<SurfaceSystem, 0> surfaceSystems{};
+#endif
+
+// Which entries of `surfaceSystems` an instance enabled.
+using SurfaceSystemSet = std::array<bool, surfaceSystems.size()>;
 
 struct Driver {
     bool load();
@@ -127,10 +156,10 @@ struct Driver {
     PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR getPhysicalDeviceSurfaceCapabilities{};
     PFN_vkGetPhysicalDeviceSurfaceFormatsKHR getPhysicalDeviceSurfaceFormats{};
     PFN_vkGetPhysicalDeviceSurfacePresentModesKHR getPhysicalDeviceSurfacePresentModes{};
-    // The platform's surface constructor, vkCreateWin32SurfaceKHR or vkCreateMetalSurfaceEXT; null unless the instance
-    // enabled `platformSurfaceExtension`. Its type needs the platform's headers, which only createPlatformSurface
-    // includes.
-    PFN_vkVoidFunction createPlatformSurface{};
+    // The constructor of each of `surfaceSystems`, meaningful only where the instance enabled its extension: the loader
+    // may return a function for one it did not. Their types need the platforms' headers, which only
+    // createPlatformSurface includes.
+    std::array<PFN_vkVoidFunction, surfaceSystems.size()> createPlatformSurface{};
     // Null unless the device enabled VK_KHR_swapchain.
     PFN_vkCreateSwapchainKHR createSwapchain{};
     PFN_vkDestroySwapchainKHR destroySwapchain{};
@@ -141,18 +170,13 @@ struct Driver {
 
 Driver &driver();
 
-// The instance extension that creates surfaces for the platform's windows, or null where the device presents none.
-#if defined(_WIN32)
-inline constexpr const char *platformSurfaceExtension = "VK_KHR_win32_surface";
-#elif defined(__APPLE__)
-inline constexpr const char *platformSurfaceExtension = "VK_EXT_metal_surface";
-#else
-inline constexpr const char *platformSurfaceExtension = nullptr;
-#endif
-
-// Creates a surface for the platform window `window` (an HWND on Windows, a CAMetalLayer on Apple platforms), with the
-// instance's platform surface extension.
-bool createPlatformSurface(VkInstance instance, void *window, VkSurfaceKHR &surface, std::string &error);
+// Creates a surface for the window `descriptor` names (an HWND on Windows, a CAMetalLayer on Apple platforms, an X11 or
+// Wayland window on Linux) with the extension of its window system. Returns VERNON_HAL_UNSUPPORTED for a window system
+// not among `enabled`, VERNON_HAL_INVALID_ARGUMENT for a missing handle and VERNON_HAL_INTERNAL_ERROR when the driver
+// fails, with `error` saying why.
+VernonHalStatus createPlatformSurface(VkInstance instance, const SurfaceSystemSet &enabled,
+                                      const VernonHalSurfaceDescriptor &descriptor, VkSurfaceKHR &surface,
+                                      std::string &error);
 
 } // namespace vernon::hal::vulkan
 

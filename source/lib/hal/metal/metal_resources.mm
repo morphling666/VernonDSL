@@ -708,6 +708,8 @@ public:
 
     Done<std::unique_ptr<VernonHalSurface>> createSurface(const VernonHalSurfaceDescriptor &descriptor) override {
         using Created = Done<std::unique_ptr<VernonHalSurface>>;
+        if (descriptor.window_system != VERNON_HAL_WINDOW_SYSTEM_DEFAULT)
+            return fail<std::unique_ptr<VernonHalSurface>>(VERNON_HAL_UNSUPPORTED, "Metal presents CAMetalLayers");
         id layer = (__bridge id)descriptor.native.metal_layer;
         if (!layer || ![layer isKindOfClass:[CAMetalLayer class]])
             return fail<std::unique_ptr<VernonHalSurface>>(VERNON_HAL_INVALID_ARGUMENT, "the layer is no CAMetalLayer");
