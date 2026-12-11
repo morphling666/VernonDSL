@@ -3,21 +3,21 @@ from typing import Annotated
 import vernon_dsl as vd
 
 
-@vd.struct(shared=True)
+@vd.struct
 class AggregateVertexPayload:
     object_id: vd.i32
     uv: vd.Vector[vd.f32, 2]
     weights: vd.Tensor[vd.f32, (2,)]
 
 
-@vd.struct(shared=True)
+@vd.struct
 class ComplexAggregateVertex:
     position: vd.Vector[vd.f32, 2]
     payload: AggregateVertexPayload
     basis: vd.Tensor[vd.f32, (2, 2)]
 
 
-@vd.struct(shared=True)
+@vd.struct
 class SmallAggregateVertex:
     position: vd.Vector[vd.f32, 2]
     scale: vd.f32

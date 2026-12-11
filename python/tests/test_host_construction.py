@@ -23,7 +23,7 @@ from vernon_dsl import f64, i32
 def log(message: str, value: i32) -> None: ...
 
 
-@vd.struct(shared=True)
+@vd.struct
 class Extent:
     width: i32
     height: i32
@@ -151,7 +151,7 @@ import vernon_dsl as vd
 from vernon_dsl import i32
 
 
-@vd.struct(shared=True)
+@vd.struct
 class Extent:
     width: i32
     height: i32

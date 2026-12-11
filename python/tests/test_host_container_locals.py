@@ -149,8 +149,7 @@ def _compile_error(tmp_path: Path, body: str) -> str:
             """
             @vd.host(effects="pure")
             def run() -> i32:
-                values: list[i32] = [1, 2]
-                return 0
+                return i32(len([1, 2]))
             """,
             "a list is not passed as a value",
         ),
@@ -176,15 +175,14 @@ def _compile_error(tmp_path: Path, body: str) -> str:
         (
             """
             @vd.host(effects="pure")
-            def run() -> list[i32]:
-                values: list[i32] = []
+            def run(values: list[i32]) -> list[i32]:
                 return values
             """,
-            "lives in a class field or a local, which owns its memory; it is not passed",
+            "cannot return borrowed list 'values' directly",
         ),
         (
             """
-            @vd.host(effects="pure")
+            @vd.func(shared=True)
             def total(values: list[i32]) -> i32:
                 return 0
             """,

@@ -56,6 +56,7 @@ dlpack-tests = [
 [project.scripts]
 vernon-compile-python = "vernon_dsl.cli:main"
 vernon-cook-program = "vernon_dsl.program_asset_cli:main"
+vernon-host-check = "vernon_dsl.hostlang.__main__:check_main"
 
 [tool.uv]
 package = false
@@ -98,6 +99,24 @@ extend-exclude = ["llvm-project"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B"]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = [
+    "vernon_dsl.f16",
+    "vernon_dsl.f32",
+    "vernon_dsl.f64",
+    "vernon_dsl.i32",
+    "vernon_dsl.u32",
+    "vernon_dsl.i64",
+    "vernon_dsl.u64",
+    "vernon_dsl.types.f16",
+    "vernon_dsl.types.f32",
+    "vernon_dsl.types.f64",
+    "vernon_dsl.types.i32",
+    "vernon_dsl.types.u32",
+    "vernon_dsl.types.i64",
+    "vernon_dsl.types.u64",
+]
 
 [tool.ruff.lint.per-file-ignores]
 "examples/blinn_phong.py" = ["F403", "F405"]

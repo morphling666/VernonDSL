@@ -210,7 +210,7 @@ def _compile_error(tmp_path: Path, body: str) -> str:
             from vernon_dsl import f32, i32
 
 
-            @vd.struct(shared=True)
+            @vd.struct
             class Point:
                 x: f32
 
@@ -237,15 +237,15 @@ def _compile_error(tmp_path: Path, body: str) -> str:
     [
         (
             """
-            @vd.struct(shared=True)
+            @vd.struct
             class Named:
                 name: str
             """,
-            "only class instances own memory",
+            "only mutable @vd.host class instances own memory",
         ),
         (
             """
-            @vd.host
+            @vd.func(shared=True)
             def run(values: list[f32]) -> i32:
                 return 0
             """,
@@ -281,18 +281,7 @@ def _compile_error(tmp_path: Path, body: str) -> str:
             class Bag:
                 nested: list[list[f32]]
             """,
-            "list elements are Host Values or Host class instances; list[f32] is neither",
-        ),
-        (
-            """
-            @vd.host
-            class Bag:
-                name: str
-
-                def check(self) -> bool:
-                    return self.name < "b"
-            """,
-            "compare only with == and !=",
+            "list elements are Host Values, str, or Host class instances; list[f32] is none",
         ),
         (
             """
@@ -300,10 +289,10 @@ def _compile_error(tmp_path: Path, body: str) -> str:
             class Bag:
                 values: list[f32]
 
-                def fill(self) -> None:
-                    self.values = [1.0]
+                def fill(self) -> i32:
+                    return i32(len([1.0]))
             """,
-            "[] declares a list local (x: list[T] = []) or empties a list field or local",
+            "a list is not passed as a value",
         ),
         (
             """
@@ -343,7 +332,6 @@ def _compile_error(tmp_path: Path, body: str) -> str:
         "list-copied-into-local",
         "class-elements",
         "nested-lists",
-        "str-ordering",
         "list-literal",
         "unknown-method",
         "wrong-element",

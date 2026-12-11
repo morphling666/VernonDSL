@@ -38,7 +38,7 @@ def next_index(index: vd.i32, size: vd.i32):
     return result
 
 
-@vd.struct(shared=True)
+@vd.struct
 class SmokeFluidParameters:
     width: vd.i32
     height: vd.i32

@@ -117,6 +117,12 @@ class ConcreteType:
             return f"list[{element_spelling(self.arguments[0])}]"
         if self.kind == "dict":
             return f"dict[{element_spelling(self.arguments[0])}, {element_spelling(self.arguments[1])}]"
+        if self.kind == "optional":
+            return f"Optional[{element_spelling(self.arguments[0])}]"
+        if self.kind == "none":
+            return "None"
+        if self.kind == "host_error":
+            return "HostError"
         if self.kind == "index":
             return "index"
         if self.kind == "void":

@@ -57,7 +57,9 @@ typedef enum VhKind {
      * extent, 0 for a dyn one. */
     VH_KIND_STORAGE = 16,
     /* An IntEnum, an int32_t; `element` is the i32 type and `enumerators` lists its members. */
-    VH_KIND_ENUM = 17
+    VH_KIND_ENUM = 17,
+    /* `Optional[element]`: a nullable handle (uint64_t, 0 = None) or `{bool has_value; element value;}`. */
+    VH_KIND_OPTIONAL = 18
 } VhKind;
 
 /* The memory of a `list[T]` or `str` class field: `capacity` elements at the address `data`, the first `size` of
@@ -378,7 +380,7 @@ static inline const char *vh_find_meta(const VhMeta *meta, uint32_t count, const
 /* Zeroes the container records of a `type` value whose memory moved elsewhere, so its owner's fini skips them. */
 static inline void vh_forget(const VhType *type, void *value) {
     if (type->kind == VH_KIND_LIST || type->kind == VH_KIND_STR || type->kind == VH_KIND_DICT ||
-        type->kind == VH_KIND_STORAGE) {
+        type->kind == VH_KIND_STORAGE || (type->kind == VH_KIND_OPTIONAL && type->fini != NULL)) {
         memset(value, 0, (size_t)type->size);
     } else if (type->kind == VH_KIND_CLASS && type->fini != NULL) {
         for (uint32_t index = 0; index < type->field_count; ++index) {

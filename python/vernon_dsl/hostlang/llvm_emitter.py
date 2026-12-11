@@ -54,7 +54,7 @@ from .layout import (
     tensor_count,
     transfer_record,
 )
-from .model import ExternAbi, HostExtern, HostFunctionInfo, HostProgram, HostStatus, reached_nodes
+from .model import ExternAbi, HostConstTable, HostExtern, HostFunctionInfo, HostProgram, HostStatus, reached_nodes
 from .values import element_of, key_of, literal_value
 
 _BINARY = {
@@ -81,6 +81,16 @@ _LLVM_SCALARS = {"bool": "i1", "i32": "i32", "u32": "i32", "i64": "i64", "u64": 
 _BITS = {"i32": 32, "u32": 32, "i64": 64, "u64": 64}
 # Locals holding a record the function owns, zeroed at entry and released by every exit.
 _OWNED_LOCAL_KINDS = frozenset({"str", "storage", "list", "dict"})
+
+
+def _is_niche_opt(value_type: ConcreteType) -> bool:
+    return value_type.kind == "optional" and element_of(value_type).kind == "handle"
+
+
+def _is_owned_opt(value_type: ConcreteType) -> bool:
+    return value_type.kind == "optional" and element_of(value_type).kind == "str"
+
+
 _UNARY_INTRINSICS = {
     "sqrt": "sqrt",
     "floor": "floor",
@@ -195,8 +205,13 @@ class ModuleEmitter:
             return "i8" if value_type.name == "bool" else _LLVM_SCALARS[value_type.name]
         if kind == "handle":
             return "i64"
-        if kind == "enum":
+        if kind in {"enum", "host_error"}:
             return "i32"
+        if kind == "optional":
+            inner = element_of(value_type)
+            if inner.kind == "handle":
+                return "i64"
+            return f"{{ i8, {self.memory_type(inner)} }}"
         if kind == "tensor":
             return f"[{tensor_count(value_type)} x {self.memory_type(element_of(value_type))}]"
         if kind == "struct":
@@ -216,6 +231,8 @@ class ModuleEmitter:
     def owns_memory(self, value_type: ConcreteType) -> bool:
         if value_type.kind in OWNED_KINDS:
             return True
+        if value_type.kind == "optional":
+            return self.owns_memory(element_of(value_type))
         return value_type.kind == "struct" and any(self.owns_memory(field) for _, field in self.fields(value_type.name))
 
     def element_layout(self, value_type: ConcreteType) -> tuple[int, int]:
@@ -248,9 +265,15 @@ class ModuleEmitter:
         return f"@{name}"
 
     def storage_element_size(self, value_type: ConcreteType) -> int:
-        """The size of a storage's element, which is also its alignment."""
+        """The size of a storage's element."""
 
         return layout(element_of(value_type), self.fields).size
+
+    def storage_element_layout(self, value_type: ConcreteType) -> tuple[int, int]:
+        """The (size, alignment) of a storage's element."""
+
+        elem = layout(element_of(value_type), self.fields)
+        return elem.size, elem.alignment
 
     def dict_runtime(self, function: str) -> str:
         """VernonRuntime's `vernonRuntimeHostDict<function>`, declared on first use."""
@@ -313,6 +336,113 @@ class ModuleEmitter:
                 "  br label %loop\n"
                 "exit:\n"
                 "  ret i64 %count\n"
+                "}\n"
+            )
+        return name
+
+    def str_cmp_function(self) -> str:
+        """`vh.str_cmp(ptr, i64, ptr, i64) -> i32`: -1, 0, or +1 in UTF-8 byte (= Unicode codepoint) order."""
+
+        name = '@"vh.str_cmp"'
+        if name not in self.function_text:
+            self.function_text[name] = (
+                f"define internal i32 {name}(ptr %a, i64 %an, ptr %b, i64 %bn) {{\n"
+                "entry:\n"
+                "  %a_lt_b = icmp ult i64 %an, %bn\n"
+                "  %min_n = select i1 %a_lt_b, i64 %an, i64 %bn\n"
+                "  br label %loop\n"
+                "loop:\n"
+                "  %i = phi i64 [ 0, %entry ], [ %next, %cont ]\n"
+                "  %done = icmp eq i64 %i, %min_n\n"
+                "  br i1 %done, label %len_cmp, label %body\n"
+                "body:\n"
+                "  %pa = getelementptr i8, ptr %a, i64 %i\n"
+                "  %pb = getelementptr i8, ptr %b, i64 %i\n"
+                "  %ca = load i8, ptr %pa\n"
+                "  %cb = load i8, ptr %pb\n"
+                "  %eq = icmp eq i8 %ca, %cb\n"
+                "  br i1 %eq, label %cont, label %diff\n"
+                "cont:\n"
+                "  %next = add i64 %i, 1\n"
+                "  br label %loop\n"
+                "diff:\n"
+                "  %lt = icmp ult i8 %ca, %cb\n"
+                "  %r = select i1 %lt, i32 -1, i32 1\n"
+                "  ret i32 %r\n"
+                "len_cmp:\n"
+                "  %eq_len = icmp eq i64 %an, %bn\n"
+                "  br i1 %eq_len, label %same, label %len_diff\n"
+                "same:\n"
+                "  ret i32 0\n"
+                "len_diff:\n"
+                "  %r2 = select i1 %a_lt_b, i32 -1, i32 1\n"
+                "  ret i32 %r2\n"
+                "}\n"
+            )
+        return name
+
+    def str_cp_offset_function(self) -> str:
+        """`vh.str_cp_off(ptr, i64, i64) -> i64`: byte offset of the k-th UTF-8 code point (clamped to byte len)."""
+
+        name = '@"vh.str_cp_off"'
+        if name not in self.function_text:
+            self.function_text[name] = (
+                f"define internal i64 {name}(ptr %data, i64 %size, i64 %target) {{\n"
+                "entry:\n"
+                "  %zero_or_neg = icmp sle i64 %target, 0\n"
+                "  br i1 %zero_or_neg, label %ret0, label %loop\n"
+                "ret0:\n"
+                "  ret i64 0\n"
+                "loop:\n"
+                "  %i = phi i64 [ 0, %entry ], [ %next, %step ]\n"
+                "  %cp = phi i64 [ 0, %entry ], [ %cp_next, %step ]\n"
+                "  %done = icmp uge i64 %i, %size\n"
+                "  br i1 %done, label %ret_end, label %check\n"
+                "check:\n"
+                "  %p = getelementptr i8, ptr %data, i64 %i\n"
+                "  %b = load i8, ptr %p\n"
+                "  %top = and i8 %b, -64\n"
+                "  %is_start = icmp ne i8 %top, -128\n"
+                "  %hit = and i1 %is_start, true\n"
+                "  %reached = icmp eq i64 %cp, %target\n"
+                "  %found = and i1 %hit, %reached\n"
+                "  br i1 %found, label %ret_i, label %step\n"
+                "step:\n"
+                "  %inc = zext i1 %is_start to i64\n"
+                "  %cp_next = add i64 %cp, %inc\n"
+                "  %next = add i64 %i, 1\n"
+                "  br label %loop\n"
+                "ret_i:\n"
+                "  ret i64 %i\n"
+                "ret_end:\n"
+                "  ret i64 %size\n"
+                "}\n"
+            )
+        return name
+
+    def str_slice_bytes_function(self) -> str:
+        """`vh.str_slice_cp(ptr, i64, i64, i64, ptr, ptr) -> i32`: copies codepoint slice [a, b) into out."""
+
+        name = '@"vh.str_slice_cp"'
+        if name not in self.function_text:
+            off_fn = self.str_cp_offset_function()
+            append_fn = self.str_runtime("")
+            self.function_text[name] = (
+                f"define internal i32 {name}(ptr %s, i64 %sn, i64 %a, i64 %b, ptr %out, ptr %alloc) {{\n"
+                "entry:\n"
+                "  %sz_p = getelementptr %vh.list, ptr %out, i32 0, i32 1\n"
+                "  store i64 0, ptr %sz_p\n"
+                "  %empty = icmp sge i64 %a, %b\n"
+                "  br i1 %empty, label %done, label %copy\n"
+                "copy:\n"
+                f"  %boff = call i64 {off_fn}(ptr %s, i64 %sn, i64 %a)\n"
+                f"  %eoff = call i64 {off_fn}(ptr %s, i64 %sn, i64 %b)\n"
+                "  %blen = sub i64 %eoff, %boff\n"
+                "  %src = getelementptr i8, ptr %s, i64 %boff\n"
+                f"  %st = call i32 {append_fn}(ptr %out, ptr %src, i64 %blen, ptr null, ptr %alloc)\n"
+                "  ret i32 %st\n"
+                "done:\n"
+                "  ret i32 0\n"
                 "}\n"
             )
         return name
@@ -387,6 +517,554 @@ class ModuleEmitter:
             )
         return name
 
+    def str_startswith_function(self) -> str:
+        name = '@"vh.str_startswith"'
+        if name not in self.function_text:
+            self.function_text[name] = (
+                f"define internal i1 {name}(ptr %s, i64 %sn, ptr %p, i64 %pn) {{\n"
+                "entry:\n"
+                "  %ok = icmp uge i64 %sn, %pn\n"
+                "  br i1 %ok, label %loop, label %no\n"
+                "loop:\n"
+                "  %i = phi i64 [ 0, %entry ], [ %next, %body ]\n"
+                "  %done = icmp eq i64 %i, %pn\n"
+                "  br i1 %done, label %yes, label %body\n"
+                "body:\n"
+                "  %ps = getelementptr i8, ptr %s, i64 %i\n"
+                "  %pp = getelementptr i8, ptr %p, i64 %i\n"
+                "  %cs = load i8, ptr %ps\n"
+                "  %cp = load i8, ptr %pp\n"
+                "  %next = add i64 %i, 1\n"
+                "  %eq = icmp eq i8 %cs, %cp\n"
+                "  br i1 %eq, label %loop, label %no\n"
+                "yes:\n"
+                "  ret i1 true\n"
+                "no:\n"
+                "  ret i1 false\n"
+                "}\n"
+            )
+        return name
+
+    def str_endswith_function(self) -> str:
+        name = '@"vh.str_endswith"'
+        if name not in self.function_text:
+            self.function_text[name] = (
+                f"define internal i1 {name}(ptr %s, i64 %sn, ptr %p, i64 %pn) {{\n"
+                "entry:\n"
+                "  %ok = icmp uge i64 %sn, %pn\n"
+                "  br i1 %ok, label %prep, label %no\n"
+                "prep:\n"
+                "  %off = sub i64 %sn, %pn\n"
+                "  br label %loop\n"
+                "loop:\n"
+                "  %i = phi i64 [ 0, %prep ], [ %next, %body ]\n"
+                "  %done = icmp eq i64 %i, %pn\n"
+                "  br i1 %done, label %yes, label %body\n"
+                "body:\n"
+                "  %si = add i64 %off, %i\n"
+                "  %ps = getelementptr i8, ptr %s, i64 %si\n"
+                "  %pp = getelementptr i8, ptr %p, i64 %i\n"
+                "  %cs = load i8, ptr %ps\n"
+                "  %cp = load i8, ptr %pp\n"
+                "  %next = add i64 %i, 1\n"
+                "  %eq = icmp eq i8 %cs, %cp\n"
+                "  br i1 %eq, label %loop, label %no\n"
+                "yes:\n"
+                "  ret i1 true\n"
+                "no:\n"
+                "  ret i1 false\n"
+                "}\n"
+            )
+        return name
+
+    def str_find_function(self) -> str:
+        """`vh.str_find(ptr s, i64 sn, ptr sub, i64 subn) -> i32`: UTF-8 codepoint index of first match, or -1."""
+        name = '@"vh.str_find"'
+        if name not in self.function_text:
+            self.function_text[name] = (
+                f"define internal i32 {name}(ptr %s, i64 %sn, ptr %sub, i64 %subn) {{\n"
+                "entry:\n"
+                "  %empty = icmp eq i64 %subn, 0\n"
+                "  br i1 %empty, label %ret0, label %checklen\n"
+                "ret0:\n"
+                "  ret i32 0\n"
+                "checklen:\n"
+                "  %fits = icmp uge i64 %sn, %subn\n"
+                "  br i1 %fits, label %prep, label %notfound\n"
+                "prep:\n"
+                "  %limit = sub i64 %sn, %subn\n"
+                "  br label %outer\n"
+                "outer:\n"
+                "  %pos = phi i64 [ 0, %prep ], [ %pos_next, %advance ]\n"
+                "  %cp = phi i64 [ 0, %prep ], [ %cp_next, %advance ]\n"
+                "  %inb = icmp ule i64 %pos, %limit\n"
+                "  br i1 %inb, label %inner, label %notfound\n"
+                "inner:\n"
+                "  %j = phi i64 [ 0, %outer ], [ %j_next, %inner_body ]\n"
+                "  %jdone = icmp eq i64 %j, %subn\n"
+                "  br i1 %jdone, label %found, label %inner_body\n"
+                "inner_body:\n"
+                "  %si = add i64 %pos, %j\n"
+                "  %ps = getelementptr i8, ptr %s, i64 %si\n"
+                "  %pp = getelementptr i8, ptr %sub, i64 %j\n"
+                "  %cs = load i8, ptr %ps\n"
+                "  %csub = load i8, ptr %pp\n"
+                "  %j_next = add i64 %j, 1\n"
+                "  %jeq = icmp eq i8 %cs, %csub\n"
+                "  br i1 %jeq, label %inner, label %advance\n"
+                "advance:\n"
+                "  %pcur = getelementptr i8, ptr %s, i64 %pos\n"
+                "  %bcur = load i8, ptr %pcur\n"
+                "  %masked = and i8 %bcur, -64\n"
+                "  %is_lead = icmp ne i8 %masked, -128\n"
+                "  %inc = zext i1 %is_lead to i64\n"
+                "  %cp_next = add i64 %cp, %inc\n"
+                "  %pos_next = add i64 %pos, 1\n"
+                "  br label %outer\n"
+                "found:\n"
+                "  %res = trunc i64 %cp to i32\n"
+                "  ret i32 %res\n"
+                "notfound:\n"
+                "  ret i32 -1\n"
+                "}\n"
+            )
+        return name
+
+    def str_strip_function(self) -> str:
+        """`vh.str_strip(ptr s, i64 sn, ptr out, ptr alloc) -> i32`: copies ASCII-trimmed slice into `out`."""
+        name = '@"vh.str_strip"'
+        if name not in self.function_text:
+            reserve = self.container_runtime("reserve")
+            self.declare("llvm.memcpy.p0.p0.i64", "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)")
+            self.function_text[name] = (
+                f"define internal i32 {name}(ptr %s, i64 %sn, ptr %out, ptr %alloc) {{\n"
+                "entry:\n"
+                "  br label %lscan\n"
+                "lscan:\n"
+                "  %lo = phi i64 [ 0, %entry ], [ %lo_next, %lstep ]\n"
+                "  %ldone = icmp eq i64 %lo, %sn\n"
+                "  br i1 %ldone, label %empty, label %lcheck\n"
+                "lcheck:\n"
+                "  %lp = getelementptr i8, ptr %s, i64 %lo\n"
+                "  %lc = load i8, ptr %lp\n"
+                "  %lw1 = icmp eq i8 %lc, 32\n"
+                "  %lw2 = icmp uge i8 %lc, 9\n"
+                "  %lw3 = icmp ule i8 %lc, 13\n"
+                "  %lw23 = and i1 %lw2, %lw3\n"
+                "  %lws = or i1 %lw1, %lw23\n"
+                "  br i1 %lws, label %lstep, label %rscan\n"
+                "lstep:\n"
+                "  %lo_next = add i64 %lo, 1\n"
+                "  br label %lscan\n"
+                "rscan:\n"
+                "  %hi = phi i64 [ %sn, %lcheck ], [ %hi_prev, %rstep ]\n"
+                "  %rdone = icmp ule i64 %hi, %lo\n"
+                "  br i1 %rdone, label %empty, label %rcheck\n"
+                "rcheck:\n"
+                "  %hi_m1 = sub i64 %hi, 1\n"
+                "  %rp = getelementptr i8, ptr %s, i64 %hi_m1\n"
+                "  %rc = load i8, ptr %rp\n"
+                "  %rw1 = icmp eq i8 %rc, 32\n"
+                "  %rw2 = icmp uge i8 %rc, 9\n"
+                "  %rw3 = icmp ule i8 %rc, 13\n"
+                "  %rw23 = and i1 %rw2, %rw3\n"
+                "  %rws = or i1 %rw1, %rw23\n"
+                "  br i1 %rws, label %rstep, label %copy\n"
+                "rstep:\n"
+                "  %hi_prev = sub i64 %hi, 1\n"
+                "  br label %rscan\n"
+                "empty:\n"
+                "  %esz = getelementptr %vh.list, ptr %out, i32 0, i32 1\n"
+                "  store i64 0, ptr %esz\n"
+                "  ret i32 0\n"
+                "copy:\n"
+                "  %len = sub i64 %hi, %lo\n"
+                f"  %st = call i32 {reserve}(ptr %out, i64 %len, i64 1, i64 1, ptr %alloc)\n"
+                "  %ok = icmp eq i32 %st, 0\n"
+                "  br i1 %ok, label %docopy, label %fail\n"
+                "docopy:\n"
+                "  %dst_i = load i64, ptr %out\n"
+                "  %dst = inttoptr i64 %dst_i to ptr\n"
+                "  %src = getelementptr i8, ptr %s, i64 %lo\n"
+                "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 %len, i1 false)\n"
+                "  %osz = getelementptr %vh.list, ptr %out, i32 0, i32 1\n"
+                "  store i64 %len, ptr %osz\n"
+                "  ret i32 0\n"
+                "fail:\n"
+                "  ret i32 %st\n"
+                "}\n"
+            )
+        return name
+
+    def str_case_function(self) -> str:
+        """`vh.str_case(ptr s, i64 sn, i1 upper, ptr out, ptr alloc) -> i32`: ASCII lower/upper copy into `out`."""
+        name = '@"vh.str_case"'
+        if name not in self.function_text:
+            reserve = self.container_runtime("reserve")
+            self.function_text[name] = (
+                f"define internal i32 {name}(ptr %s, i64 %sn, i1 %upper, ptr %out, ptr %alloc) {{\n"
+                "entry:\n"
+                "  %empty = icmp eq i64 %sn, 0\n"
+                "  br i1 %empty, label %ret_empty, label %alloc_blk\n"
+                "ret_empty:\n"
+                "  %esz = getelementptr %vh.list, ptr %out, i32 0, i32 1\n"
+                "  store i64 0, ptr %esz\n"
+                "  ret i32 0\n"
+                "alloc_blk:\n"
+                f"  %st = call i32 {reserve}(ptr %out, i64 %sn, i64 1, i64 1, ptr %alloc)\n"
+                "  %ok = icmp eq i32 %st, 0\n"
+                "  br i1 %ok, label %prep, label %fail\n"
+                "prep:\n"
+                "  %dst_i = load i64, ptr %out\n"
+                "  %dst = inttoptr i64 %dst_i to ptr\n"
+                "  %lo_bound = select i1 %upper, i8 97, i8 65\n"
+                "  %hi_bound = select i1 %upper, i8 122, i8 90\n"
+                "  %delta = select i1 %upper, i8 -32, i8 32\n"
+                "  br label %loop\n"
+                "loop:\n"
+                "  %i = phi i64 [ 0, %prep ], [ %next, %body ]\n"
+                "  %done = icmp eq i64 %i, %sn\n"
+                "  br i1 %done, label %finish, label %body\n"
+                "body:\n"
+                "  %sp = getelementptr i8, ptr %s, i64 %i\n"
+                "  %dp = getelementptr i8, ptr %dst, i64 %i\n"
+                "  %c = load i8, ptr %sp\n"
+                "  %ge = icmp uge i8 %c, %lo_bound\n"
+                "  %le = icmp ule i8 %c, %hi_bound\n"
+                "  %in_rng = and i1 %ge, %le\n"
+                "  %folded = add i8 %c, %delta\n"
+                "  %outc = select i1 %in_rng, i8 %folded, i8 %c\n"
+                "  store i8 %outc, ptr %dp\n"
+                "  %next = add i64 %i, 1\n"
+                "  br label %loop\n"
+                "finish:\n"
+                "  %osz = getelementptr %vh.list, ptr %out, i32 0, i32 1\n"
+                "  store i64 %sn, ptr %osz\n"
+                "  ret i32 0\n"
+                "fail:\n"
+                "  ret i32 %st\n"
+                "}\n"
+            )
+        return name
+
+    def str_replace_function(self) -> str:
+        """`vh.str_replace(ptr s, i64 sn, ptr old, i64 on, ptr nw, i64 nn, ptr out, ptr alloc) -> i32`."""
+        name = '@"vh.str_replace"'
+        if name not in self.function_text:
+            reserve = self.container_runtime("reserve")
+            self.declare("llvm.memcpy.p0.p0.i64", "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)")
+            self.function_text[name] = (
+                f"define internal i32 {name}(ptr %s, i64 %sn, ptr %old, i64 %on, ptr %nw, i64 %nn, ptr %out, ptr %alloc) {{\n"
+                "entry:\n"
+                "  %osz_ptr = getelementptr %vh.list, ptr %out, i32 0, i32 1\n"
+                "  store i64 0, ptr %osz_ptr\n"
+                "  %old_empty = icmp eq i64 %on, 0\n"
+                "  br i1 %old_empty, label %empty_old, label %scan\n"
+                # When old == "", insert nw before every UTF-8 codepoint and once at end (matching Python).
+                "empty_old:\n"
+                "  br label %eo_loop\n"
+                "eo_loop:\n"
+                "  %eoi = phi i64 [ 0, %empty_old ], [ %eoi_next, %eo_wr_b ]\n"
+                "  %eo_done = icmp eq i64 %eoi, %sn\n"
+                "  br i1 %eo_done, label %eo_tail, label %eo_check\n"
+                "eo_check:\n"
+                "  %eop = getelementptr i8, ptr %s, i64 %eoi\n"
+                "  %eob = load i8, ptr %eop\n"
+                "  %eom = and i8 %eob, -64\n"
+                "  %eo_lead = icmp ne i8 %eom, -128\n"
+                "  br i1 %eo_lead, label %eo_ins, label %eo_emit_byte\n"
+                "eo_ins:\n"
+                "  %eo_cur = load i64, ptr %osz_ptr\n"
+                "  %eo_need = add i64 %eo_cur, %nn\n"
+                f"  %eo_st1 = call i32 {reserve}(ptr %out, i64 %eo_need, i64 1, i64 1, ptr %alloc)\n"
+                "  %eo_ok1 = icmp eq i32 %eo_st1, 0\n"
+                "  br i1 %eo_ok1, label %eo_cp_nw, label %eo_fail1\n"
+                "eo_fail1:\n"
+                "  ret i32 %eo_st1\n"
+                "eo_cp_nw:\n"
+                "  %eo_d1 = load i64, ptr %out\n"
+                "  %eo_dp1 = inttoptr i64 %eo_d1 to ptr\n"
+                "  %eo_dst1 = getelementptr i8, ptr %eo_dp1, i64 %eo_cur\n"
+                "  call void @llvm.memcpy.p0.p0.i64(ptr %eo_dst1, ptr %nw, i64 %nn, i1 false)\n"
+                "  store i64 %eo_need, ptr %osz_ptr\n"
+                "  br label %eo_emit_byte\n"
+                "eo_emit_byte:\n"
+                "  %eo_cur2 = load i64, ptr %osz_ptr\n"
+                "  %eo_need2 = add i64 %eo_cur2, 1\n"
+                f"  %eo_st2 = call i32 {reserve}(ptr %out, i64 %eo_need2, i64 1, i64 1, ptr %alloc)\n"
+                "  %eo_ok2 = icmp eq i32 %eo_st2, 0\n"
+                "  br i1 %eo_ok2, label %eo_wr_b, label %eo_fail2\n"
+                "eo_fail2:\n"
+                "  ret i32 %eo_st2\n"
+                "eo_wr_b:\n"
+                "  %eo_d2 = load i64, ptr %out\n"
+                "  %eo_dp2 = inttoptr i64 %eo_d2 to ptr\n"
+                "  %eo_dst2 = getelementptr i8, ptr %eo_dp2, i64 %eo_cur2\n"
+                "  store i8 %eob, ptr %eo_dst2\n"
+                "  store i64 %eo_need2, ptr %osz_ptr\n"
+                "  %eoi_next = add i64 %eoi, 1\n"
+                "  br label %eo_loop\n"
+                "eo_tail:\n"
+                "  %eo_tcur = load i64, ptr %osz_ptr\n"
+                "  %eo_tneed = add i64 %eo_tcur, %nn\n"
+                f"  %eo_tst = call i32 {reserve}(ptr %out, i64 %eo_tneed, i64 1, i64 1, ptr %alloc)\n"
+                "  %eo_tok = icmp eq i32 %eo_tst, 0\n"
+                "  br i1 %eo_tok, label %eo_tcp, label %eo_tfail\n"
+                "eo_tfail:\n"
+                "  ret i32 %eo_tst\n"
+                "eo_tcp:\n"
+                "  %eo_td = load i64, ptr %out\n"
+                "  %eo_tdp = inttoptr i64 %eo_td to ptr\n"
+                "  %eo_tdst = getelementptr i8, ptr %eo_tdp, i64 %eo_tcur\n"
+                "  call void @llvm.memcpy.p0.p0.i64(ptr %eo_tdst, ptr %nw, i64 %nn, i1 false)\n"
+                "  store i64 %eo_tneed, ptr %osz_ptr\n"
+                "  ret i32 0\n"
+                # Standard non-empty old substring replace loop.
+                "scan:\n"
+                "  %pos = phi i64 [ 0, %entry ], [ %pos_match, %cp_new ], [ %pos_one, %cp_one ]\n"
+                "  %done = icmp uge i64 %pos, %sn\n"
+                "  br i1 %done, label %ret_ok, label %check_rem\n"
+                "check_rem:\n"
+                "  %rem = sub i64 %sn, %pos\n"
+                "  %enough = icmp uge i64 %rem, %on\n"
+                "  br i1 %enough, label %cmp_loop, label %emit_one\n"
+                "cmp_loop:\n"
+                "  %j = phi i64 [ 0, %check_rem ], [ %j_next, %cmp_body ]\n"
+                "  %jdone = icmp eq i64 %j, %on\n"
+                "  br i1 %jdone, label %emit_new, label %cmp_body\n"
+                "cmp_body:\n"
+                "  %si = add i64 %pos, %j\n"
+                "  %ps = getelementptr i8, ptr %s, i64 %si\n"
+                "  %po = getelementptr i8, ptr %old, i64 %j\n"
+                "  %cs = load i8, ptr %ps\n"
+                "  %co = load i8, ptr %po\n"
+                "  %j_next = add i64 %j, 1\n"
+                "  %jeq = icmp eq i8 %cs, %co\n"
+                "  br i1 %jeq, label %cmp_loop, label %emit_one\n"
+                "emit_new:\n"
+                "  %cur_n = load i64, ptr %osz_ptr\n"
+                "  %need_n = add i64 %cur_n, %nn\n"
+                f"  %st_n = call i32 {reserve}(ptr %out, i64 %need_n, i64 1, i64 1, ptr %alloc)\n"
+                "  %ok_n = icmp eq i32 %st_n, 0\n"
+                "  br i1 %ok_n, label %cp_new, label %fail_n\n"
+                "fail_n:\n"
+                "  ret i32 %st_n\n"
+                "cp_new:\n"
+                "  %d_n = load i64, ptr %out\n"
+                "  %dp_n = inttoptr i64 %d_n to ptr\n"
+                "  %dst_n = getelementptr i8, ptr %dp_n, i64 %cur_n\n"
+                "  call void @llvm.memcpy.p0.p0.i64(ptr %dst_n, ptr %nw, i64 %nn, i1 false)\n"
+                "  store i64 %need_n, ptr %osz_ptr\n"
+                "  %pos_match = add i64 %pos, %on\n"
+                "  br label %scan\n"
+                "emit_one:\n"
+                "  %cur_1 = load i64, ptr %osz_ptr\n"
+                "  %need_1 = add i64 %cur_1, 1\n"
+                f"  %st_1 = call i32 {reserve}(ptr %out, i64 %need_1, i64 1, i64 1, ptr %alloc)\n"
+                "  %ok_1 = icmp eq i32 %st_1, 0\n"
+                "  br i1 %ok_1, label %cp_one, label %fail_1\n"
+                "fail_1:\n"
+                "  ret i32 %st_1\n"
+                "cp_one:\n"
+                "  %d_1 = load i64, ptr %out\n"
+                "  %dp_1 = inttoptr i64 %d_1 to ptr\n"
+                "  %dst_1 = getelementptr i8, ptr %dp_1, i64 %cur_1\n"
+                "  %sp_1 = getelementptr i8, ptr %s, i64 %pos\n"
+                "  %b_1 = load i8, ptr %sp_1\n"
+                "  store i8 %b_1, ptr %dst_1\n"
+                "  store i64 %need_1, ptr %osz_ptr\n"
+                "  %pos_one = add i64 %pos, 1\n"
+                "  br label %scan\n"
+                "ret_ok:\n"
+                "  ret i32 0\n"
+                "}\n"
+            )
+        return name
+
+    def str_split_function(self) -> str:
+        """`vh.str_split(ptr s, i64 sn, ptr sep, i64 sepn, ptr out, ptr alloc) -> i32`."""
+        name = '@"vh.str_split"'
+        if name not in self.function_text:
+            reserve = self.container_runtime("reserve")
+            self.declare("llvm.memcpy.p0.p0.i64", "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)")
+            list_str = ConcreteType("list", "list", (ConcreteType("str", "str"),))
+            elem_size, elem_align = self.element_layout(list_str)
+            self.function_text[name] = (
+                f"define internal i32 {name}(ptr %s, i64 %sn, ptr %sep, i64 %sepn, ptr %out, ptr %alloc) {{\n"
+                "entry:\n"
+                "  %empty_sep = icmp eq i64 %sepn, 0\n"
+                "  br i1 %empty_sep, label %bad_sep, label %init\n"
+                "bad_sep:\n"
+                f"  ret i32 {int(HostStatus.INVALID_VALUE)}\n"
+                "init:\n"
+                "  %osz_ptr = getelementptr %vh.list, ptr %out, i32 0, i32 1\n"
+                "  store i64 0, ptr %osz_ptr\n"
+                "  br label %scan\n"
+                "scan:\n"
+                "  %seg = phi i64 [ 0, %init ], [ %next_seg, %after_match ], [ %seg, %step_one ]\n"
+                "  %pos = phi i64 [ 0, %init ], [ %next_seg, %after_match ], [ %pos_next, %step_one ]\n"
+                "  %rem = sub i64 %sn, %pos\n"
+                "  %can_match = icmp uge i64 %rem, %sepn\n"
+                "  br i1 %can_match, label %cmp_loop, label %emit_tail\n"
+                "cmp_loop:\n"
+                "  %j = phi i64 [ 0, %scan ], [ %j_next, %cmp_body ]\n"
+                "  %jdone = icmp eq i64 %j, %sepn\n"
+                "  br i1 %jdone, label %emit_seg, label %cmp_body\n"
+                "cmp_body:\n"
+                "  %si = add i64 %pos, %j\n"
+                "  %ps = getelementptr i8, ptr %s, i64 %si\n"
+                "  %pp = getelementptr i8, ptr %sep, i64 %j\n"
+                "  %cs = load i8, ptr %ps\n"
+                "  %cp = load i8, ptr %pp\n"
+                "  %j_next = add i64 %j, 1\n"
+                "  %jeq = icmp eq i8 %cs, %cp\n"
+                "  br i1 %jeq, label %cmp_loop, label %step_one\n"
+                "step_one:\n"
+                "  %pos_next = add i64 %pos, 1\n"
+                "  br label %scan\n"
+                "emit_seg:\n"
+                "  %cur_n = load i64, ptr %osz_ptr\n"
+                "  %grown_n = add i64 %cur_n, 1\n"
+                f"  %st1 = call i32 {reserve}(ptr %out, i64 %grown_n, i64 {elem_size}, i64 {elem_align}, ptr %alloc)\n"
+                "  %ok1 = icmp eq i32 %st1, 0\n"
+                "  br i1 %ok1, label %seg_slot, label %fail1\n"
+                "fail1:\n"
+                "  ret i32 %st1\n"
+                "seg_slot:\n"
+                "  %od1 = load i64, ptr %out\n"
+                "  %odp1 = inttoptr i64 %od1 to ptr\n"
+                "  %slot1 = getelementptr %vh.list, ptr %odp1, i64 %cur_n\n"
+                "  store %vh.list zeroinitializer, ptr %slot1\n"
+                "  store i64 %grown_n, ptr %osz_ptr\n"
+                "  %seg_len = sub i64 %pos, %seg\n"
+                f"  %st2 = call i32 {reserve}(ptr %slot1, i64 %seg_len, i64 1, i64 1, ptr %alloc)\n"
+                "  %ok2 = icmp eq i32 %st2, 0\n"
+                "  br i1 %ok2, label %after_match, label %fail2\n"
+                "fail2:\n"
+                "  ret i32 %st2\n"
+                "after_match:\n"
+                "  %sd1 = load i64, ptr %slot1\n"
+                "  %sdp1 = inttoptr i64 %sd1 to ptr\n"
+                "  %src1 = getelementptr i8, ptr %s, i64 %seg\n"
+                "  call void @llvm.memcpy.p0.p0.i64(ptr %sdp1, ptr %src1, i64 %seg_len, i1 false)\n"
+                "  %ssz1 = getelementptr %vh.list, ptr %slot1, i32 0, i32 1\n"
+                "  store i64 %seg_len, ptr %ssz1\n"
+                "  %next_seg = add i64 %pos, %sepn\n"
+                "  br label %scan\n"
+                "emit_tail:\n"
+                "  %tcur = load i64, ptr %osz_ptr\n"
+                "  %tgrown = add i64 %tcur, 1\n"
+                f"  %tst1 = call i32 {reserve}(ptr %out, i64 %tgrown, i64 {elem_size}, i64 {elem_align}, ptr %alloc)\n"
+                "  %tok1 = icmp eq i32 %tst1, 0\n"
+                "  br i1 %tok1, label %tail_slot, label %tfail1\n"
+                "tfail1:\n"
+                "  ret i32 %tst1\n"
+                "tail_slot:\n"
+                "  %tod = load i64, ptr %out\n"
+                "  %todp = inttoptr i64 %tod to ptr\n"
+                "  %tslot = getelementptr %vh.list, ptr %todp, i64 %tcur\n"
+                "  store %vh.list zeroinitializer, ptr %tslot\n"
+                "  store i64 %tgrown, ptr %osz_ptr\n"
+                "  %tlen = sub i64 %sn, %seg\n"
+                f"  %tst2 = call i32 {reserve}(ptr %tslot, i64 %tlen, i64 1, i64 1, ptr %alloc)\n"
+                "  %tok2 = icmp eq i32 %tst2, 0\n"
+                "  br i1 %tok2, label %tail_cp, label %tfail2\n"
+                "tfail2:\n"
+                "  ret i32 %tst2\n"
+                "tail_cp:\n"
+                "  %tsd = load i64, ptr %tslot\n"
+                "  %tsdp = inttoptr i64 %tsd to ptr\n"
+                "  %tsrc = getelementptr i8, ptr %s, i64 %seg\n"
+                "  call void @llvm.memcpy.p0.p0.i64(ptr %tsdp, ptr %tsrc, i64 %tlen, i1 false)\n"
+                "  %tssz = getelementptr %vh.list, ptr %tslot, i32 0, i32 1\n"
+                "  store i64 %tlen, ptr %tssz\n"
+                "  ret i32 0\n"
+                "}\n"
+            )
+        return name
+
+    def str_split_ws_function(self) -> str:
+        """`vh.str_split_ws(ptr s, i64 sn, ptr out, ptr alloc) -> i32` (splits on runs of ASCII whitespace)."""
+        name = '@"vh.str_split_ws"'
+        if name not in self.function_text:
+            reserve = self.container_runtime("reserve")
+            self.declare("llvm.memcpy.p0.p0.i64", "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)")
+            list_str = ConcreteType("list", "list", (ConcreteType("str", "str"),))
+            elem_size, elem_align = self.element_layout(list_str)
+            self.function_text[name] = (
+                f"define internal i32 {name}(ptr %s, i64 %sn, ptr %out, ptr %alloc) {{\n"
+                "entry:\n"
+                "  %osz_ptr = getelementptr %vh.list, ptr %out, i32 0, i32 1\n"
+                "  store i64 0, ptr %osz_ptr\n"
+                "  br label %skip_ws\n"
+                "skip_ws:\n"
+                "  %pos = phi i64 [ 0, %entry ], [ %ws_next, %ws_step ], [ %end_pos, %after_emit ]\n"
+                "  %at_end = icmp uge i64 %pos, %sn\n"
+                "  br i1 %at_end, label %done, label %check_ws\n"
+                "check_ws:\n"
+                "  %wp = getelementptr i8, ptr %s, i64 %pos\n"
+                "  %wb = load i8, ptr %wp\n"
+                "  %is_sp = icmp eq i8 %wb, 32\n"
+                "  %ge9 = icmp uge i8 %wb, 9\n"
+                "  %le13 = icmp ule i8 %wb, 13\n"
+                "  %is_ctl = and i1 %ge9, %le13\n"
+                "  %is_ws = or i1 %is_sp, %is_ctl\n"
+                "  br i1 %is_ws, label %ws_step, label %word_start\n"
+                "ws_step:\n"
+                "  %ws_next = add i64 %pos, 1\n"
+                "  br label %skip_ws\n"
+                "word_start:\n"
+                "  br label %scan_word\n"
+                "scan_word:\n"
+                "  %end_pos = phi i64 [ %pos, %word_start ], [ %end_next, %word_step ]\n"
+                "  %wend = icmp uge i64 %end_pos, %sn\n"
+                "  br i1 %wend, label %emit_word, label %check_nonws\n"
+                "check_nonws:\n"
+                "  %np = getelementptr i8, ptr %s, i64 %end_pos\n"
+                "  %nb = load i8, ptr %np\n"
+                "  %nsp = icmp eq i8 %nb, 32\n"
+                "  %nge9 = icmp uge i8 %nb, 9\n"
+                "  %nle13 = icmp ule i8 %nb, 13\n"
+                "  %nctl = and i1 %nge9, %nle13\n"
+                "  %nws = or i1 %nsp, %nctl\n"
+                "  br i1 %nws, label %emit_word, label %word_step\n"
+                "word_step:\n"
+                "  %end_next = add i64 %end_pos, 1\n"
+                "  br label %scan_word\n"
+                "emit_word:\n"
+                "  %cur = load i64, ptr %osz_ptr\n"
+                "  %grown = add i64 %cur, 1\n"
+                f"  %st1 = call i32 {reserve}(ptr %out, i64 %grown, i64 {elem_size}, i64 {elem_align}, ptr %alloc)\n"
+                "  %ok1 = icmp eq i32 %st1, 0\n"
+                "  br i1 %ok1, label %slot_ready, label %fail1\n"
+                "fail1:\n"
+                "  ret i32 %st1\n"
+                "slot_ready:\n"
+                "  %od = load i64, ptr %out\n"
+                "  %odp = inttoptr i64 %od to ptr\n"
+                "  %slot = getelementptr %vh.list, ptr %odp, i64 %cur\n"
+                "  store %vh.list zeroinitializer, ptr %slot\n"
+                "  store i64 %grown, ptr %osz_ptr\n"
+                "  %wlen = sub i64 %end_pos, %pos\n"
+                f"  %st2 = call i32 {reserve}(ptr %slot, i64 %wlen, i64 1, i64 1, ptr %alloc)\n"
+                "  %ok2 = icmp eq i32 %st2, 0\n"
+                "  br i1 %ok2, label %after_emit, label %fail2\n"
+                "fail2:\n"
+                "  ret i32 %st2\n"
+                "after_emit:\n"
+                "  %sd = load i64, ptr %slot\n"
+                "  %sdp = inttoptr i64 %sd to ptr\n"
+                "  %src = getelementptr i8, ptr %s, i64 %pos\n"
+                "  call void @llvm.memcpy.p0.p0.i64(ptr %sdp, ptr %src, i64 %wlen, i1 false)\n"
+                "  %ssz = getelementptr %vh.list, ptr %slot, i32 0, i32 1\n"
+                "  store i64 %wlen, ptr %ssz\n"
+                "  br label %skip_ws\n"
+                "done:\n"
+                "  ret i32 0\n"
+                "}\n"
+            )
+        return name
+
     def fini_function(self, value_type: ConcreteType) -> str:
         """The fini of a type that owns memory: it releases a list, str, dict or storage, or every such field of a
         class through its class fields, and leaves the records zeroed."""
@@ -405,12 +1083,17 @@ class ModuleEmitter:
                 "ptr %allocator)"
             )
         elif value_type.kind == "storage":
-            size = self.storage_element_size(value_type)
+            size, alignment = self.storage_element_layout(value_type)
             lines.append('  %allocator = load ptr, ptr @"vh.allocator"')
             lines.append(
                 f"  call void {self.storage_runtime('Release')}(ptr %self, i32 {storage_rank(value_type)}, "
-                f"i64 {size}, i64 {size}, ptr %allocator)"
+                f"i64 {size}, i64 {alignment}, ptr %allocator)"
             )
+        elif value_type.kind == "optional" and self.owns_memory(element_of(value_type)):
+            mem = self.memory_type(value_type)
+            lines.append(f"  %inner = getelementptr {mem}, ptr %self, i32 0, i32 1")
+            lines.append(f"  call void {self.fini_function(element_of(value_type))}(ptr %inner)")
+            lines.append("  store i8 0, ptr %self")
         elif value_type.kind in OWNED_KINDS:
             size, alignment = self.element_layout(value_type)
             release = self.container_runtime("release")
@@ -496,6 +1179,22 @@ class ModuleEmitter:
         memory = self.memory_type(value_type)
         if value_type.kind == "storage":
             lines = self._copy_storage(value_type, memory)
+        elif value_type.kind == "optional" and self.owns_memory(element_of(value_type)):
+            inner = element_of(value_type)
+            lines = [
+                "entry:",
+                "  %has = load i8, ptr %source",
+                "  store i8 %has, ptr %target",
+                "  %present = icmp ne i8 %has, 0",
+                "  br i1 %present, label %do_copy, label %done",
+                "do_copy:",
+                f"  %t1 = getelementptr {memory}, ptr %target, i32 0, i32 1",
+                f"  %s1 = getelementptr {memory}, ptr %source, i32 0, i32 1",
+                f"  %st = call i32 {self.copy_function(inner)}(ptr %t1, ptr %s1)",
+                "  ret i32 %st",
+                "done:",
+                "  ret i32 0",
+            ]
         elif value_type.kind == "dict":
             lines = self._copy_dict(value_type)
         elif value_type.kind in OWNED_KINDS:
@@ -536,13 +1235,13 @@ class ModuleEmitter:
 
     def _copy_storage(self, value_type: ConcreteType, memory: str) -> list[str]:
         rank = storage_rank(value_type)
-        size = self.storage_element_size(value_type)
+        size, alignment = self.storage_element_layout(value_type)
         lines = [
             "entry:",
             f"  %shape = getelementptr {memory}, ptr %source, i32 0, i32 1",
             '  %allocator = load ptr, ptr @"vh.allocator"',
             f"  %status = call i32 {self.storage_runtime('Allocate')}(ptr %target, i32 {rank}, ptr %shape, "
-            f"i64 {size}, i64 {size}, ptr %allocator)",
+            f"i64 {size}, i64 {alignment}, ptr %allocator)",
             "  %failed = icmp ne i32 %status, 0",
             "  br i1 %failed, label %fail, label %copy",
             "fail:",
@@ -724,7 +1423,7 @@ class ModuleEmitter:
         for _, value_type in parameters:
             if value_type.kind == "scalar" and value_type.name == "bool":
                 lowered.append("i1 zeroext")
-            elif value_type.kind in {"scalar", "handle", "enum"}:
+            elif value_type.kind in {"scalar", "handle", "enum"} or _is_niche_opt(value_type):
                 lowered.append(self.register_type(value_type))
             else:
                 lowered.append("ptr")
@@ -755,6 +1454,137 @@ class ModuleEmitter:
                 f'{name} = private unnamed_addr constant [{len(data) + 1} x i8] c"{escaped}\\00", align 1'
             )
         return name, len(data)
+
+    def _const_ir_type(self, value_type: ConcreteType) -> str:
+        if value_type.kind == "str":
+            return "{ ptr, i64 }"
+        if _is_owned_opt(value_type):
+            return "{ i8, { ptr, i64 } }"
+        return self.memory_type(value_type)
+
+    def _const_ir_literal(self, value: object, value_type: ConcreteType) -> str:
+        if value_type.kind == "scalar":
+            if value_type.name == "bool":
+                return "1" if value else "0"
+            if _is_float(value_type.name):
+                return _float_literal(value, value_type.name)  # type: ignore[arg-type]
+            return _int_literal(value, value_type.name)  # type: ignore[arg-type]
+        if value_type.kind in {"enum", "handle"}:
+            return str(int(value))  # type: ignore[arg-type]
+        if value_type.kind == "str":
+            data, size = self.string(str(value))
+            return f"{{ ptr {data}, i64 {size} }}"
+        if value_type.kind == "optional":
+            if _is_niche_opt(value_type):
+                return "0" if value is None else str(int(value))  # type: ignore[arg-type]
+            if value is None:
+                return "zeroinitializer"
+            inner = element_of(value_type)
+            return f"{{ i8 1, {self._const_ir_type(inner)} {self._const_ir_literal(value, inner)} }}"
+        if value_type.kind in {"tuple", "struct"}:
+            mtypes = members(value_type, self.fields)
+            items = ", ".join(
+                f"{self._const_ir_type(mt)} {self._const_ir_literal(v, mt)}"
+                for v, mt in zip(value, mtypes, strict=True)  # type: ignore[arg-type]
+            )
+            return f"{{ {items} }}"
+        raise TypeError(f"unsupported Final constant type {value_type.spelling}")
+
+    def const_value_global(self, const: HostConstTable) -> str:
+        name = f'@"vh.const.{const.name}"'
+        if name not in self.declarations:
+            ty = self._const_ir_type(const.value_type)
+            lit = self._const_ir_literal(const.value, const.value_type)
+            self.global_lines.append(f"{name} = private unnamed_addr constant {ty} {lit}")
+            self.declarations[name] = ""
+        return name
+
+    def const_list_global(self, const: HostConstTable) -> tuple[str, str, int]:
+        elem = element_of(const.value_type)
+        elem_ty = self._const_ir_type(elem)
+        count = len(const.value)
+        name = f'@"vh.const.{const.name}"'
+        if name not in self.declarations:
+            if count == 0:
+                self.global_lines.append(f"{name} = private unnamed_addr constant [0 x {elem_ty}] zeroinitializer")
+            else:
+                items = ", ".join(f"{elem_ty} {self._const_ir_literal(item, elem)}" for item in const.value)
+                self.global_lines.append(f"{name} = private unnamed_addr constant [{count} x {elem_ty}] [ {items} ]")
+            self.declarations[name] = ""
+        return name, elem_ty, count
+
+    def const_dict_globals(self, const: HostConstTable) -> tuple[str, str, str, str, str, int]:
+        key_type, val_type = key_of(const.value_type), element_of(const.value_type)
+        key_ty = self._const_ir_type(key_type)
+        val_ty = self._const_ir_type(val_type)
+        count = len(const.value)
+        keys_name = f'@"vh.const.{const.name}.keys"'
+        vals_name = f'@"vh.const.{const.name}.vals"'
+        find_name = f'@"vh.const_find.{const.name}"'
+        if find_name not in self.function_text:
+            if count == 0:
+                self.global_lines.append(f"{keys_name} = private unnamed_addr constant [0 x {key_ty}] zeroinitializer")
+                self.global_lines.append(f"{vals_name} = private unnamed_addr constant [0 x {val_ty}] zeroinitializer")
+            else:
+                k_items = ", ".join(f"{key_ty} {self._const_ir_literal(k, key_type)}" for k, _ in const.value)
+                v_items = ", ".join(f"{val_ty} {self._const_ir_literal(v, val_type)}" for _, v in const.value)
+                self.global_lines.append(
+                    f"{keys_name} = private unnamed_addr constant [{count} x {key_ty}] [ {k_items} ]"
+                )
+                self.global_lines.append(
+                    f"{vals_name} = private unnamed_addr constant [{count} x {val_ty}] [ {v_items} ]"
+                )
+            if key_type.kind == "str":
+                eq_fn = self.str_equal_function()
+                self.function_text[find_name] = (
+                    f"define internal i64 {find_name}(ptr %kdata, i64 %klen) {{\n"
+                    "entry:\n"
+                    "  br label %loop\n"
+                    "loop:\n"
+                    "  %i = phi i64 [ 0, %entry ], [ %next, %miss ]\n"
+                    f"  %done = icmp eq i64 %i, {count}\n"
+                    "  br i1 %done, label %not_found, label %check\n"
+                    "check:\n"
+                    f"  %kp = getelementptr [{count} x {{ ptr, i64 }}], ptr {keys_name}, i64 0, i64 %i\n"
+                    "  %kd_p = getelementptr { ptr, i64 }, ptr %kp, i32 0, i32 0\n"
+                    "  %kl_p = getelementptr { ptr, i64 }, ptr %kp, i32 0, i32 1\n"
+                    "  %kd = load ptr, ptr %kd_p\n"
+                    "  %kl = load i64, ptr %kl_p\n"
+                    f"  %eq = call i1 {eq_fn}(ptr %kdata, i64 %klen, ptr %kd, i64 %kl)\n"
+                    "  br i1 %eq, label %found, label %miss\n"
+                    "found:\n"
+                    "  ret i64 %i\n"
+                    "miss:\n"
+                    "  %next = add i64 %i, 1\n"
+                    "  br label %loop\n"
+                    "not_found:\n"
+                    "  ret i64 -1\n"
+                    "}\n"
+                )
+            else:
+                self.function_text[find_name] = (
+                    f"define internal i64 {find_name}({key_ty} %key) {{\n"
+                    "entry:\n"
+                    "  br label %loop\n"
+                    "loop:\n"
+                    "  %i = phi i64 [ 0, %entry ], [ %next, %miss ]\n"
+                    f"  %done = icmp eq i64 %i, {count}\n"
+                    "  br i1 %done, label %not_found, label %check\n"
+                    "check:\n"
+                    f"  %kp = getelementptr [{count} x {key_ty}], ptr {keys_name}, i64 0, i64 %i\n"
+                    f"  %kv = load {key_ty}, ptr %kp\n"
+                    f"  %eq = icmp eq {key_ty} %key, %kv\n"
+                    "  br i1 %eq, label %found, label %miss\n"
+                    "found:\n"
+                    "  ret i64 %i\n"
+                    "miss:\n"
+                    "  %next = add i64 %i, 1\n"
+                    "  br label %loop\n"
+                    "not_found:\n"
+                    "  ret i64 -1\n"
+                    "}\n"
+                )
+        return keys_name, key_ty, vals_name, val_ty, find_name, count
 
     def extern_parameters(self, extern: HostExtern) -> list[tuple[str, str]]:
         """(lowering, LLVM parameter text) per extern parameter, in C ABI order, plus the status out pointer."""
@@ -836,6 +1666,7 @@ class _FunctionEmitter:
         self.loops: list[tuple[str, str, int]] = []
         # The open `with` scopes, innermost last: each closer and the slot holding the handle it closes.
         self.scopes: list[tuple[HostExtern, str]] = []
+        self.try_handlers: list[tuple[str, str, int]] = []
         self.terminated = False
         # Expressions already evaluated, by node identity: an augmented assignment's indices, which Python
         # evaluates once although the target is both read and written.
@@ -887,11 +1718,21 @@ class _FunctionEmitter:
     def jump(self, label: str) -> None:
         self.terminate(f"br label %{label}")
 
+    def fail(self, status: str | int) -> None:
+        if self.try_handlers:
+            handler_label, handler_status, scope_depth = self.try_handlers[-1]
+            for closer, slot in reversed(self.scopes[scope_depth:]):
+                self.call_closer(closer, slot)
+            self.instruction(f"store i32 {status}, ptr {handler_status}")
+            self.jump(handler_label)
+            return
+        self.leave(status)
+
     def fail_if(self, condition: str, status: int) -> None:
         failed, passed = self.label("fail"), self.label("ok")
         self.branch_on(condition, failed, passed)
         self.start(failed)
-        self.leave(status)
+        self.fail(status)
         self.start(passed)
 
     def propagate(self, status: str) -> None:
@@ -899,7 +1740,7 @@ class _FunctionEmitter:
         bad, passed = self.label("fail"), self.label("ok")
         self.branch_on(failed, bad, passed)
         self.start(bad)
-        self.leave(status)
+        self.fail(status)
         self.start(passed)
 
     def leave(self, status: str | int, scopes: list[tuple[HostExtern, str]] | None = None) -> None:
@@ -1032,12 +1873,9 @@ class _FunctionEmitter:
             container = node.func.value
             container_type = self.info.expression_type(container)
             if container_type.kind == "list":
-                record = self.container(container)
-                size = self.list_size(record)
-                self.fail_if(self.value(f"icmp eq i64 {size}, 0"), HostStatus.INDEX_OUT_OF_RANGE)
-                last = self.value(f"sub i64 {size}, 1")
-                self.memcpy(temporary, self.list_element(record, container_type, last), self.size_of(value_type))
-                self.instruction(f"store i64 {last}, ptr {self.list_size_pointer(record)}")
+                record, elem_ptr, index, size = self.list_pop_prepare(container, container_type, node)
+                self.memcpy(temporary, elem_ptr, self.size_of(value_type))
+                self.list_pop_finish(record, container_type, index, size)
                 return temporary
             key = self.dict_key(node.args[0], container_type)
             index = self.dict_call("Find", container, key)
@@ -1069,6 +1907,8 @@ class _FunctionEmitter:
                 later = [item.value for item in node.keywords[position + 1 :]]
                 data, size = self.stable_str_operand(keyword.value, later)
                 self.copy_str(field, data, size)
+            elif _is_owned_opt(field_type):
+                self.store_optional_str(field, keyword.value)
             elif self.program.is_place(field_type):
                 source = self.instance(keyword.value)
                 self.release(field, field_type)
@@ -1145,6 +1985,39 @@ class _FunctionEmitter:
     def convert(self, value: str, source: ConcreteType, target: ConcreteType) -> str:
         if source == target:
             return value
+        if target.kind == "optional":
+            inner = element_of(target)
+            if source.kind == "none":
+                return "0" if _is_niche_opt(target) else "zeroinitializer"
+            if source.kind == "optional":
+                src_inner = element_of(source)
+                if _is_niche_opt(target) and _is_niche_opt(source):
+                    return value
+                has = self.extract(value, source, 0)
+                present_label, absent_label, done = (
+                    self.label("opt_some"),
+                    self.label("opt_none"),
+                    self.label("opt_end"),
+                )
+                slot = self.alloca(self.module.memory_type(target))
+                self.branch_on(has, present_label, absent_label)
+                self.start(present_label)
+                converted = self.convert(self.extract(value, source, 1), src_inner, inner)
+                self.store(self.build(target, ["true", converted]), target, slot)
+                self.jump(done)
+                self.start(absent_label)
+                self.instruction(f"store {self.module.memory_type(target)} zeroinitializer, ptr {slot}")
+                self.jump(done)
+                self.start(done)
+                return self.load(target, slot)
+            wrapped = self.convert(value, source, inner)
+            if _is_niche_opt(target):
+                return wrapped
+            return self.build(target, ["true", wrapped])
+        if source.kind == "optional":
+            inner = element_of(source)
+            unwrapped = value if _is_niche_opt(source) else self.extract(value, source, 1)
+            return self.convert(unwrapped, inner, target)
         if target.kind == "tensor":
             target_element = element_of(target)
             if source.kind == "scalar":
@@ -1218,7 +2091,7 @@ class _FunctionEmitter:
         if self.cleanup:
             self.status_slot = self.alloca("i32")
         for index, (name, value_type) in enumerate(info.parameters):
-            if self.program.is_place(value_type):
+            if self.program.is_place(value_type) or value_type.kind in {"list", "dict"}:
                 self.places[name] = f"%a{index}"
         for name, value_type in info.local_types.items():
             if name in self.places:
@@ -1229,7 +2102,7 @@ class _FunctionEmitter:
             elif class_local is not None:
                 # A borrowed name or a loop's element holds the address of the instance it refers to.
                 self.slots[name] = self.alloca("ptr")
-            elif value_type.kind in _OWNED_LOCAL_KINDS:
+            elif value_type.kind in _OWNED_LOCAL_KINDS or _is_owned_opt(value_type):
                 self.slots[name] = self.owned_record(value_type)
             else:
                 self.slots[name] = self.alloca(module.memory_type(value_type))
@@ -1241,13 +2114,15 @@ class _FunctionEmitter:
         for index, (name, value_type) in enumerate(info.parameters):
             if name in self.places:
                 continue
-            if value_type.kind in {"scalar", "handle", "enum"}:
+            if value_type.kind in {"scalar", "handle", "enum"} or _is_niche_opt(value_type):
                 self.store(f"%a{index}", value_type, self.slots[name])
             elif value_type.kind == "str":
                 # The caller's view may read a field this function assigns, so the parameter is a copy.
                 data = self.value(f"load ptr, ptr %a{index}")
                 size_pointer = self.value(f"getelementptr inbounds {{ ptr, i64 }}, ptr %a{index}, i32 0, i32 1")
                 self.copy_str(self.slots[name], data, self.value(f"load i64, ptr {size_pointer}"))
+            elif _is_owned_opt(value_type):
+                self.copy_into(self.slots[name], f"%a{index}", value_type)
             else:
                 memory = module.memory_type(value_type)
                 copied = self.value(f"load {memory}, ptr %a{index}")
@@ -1272,16 +2147,27 @@ class _FunctionEmitter:
         for statement in statements:
             self.statement(statement)
             # Inference types a block only up to its first jump, so what follows has no types to emit from.
-            if isinstance(statement, (ast.Return, ast.Break, ast.Continue)):
+            if isinstance(statement, (ast.Return, ast.Break, ast.Continue, ast.Raise)):
                 break
 
     def statement(self, statement: ast.stmt) -> None:
         info = self.info
-        # `[]` and `{}` empty a container field, or (re)declare a container local, which Python makes a new empty one.
+        # `[]` and `{}` empty a container field or local; non-empty displays build into a fresh container and move it in.
         if isinstance(statement, (ast.Assign, ast.AnnAssign)) and isinstance(statement.value, ast.List):
-            self.list_clear(statement.targets[0] if isinstance(statement, ast.Assign) else statement.target)
+            target = statement.targets[0] if isinstance(statement, ast.Assign) else statement.target
+            if statement.value.elts:
+                self.assign_list_display(target, statement.value)
+            else:
+                self.list_clear(target)
+        elif isinstance(statement, (ast.Assign, ast.AnnAssign)) and isinstance(statement.value, ast.ListComp):
+            target = statement.targets[0] if isinstance(statement, ast.Assign) else statement.target
+            self.assign_listcomp(target, statement.value)
         elif isinstance(statement, (ast.Assign, ast.AnnAssign)) and isinstance(statement.value, ast.Dict):
-            self.dict_clear(statement.targets[0] if isinstance(statement, ast.Assign) else statement.target)
+            target = statement.targets[0] if isinstance(statement, ast.Assign) else statement.target
+            if statement.value.keys:
+                self.assign_dict_display(target, statement.value)
+            else:
+                self.dict_clear(target)
         elif (
             isinstance(statement, (ast.Assign, ast.AnnAssign))
             and statement.value is not None
@@ -1302,10 +2188,58 @@ class _FunctionEmitter:
             )
         elif isinstance(statement, ast.Expr) and self.creates(statement.value):
             self.release(self.instance(statement.value), info.expression_type(statement.value))
+        elif (
+            isinstance(statement, ast.Expr)
+            and isinstance(statement.value, ast.Call)
+            and info.expression_type(statement.value).kind == "str"
+        ):
+            self.str_operand(statement.value)
+        elif (
+            isinstance(statement, ast.Expr)
+            and isinstance(statement.value, ast.Call)
+            and _is_owned_opt(info.expression_type(statement.value))
+        ):
+            self.optional_str_address(statement.value)
+        elif (
+            isinstance(statement, ast.Expr)
+            and isinstance(statement.value, ast.Call)
+            and info.expression_type(statement.value).kind in {"list", "dict"}
+        ):
+            self.materialize_container(statement.value)
         elif isinstance(statement, ast.Return) and info.result is not None and self.program.is_place(info.result):
             assert statement.value is not None
             self.move(self.out_pointer, self.instance(statement.value), info.result)
             self.leave(0)
+        elif isinstance(statement, ast.Return) and info.result is not None and info.result.kind in {"list", "dict"}:
+            assert statement.value is not None
+            if (
+                isinstance(statement.value, ast.Name)
+                and statement.value.id in self.slots
+                and statement.value.id not in self.places
+            ):
+                self.move(self.out_pointer, self.slots[statement.value.id], info.result)
+            else:
+                built = self.materialize_container(statement.value)
+                self.move(self.out_pointer, built, info.result)
+            self.leave(0)
+        elif isinstance(statement, ast.Return) and info.result is not None and _is_owned_opt(info.result):
+            assert statement.value is not None
+            self.store_optional_str(self.out_pointer, statement.value)
+            self.leave(0)
+        elif isinstance(statement, ast.Return) and info.result is not None and info.result.kind == "str":
+            assert statement.value is not None
+            data, size = self.str_operand(statement.value)
+            self.copy_str(self.out_pointer, data, size)
+            self.leave(0)
+        elif (
+            isinstance(statement, (ast.Assign, ast.AnnAssign))
+            and statement.value is not None
+            and _is_owned_opt(
+                self.target_slot_type(statement.targets[0] if isinstance(statement, ast.Assign) else statement.target)
+            )
+        ):
+            target = statement.targets[0] if isinstance(statement, ast.Assign) else statement.target
+            self.assign_optional_str(target, statement.value)
         elif isinstance(statement, ast.Assign) and info.expression_type(statement.value).kind == "str":
             self.assign_str(statement.targets[0], statement.value)
         elif (
@@ -1317,6 +2251,17 @@ class _FunctionEmitter:
             self.assign_copy(
                 statement.targets[0] if isinstance(statement, ast.Assign) else statement.target, statement.value
             )
+        elif (
+            isinstance(statement, (ast.Assign, ast.AnnAssign))
+            and statement.value is not None
+            and info.expression_type(statement.value).kind in {"list", "dict"}
+        ):
+            target = statement.targets[0] if isinstance(statement, ast.Assign) else statement.target
+            container_type = info.expression_type(statement.value)
+            built = self.materialize_container(statement.value)
+            record = self.container(target)
+            self.release(record, container_type)
+            self.move(record, built, container_type)
         elif (
             isinstance(statement, (ast.Assign, ast.AnnAssign))
             and statement.value is not None
@@ -1351,7 +2296,7 @@ class _FunctionEmitter:
             self.instruction(f"store i64 0, ptr {self.list_size_pointer(joined)}")
             self.append_str(joined, statement.target)
             self.append_str(joined, statement.value)
-            self.copy_str(self.str_record(statement.target), self.list_data(joined), self.list_size(joined))
+            self.copy_str(self.str_record(statement.target, store=True), self.list_data(joined), self.list_size(joined))
         elif isinstance(statement, ast.AugAssign):
             target_type = info.expression_type(statement.target)
             if isinstance(statement.target, ast.Subscript) and (plan := self.selection_plan(statement.target)):
@@ -1391,6 +2336,8 @@ class _FunctionEmitter:
             self.block(statement.orelse)
             self.jump(done)
             self.start(done)
+        elif isinstance(statement, ast.Match):
+            self.match_statement(statement)
         elif isinstance(statement, ast.While):
             header, body, otherwise, done = (self.label(hint) for hint in ("while", "body", "whileelse", "endwhile"))
             self.jump(header)
@@ -1413,10 +2360,77 @@ class _FunctionEmitter:
             self.jump(done if isinstance(statement, ast.Break) else latch)
         elif isinstance(statement, ast.With):
             self.scoped(statement.items, statement.body)
+        elif isinstance(statement, ast.Try):
+            handler = statement.handlers[0]
+            handler_status = self.alloca("i32")
+            handler_label, done = self.label("except"), self.label("endtry")
+            self.try_handlers.append((handler_label, handler_status, len(self.scopes)))
+            self.block(statement.body)
+            self.try_handlers.pop()
+            if not self.terminated:
+                self.jump(done)
+            self.start(handler_label)
+            if handler.name is not None:
+                code = self.value(f"load i32, ptr {handler_status}")
+                self.instruction(f"store i32 {code}, ptr {self.slots[handler.name]}")
+            self.block(handler.body)
+            if not self.terminated:
+                self.jump(done)
+            self.start(done)
+        elif isinstance(statement, ast.Raise):
+            assert isinstance(statement.exc, ast.Call)
+            if statement.exc.args:
+                raw = self.typed(statement.exc.args[0], ConcreteType("scalar", "i32"))
+                is_zero = self.value(f"icmp eq i32 {raw}, 0")
+                code: str | int = self.value(f"select i1 {is_zero}, i32 {int(HostStatus.INVALID_VALUE)}, i32 {raw}")
+            else:
+                code = int(HostStatus.INVALID_VALUE)
+            self.fail(code)
         elif isinstance(statement, ast.Pass):
             return
         else:
             raise TypeError(f"unsupported Host statement {type(statement).__name__}")
+
+    def match_pattern_constant(self, pattern: ast.pattern, subject_type: ConcreteType) -> int:
+        assert isinstance(pattern, ast.MatchValue)
+        if subject_type.kind == "enum":
+            assert isinstance(pattern.value, ast.Attribute)
+            return self.program.enums[subject_type.name].value(pattern.value.attr)
+        node = pattern.value
+        if isinstance(node, ast.Constant) and isinstance(node.value, int):
+            return node.value
+        assert isinstance(node, ast.UnaryOp) and isinstance(node.operand, ast.Constant)
+        assert isinstance(node.operand.value, int)
+        return -node.operand.value if isinstance(node.op, ast.USub) else node.operand.value
+
+    def match_statement(self, statement: ast.Match) -> None:
+        subject_type = self.info.expression_type(statement.subject)
+        subject = self.typed(statement.subject, subject_type)
+        llvm_type = self.module.register_type(subject_type)
+        done = self.label("endmatch")
+        case_labels: list[str] = []
+        arms: list[str] = []
+        default_label = done
+        for case in statement.cases:
+            label = self.label("case")
+            case_labels.append(label)
+            if isinstance(case.pattern, ast.MatchAs) and case.pattern.pattern is None and case.pattern.name is None:
+                default_label = label
+                continue
+            alternatives = list(case.pattern.patterns) if isinstance(case.pattern, ast.MatchOr) else [case.pattern]
+            for alt in alternatives:
+                value = self.match_pattern_constant(alt, subject_type)
+                arms.append(f"    {llvm_type} {value}, label %{label}")
+        if arms:
+            self.terminate(f"switch {llvm_type} {subject}, label %{default_label} [\n" + "\n".join(arms) + "\n  ]")
+        else:
+            self.jump(default_label)
+        for label, case in zip(case_labels, statement.cases, strict=True):
+            self.start(label)
+            self.block(case.body)
+            if not self.terminated:
+                self.jump(done)
+        self.start(done)
 
     def scoped(self, items: list[ast.withitem], body: list[ast.stmt]) -> None:
         """Runs `body` inside the scopes `items` open, the later ones nested in the earlier, as Python nests them.
@@ -1448,11 +2462,14 @@ class _FunctionEmitter:
                 self.propagate(status)
 
     def for_loop(self, statement: ast.For) -> None:
+        if isinstance(statement.iter, ast.Call) and dotted_name(statement.iter.func) in {"enumerate", "zip"}:
+            self.enum_zip_loop(statement)
+            return
         counted = isinstance(statement.iter, ast.Call) and dotted_name(statement.iter.func) == "range"
         if not counted and self.info.expression_type(statement.iter).kind == "dict":
             self.dict_loop(statement)
             return
-        if not isinstance(statement.iter, ast.Call):
+        if not counted:
             self.list_loop(statement)
             return
         assert isinstance(statement.target, ast.Name)
@@ -1496,8 +2513,141 @@ class _FunctionEmitter:
 
     def container(self, node: ast.expr) -> str:
         address = self.place_address(node)
-        assert address is not None, "the Host validator admits lists and dicts only as fields and locals"
-        return address
+        if address is not None:
+            return address
+        return self.materialize_container(node)
+
+    def materialize_container(self, node: ast.expr) -> str:
+        """Evaluates any fresh list/dict expression into a newly owned record and returns its pointer."""
+        container_type = self.info.expression_type(node)
+        built = self.owned_record(container_type)
+        self.release(built, container_type)
+        if isinstance(node, ast.List):
+            if node.elts:
+                self._fill_list_display(built, container_type, node)
+            return built
+        if isinstance(node, ast.Dict):
+            if node.keys:
+                self._fill_dict_display(built, container_type, node)
+            return built
+        if isinstance(node, ast.ListComp):
+            self._fill_listcomp(built, container_type, node)
+            return built
+        if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice):
+            self._fill_list_slice(built, container_type, node)
+            return built
+        if (copied := _copied(node)) is not None:
+            source = self.container(copied)
+            self.copy_into(built, source, container_type)
+            return built
+        if isinstance(node, ast.Call):
+            if (
+                isinstance(node.func, ast.Attribute)
+                and id(node.func.value) in self.info.expressions
+                and self.info.expression_type(node.func.value).kind == "str"
+                and node.func.attr == "split"
+            ):
+                s_data, s_size = self.stable_str_operand(node.func.value, list(node.args))
+                if node.args:
+                    p_data, p_size = self.str_operand(node.args[0])
+                    fn = self.module.str_split_function()
+                    status = self.value(
+                        f"call i32 {fn}(ptr {s_data}, i64 {s_size}, ptr {p_data}, i64 {p_size}, "
+                        f"ptr {built}, ptr {self.allocator()})"
+                    )
+                else:
+                    fn = self.module.str_split_ws_function()
+                    status = self.value(
+                        f"call i32 {fn}(ptr {s_data}, i64 {s_size}, ptr {built}, ptr {self.allocator()})"
+                    )
+                self.propagate(status)
+                return built
+            if (extern := self.transferring_extern(node)) is not None:
+                received = self.owned_record(transfer_record(container_type))
+                self.release(received, transfer_record(container_type))
+                self.extern_call(extern, node, received)
+                if container_type.kind == "dict":
+                    self.insert_entries(built, received, container_type)
+                    self.release(received, transfer_record(container_type))
+                    return built
+                self.move(built, received, container_type)
+                return built
+            name = call_name(node.func)
+            if name in self.program.functions:
+                self.function_call(self.program.functions[name], node, out=built)
+                return built
+        raise TypeError(f"unsupported container expression {type(node).__name__}")
+
+    def _fill_list_slice(self, built: str, list_type: ConcreteType, node: ast.Subscript) -> None:
+        """Copies elements of `node.value[lower:upper:step]` into `built` with exact Python slice semantics."""
+        assert isinstance(node.slice, ast.Slice)
+        sl = node.slice
+        element = element_of(list_type)
+        # Evaluate source and slice bounds in source order.
+        src = self.container(node.value)
+        size = self.list_size(src)
+        if sl.step is not None:
+            step_t = self.info.expression_type(sl.step)
+            step = self.convert_scalar(self.expression(sl.step), step_t.name, "i64")
+        else:
+            step = "1"
+        self.fail_if(self.value(f"icmp eq i64 {step}, 0"), HostStatus.INVALID_RANGE_STEP)
+        pos_step = self.value(f"icmp sgt i64 {step}, 0")
+        size_m1 = self.value(f"sub i64 {size}, 1")
+        if sl.lower is not None:
+            lt = self.info.expression_type(sl.lower)
+            low = self.convert_scalar(self.expression(sl.lower), lt.name, "i64")
+            if not lt.name.startswith("u"):
+                neg = self.value(f"icmp slt i64 {low}, 0")
+                low = self.value(f"select i1 {neg}, i64 {self.value(f'add i64 {low}, {size}')}, i64 {low}")
+            min_low = self.value(f"select i1 {pos_step}, i64 0, i64 -1")
+            max_low = self.value(f"select i1 {pos_step}, i64 {size}, i64 {size_m1}")
+            low = self.value(f"select i1 {self.value(f'icmp slt i64 {low}, {min_low}')}, i64 {min_low}, i64 {low}")
+            low = self.value(f"select i1 {self.value(f'icmp sgt i64 {low}, {max_low}')}, i64 {max_low}, i64 {low}")
+        else:
+            low = self.value(f"select i1 {pos_step}, i64 0, i64 {size_m1}")
+        if sl.upper is not None:
+            ut = self.info.expression_type(sl.upper)
+            high = self.convert_scalar(self.expression(sl.upper), ut.name, "i64")
+            if not ut.name.startswith("u"):
+                neg = self.value(f"icmp slt i64 {high}, 0")
+                high = self.value(f"select i1 {neg}, i64 {self.value(f'add i64 {high}, {size}')}, i64 {high}")
+            min_hi = self.value(f"select i1 {pos_step}, i64 0, i64 -1")
+            max_hi = self.value(f"select i1 {pos_step}, i64 {size}, i64 {size_m1}")
+            high = self.value(f"select i1 {self.value(f'icmp slt i64 {high}, {min_hi}')}, i64 {min_hi}, i64 {high}")
+            high = self.value(f"select i1 {self.value(f'icmp sgt i64 {high}, {max_hi}')}, i64 {max_hi}, i64 {high}")
+        else:
+            high = self.value(f"select i1 {pos_step}, i64 {size}, i64 -1")
+
+        idx_slot = self.alloca("i64")
+        self.instruction(f"store i64 {low}, ptr {idx_slot}")
+        header, body, done = self.label("slhdr"), self.label("slbody"), self.label("slend")
+        self.jump(header)
+        self.start(header)
+        cur = self.value(f"load i64, ptr {idx_slot}")
+        below = self.value(f"icmp slt i64 {cur}, {high}")
+        above = self.value(f"icmp sgt i64 {cur}, {high}")
+        self.branch_on(self.value(f"select i1 {pos_step}, i1 {below}, i1 {above}"), body, done)
+        self.start(body)
+        dst_size = self.list_size(built)
+        grown = self.value(f"add i64 {dst_size}, 1")
+        self.reserve(built, grown, list_type)
+        src_elem = self.list_element(src, list_type, cur)
+        dst_elem = self.list_element(built, list_type, dst_size)
+        if element.kind == "str":
+            self.instruction(f"store %vh.list zeroinitializer, ptr {dst_elem}")
+            self.instruction(f"store i64 {grown}, ptr {self.list_size_pointer(built)}")
+            self.copy_str(dst_elem, self.list_data(src_elem), self.list_size(src_elem))
+        elif _is_owned_opt(element):
+            self.instruction(f"store {self.module.memory_type(element)} zeroinitializer, ptr {dst_elem}")
+            self.instruction(f"store i64 {grown}, ptr {self.list_size_pointer(built)}")
+            self.copy_into(dst_elem, src_elem, element)
+        else:
+            self.store(self.load(element, src_elem), element, dst_elem)
+            self.instruction(f"store i64 {grown}, ptr {self.list_size_pointer(built)}")
+        self.instruction(f"store i64 {self.value(f'add i64 {cur}, {step}')}, ptr {idx_slot}")
+        self.jump(header)
+        self.start(done)
 
     def list_size_pointer(self, record: str) -> str:
         return self.value(f"getelementptr %vh.list, ptr {record}, i32 0, i32 1")
@@ -1533,12 +2683,75 @@ class _FunctionEmitter:
         self.fail_if(self.value(f"icmp uge i64 {index}, {size}"), HostStatus.INDEX_OUT_OF_RANGE)
         return self.list_element(record, list_type, index)
 
+    def list_pop_prepare(
+        self, container: ast.expr, list_type: ConcreteType, node: ast.Call
+    ) -> tuple[str, str, str, str]:
+        """Evaluates pop index (last element when omitted), checks bounds, and returns `(record, elem_ptr, index, size)`."""
+        if node.args:
+            index_type = self.info.expression_type(node.args[0])
+            index = self.convert_scalar(self.expression(node.args[0]), index_type.name, "i64")
+            record = self.container(container)
+            size = self.list_size(record)
+            if not index_type.name.startswith("u"):
+                negative = self.value(f"icmp slt i64 {index}, 0")
+                wrapped = self.value(f"add i64 {index}, {size}")
+                index = self.value(f"select i1 {negative}, i64 {wrapped}, i64 {index}")
+            self.fail_if(self.value(f"icmp uge i64 {index}, {size}"), HostStatus.INDEX_OUT_OF_RANGE)
+        else:
+            record = self.container(container)
+            size = self.list_size(record)
+            self.fail_if(self.value(f"icmp eq i64 {size}, 0"), HostStatus.INDEX_OUT_OF_RANGE)
+            index = self.value(f"sub i64 {size}, 1")
+        return record, self.list_element(record, list_type, index), index, size
+
+    def list_pop_finish(self, record: str, list_type: ConcreteType, index: str, size: str) -> None:
+        """Shifts elements after `index` left by one slot (when not popping the last element) and decrements size."""
+        last = self.value(f"sub i64 {size}, 1")
+        tail = self.value(f"sub i64 {last}, {index}")
+        shift, done = self.label("popshift"), self.label("popdone")
+        self.branch_on(self.value(f"icmp ugt i64 {tail}, 0"), shift, done)
+        self.start(shift)
+        elem_size, _ = self.module.element_layout(list_type)
+        byte_count = self.value(f"mul i64 {tail}, {elem_size}")
+        dst = self.list_element(record, list_type, index)
+        src = self.list_element(record, list_type, self.value(f"add i64 {index}, 1"))
+        self.module.declare("llvm.memmove.p0.p0.i64", "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)")
+        self.instruction(f"call void @llvm.memmove.p0.p0.i64(ptr {dst}, ptr {src}, i64 {byte_count}, i1 false)")
+        self.jump(done)
+        self.start(done)
+        self.instruction(f"store i64 {last}, ptr {self.list_size_pointer(record)}")
+
     def list_method(self, node: ast.Call) -> str:
         assert isinstance(node.func, ast.Attribute)
         list_type = self.info.expression_type(node.func.value)
         element = element_of(list_type)
         if node.func.attr == "append":
             # Python evaluates the argument before appending, and evaluating it may change the list.
+            if element.kind == "str":
+                tmp = self.owned_str()
+                data, str_size = self.str_operand(node.args[0])
+                self.copy_str(tmp, data, str_size)
+                record = self.container(node.func.value)
+                size = self.list_size(record)
+                grown = self.value(f"add i64 {size}, 1")
+                self.reserve(record, grown, list_type)
+                slot = self.list_element(record, list_type, size)
+                self.instruction(f"store %vh.list zeroinitializer, ptr {slot}")
+                self.move(slot, tmp, element)
+                self.instruction(f"store i64 {grown}, ptr {self.list_size_pointer(record)}")
+                return "poison"
+            if _is_owned_opt(element):
+                tmp = self.owned_record(element)
+                self.store_optional_str(tmp, node.args[0])
+                record = self.container(node.func.value)
+                size = self.list_size(record)
+                grown = self.value(f"add i64 {size}, 1")
+                self.reserve(record, grown, list_type)
+                slot = self.list_element(record, list_type, size)
+                self.instruction(f"store {self.module.memory_type(element)} zeroinitializer, ptr {slot}")
+                self.move(slot, tmp, element)
+                self.instruction(f"store i64 {grown}, ptr {self.list_size_pointer(record)}")
+                return "poison"
             instance = self.program.is_place(element)
             value = self.instance(node.args[0]) if instance else self.typed(node.args[0], element)
             record = self.container(node.func.value)
@@ -1554,17 +2767,349 @@ class _FunctionEmitter:
         if node.func.attr == "clear":
             self.list_clear(node.func.value)
             return "poison"
-        record = self.container(node.func.value)
-        size = self.list_size(record)
-        self.fail_if(self.value(f"icmp eq i64 {size}, 0"), HostStatus.INDEX_OUT_OF_RANGE)
-        last = self.value(f"sub i64 {size}, 1")
-        value = self.load(element, self.list_element(record, list_type, last))
-        self.instruction(f"store i64 {last}, ptr {self.list_size_pointer(record)}")
+        record, elem_ptr, index, size = self.list_pop_prepare(node.func.value, list_type, node)
+        value = self.load(element, elem_ptr)
+        self.list_pop_finish(record, list_type, index, size)
         return value
+
+    def enum_zip_loop(self, statement: ast.For) -> None:
+        self._emit_enum_zip(
+            statement.target, statement.iter, lambda _latch: self.block(statement.body), statement.orelse
+        )
+
+    def const_table_of(self, node: ast.expr) -> HostConstTable | None:
+        if isinstance(node, ast.Name) and node.id in self.program.const_tables and node.id not in self.slots:
+            return self.program.const_tables[node.id]
+        return None
+
+    def const_list_element_ptr(self, const: HostConstTable, index_node: ast.expr) -> tuple[str, ConcreteType]:
+        gname, elem_ty, count = self.module.const_list_global(const)
+        index_type = self.info.expression_type(index_node)
+        index = self.convert_scalar(self.expression(index_node), index_type.name, "i64")
+        if not index_type.name.startswith("u"):
+            negative = self.value(f"icmp slt i64 {index}, 0")
+            wrapped = self.value(f"add i64 {index}, {count}")
+            index = self.value(f"select i1 {negative}, i64 {wrapped}, i64 {index}")
+        self.fail_if(self.value(f"icmp uge i64 {index}, {count}"), HostStatus.INDEX_OUT_OF_RANGE)
+        ptr = self.value(f"getelementptr [{count} x {elem_ty}], ptr {gname}, i64 0, i64 {index}")
+        return ptr, element_of(const.value_type)
+
+    def const_dict_find(self, const: HostConstTable, key_node: ast.expr) -> tuple[str, str, str, int, ConcreteType]:
+        _, key_ty, vals_name, val_ty, find_name, count = self.module.const_dict_globals(const)
+        key_type = key_of(const.value_type)
+        if key_type.kind == "str":
+            k_data, k_size = self.str_operand(key_node)
+            idx = self.value(f"call i64 {find_name}(ptr {k_data}, i64 {k_size})")
+        else:
+            k_val = self.typed(key_node, key_type)
+            idx = self.value(f"call i64 {find_name}({key_ty} {k_val})")
+        return idx, vals_name, val_ty, count, element_of(const.value_type)
+
+    def _load_const_str_view(self, view_ptr: str) -> tuple[str, str]:
+        d_ptr = self.value(f"getelementptr {{ ptr, i64 }}, ptr {view_ptr}, i32 0, i32 0")
+        l_ptr = self.value(f"getelementptr {{ ptr, i64 }}, ptr {view_ptr}, i32 0, i32 1")
+        return self.value(f"load ptr, ptr {d_ptr}"), self.value(f"load i64, ptr {l_ptr}")
+
+    def _setup_iter_source(self, source: ast.expr) -> tuple[str, tuple]:
+        """Sets up iteration state for a `range(...)`, `list`, or `Final[list]` expression."""
+        if isinstance(source, ast.Call) and dotted_name(source.func) == "range":
+            i32 = ConcreteType("scalar", "i32")
+            bounds = [self.typed(argument, i32) for argument in source.args]
+            if len(bounds) == 1:
+                start, stop, step = "0", bounds[0], "1"
+            elif len(bounds) == 2:
+                start, stop, step = bounds[0], bounds[1], "1"
+            else:
+                start, stop, step = bounds
+            self.fail_if(self.value(f"icmp eq i32 {step}, 0"), HostStatus.INVALID_RANGE_STEP)
+            induction = self.alloca("i32")
+            self.instruction(f"store i32 {start}, ptr {induction}")
+            return ("range", (induction, stop, step))
+        if (const := self.const_table_of(source)) is not None:
+            gname, elem_ty, count = self.module.const_list_global(const)
+            position = self.alloca("i64")
+            self.instruction(f"store i64 0, ptr {position}")
+            return ("const_list", (gname, elem_ty, count, element_of(const.value_type), position))
+        list_type = self.info.expression_type(source)
+        record = self.container(source)
+        position = self.alloca("i64")
+        self.instruction(f"store i64 0, ptr {position}")
+        return ("list", (record, list_type, position))
+
+    def _source_has_next(self, kind: str, state: tuple) -> str:
+        if kind == "range":
+            induction, stop, step = state
+            index = self.value(f"load i32, ptr {induction}")
+            upward = self.value(f"icmp sgt i32 {step}, 0")
+            below = self.value(f"icmp slt i32 {index}, {stop}")
+            above = self.value(f"icmp sgt i32 {index}, {stop}")
+            return self.value(f"select i1 {upward}, i1 {below}, i1 {above}")
+        if kind == "const_list":
+            _gname, _elem_ty, count, _element, position = state
+            index = self.value(f"load i64, ptr {position}")
+            return self.value(f"icmp ult i64 {index}, {count}")
+        record, _list_type, position = state
+        index = self.value(f"load i64, ptr {position}")
+        return self.value(f"icmp ult i64 {index}, {self.list_size(record)}")
+
+    def _source_bind(self, kind: str, state: tuple, target_name: str) -> None:
+        if kind == "range":
+            induction, _stop, _step = state
+            index = self.value(f"load i32, ptr {induction}")
+            self.instruction(f"store i32 {index}, ptr {self.slots[target_name]}")
+            return
+        if kind == "const_list":
+            gname, elem_ty, count, element, position = state
+            index = self.value(f"load i64, ptr {position}")
+            address = self.value(f"getelementptr [{count} x {elem_ty}], ptr {gname}, i64 0, i64 {index}")
+            if element.kind == "str":
+                data, size = self._load_const_str_view(address)
+                self.copy_str(self.slots[target_name], data, size)
+            else:
+                self.store(self.load(element, address), element, self.slots[target_name])
+            return
+        record, list_type, position = state
+        index = self.value(f"load i64, ptr {position}")
+        element = element_of(list_type)
+        address = self.list_element(record, list_type, index)
+        if element.kind == "str":
+            self.copy_str(self.slots[target_name], self.list_data(address), self.list_size(address))
+        elif _is_owned_opt(element):
+            self.release(self.slots[target_name], element)
+            self.copy_into(self.slots[target_name], address, element)
+        elif self.program.is_place(element):
+            self.instruction(f"store ptr {address}, ptr {self.slots[target_name]}")
+        else:
+            self.store(self.load(element, address), element, self.slots[target_name])
+
+    def _source_advance(self, kind: str, state: tuple) -> None:
+        if kind == "range":
+            induction, _stop, step = state
+            current = self.value(f"load i32, ptr {induction}")
+            self.instruction(f"store i32 {self.value(f'add i32 {current}, {step}')}, ptr {induction}")
+            return
+        if kind == "const_list":
+            _gname, _elem_ty, _count, _element, position = state
+            current = self.value(f"load i64, ptr {position}")
+            self.instruction(f"store i64 {self.value(f'add i64 {current}, 1')}, ptr {position}")
+            return
+        _record, _list_type, position = state
+        current = self.value(f"load i64, ptr {position}")
+        self.instruction(f"store i64 {self.value(f'add i64 {current}, 1')}, ptr {position}")
+
+    def _emit_enum_zip(self, target: ast.expr, iterated: ast.expr, emit_body, orelse: list[ast.stmt]) -> None:
+        assert isinstance(iterated, ast.Call) and isinstance(target, ast.Tuple)
+        names = [item.id for item in target.elts]  # type: ignore[attr-defined]
+        func_name = dotted_name(iterated.func)
+        header, body, latch, otherwise, done = (
+            self.label(hint) for hint in ("for", "forbody", "forlatch", "forelse", "endfor")
+        )
+        if func_name == "enumerate":
+            i32 = ConcreteType("scalar", "i32")
+            start = self.typed(iterated.args[1], i32) if len(iterated.args) == 2 else "0"
+            counter = self.alloca("i32")
+            self.instruction(f"store i32 {start}, ptr {counter}")
+            src_kind, src_state = self._setup_iter_source(iterated.args[0])
+            self.jump(header)
+            self.start(header)
+            self.branch_on(self._source_has_next(src_kind, src_state), body, otherwise)
+            self.start(body)
+            self.instruction(f"store i32 {self.value(f'load i32, ptr {counter}')}, ptr {self.slots[names[0]]}")
+            self._source_bind(src_kind, src_state, names[1])
+            self.loops.append((latch, done, len(self.scopes)))
+            emit_body(latch)
+            self.loops.pop()
+            self.jump(latch)
+            self.start(latch)
+            cur_cnt = self.value(f"load i32, ptr {counter}")
+            self.instruction(f"store i32 {self.value(f'add i32 {cur_cnt}, 1')}, ptr {counter}")
+            self._source_advance(src_kind, src_state)
+            self.jump(header)
+        else:
+            sources = [self._setup_iter_source(arg) for arg in iterated.args]
+            self.jump(header)
+            self.start(header)
+            for idx, (src_kind, src_state) in enumerate(sources):
+                next_check = body if idx + 1 == len(sources) else self.label("zipchk")
+                self.branch_on(self._source_has_next(src_kind, src_state), next_check, otherwise)
+                if idx + 1 < len(sources):
+                    self.start(next_check)
+            self.start(body)
+            for (src_kind, src_state), name in zip(sources, names, strict=True):
+                self._source_bind(src_kind, src_state, name)
+            self.loops.append((latch, done, len(self.scopes)))
+            emit_body(latch)
+            self.loops.pop()
+            self.jump(latch)
+            self.start(latch)
+            for src_kind, src_state in sources:
+                self._source_advance(src_kind, src_state)
+            self.jump(header)
+        self.start(otherwise)
+        self.block(orelse)
+        self.jump(done)
+        self.start(done)
+
+    def assign_listcomp(self, target: ast.expr, comp: ast.ListComp) -> None:
+        """Builds a list comprehension into a fresh record before replacing `target`."""
+        list_type = self.local_or_expression_type(target)
+        built = self.owned_record(list_type)
+        self.release(built, list_type)
+        self._fill_listcomp(built, list_type, comp)
+        record = self.container(target)
+        self.release(record, list_type)
+        self.move(record, built, list_type)
+
+    def _fill_listcomp(self, built: str, list_type: ConcreteType, comp: ast.ListComp) -> None:
+        element = element_of(list_type)
+        gen = comp.generators[0]
+
+        def emit_item(latch: str) -> None:
+            for cond in gen.ifs:
+                passed = self.label("lcif")
+                self.branch_on(self.condition(cond), passed, latch)
+                self.start(passed)
+            if element.kind == "str":
+                tmp = self.owned_str()
+                data, str_size = self.str_operand(comp.elt)
+                self.copy_str(tmp, data, str_size)
+                size = self.list_size(built)
+                grown = self.value(f"add i64 {size}, 1")
+                self.reserve(built, grown, list_type)
+                slot = self.list_element(built, list_type, size)
+                self.instruction(f"store %vh.list zeroinitializer, ptr {slot}")
+                self.move(slot, tmp, element)
+                self.instruction(f"store i64 {grown}, ptr {self.list_size_pointer(built)}")
+            elif _is_owned_opt(element):
+                tmp = self.owned_record(element)
+                self.store_optional_str(tmp, comp.elt)
+                size = self.list_size(built)
+                grown = self.value(f"add i64 {size}, 1")
+                self.reserve(built, grown, list_type)
+                slot = self.list_element(built, list_type, size)
+                self.instruction(f"store {self.module.memory_type(element)} zeroinitializer, ptr {slot}")
+                self.move(slot, tmp, element)
+                self.instruction(f"store i64 {grown}, ptr {self.list_size_pointer(built)}")
+            elif self.program.is_place(element):
+                source = self.instance(comp.elt)
+                size = self.list_size(built)
+                grown = self.value(f"add i64 {size}, 1")
+                self.reserve(built, grown, list_type)
+                self.move(self.list_element(built, list_type, size), source, element)
+                self.instruction(f"store i64 {grown}, ptr {self.list_size_pointer(built)}")
+            else:
+                value = self.typed(comp.elt, element)
+                size = self.list_size(built)
+                grown = self.value(f"add i64 {size}, 1")
+                self.reserve(built, grown, list_type)
+                self.store(value, element, self.list_element(built, list_type, size))
+                self.instruction(f"store i64 {grown}, ptr {self.list_size_pointer(built)}")
+
+        iterated = gen.iter
+        if isinstance(iterated, ast.Call) and dotted_name(iterated.func) in {"enumerate", "zip"}:
+            self._emit_enum_zip(gen.target, iterated, emit_item, [])
+        elif (
+            not (isinstance(iterated, ast.Call) and dotted_name(iterated.func) == "range")
+            and self.info.expression_type(iterated).kind == "dict"
+        ):
+            view = iterated.func.attr if isinstance(iterated, ast.Call) else "keys"  # type: ignore[attr-defined]
+            container = iterated.func.value if isinstance(iterated, ast.Call) else iterated  # type: ignore[attr-defined]
+            dict_type = self.info.expression_type(container)
+            record = self.container(container)
+            size_pointer = self.value(f"getelementptr %vh.dict, ptr {record}, i32 0, i32 1")
+            used_pointer = self.value(f"getelementptr %vh.dict, ptr {record}, i32 0, i32 2")
+            size = self.value(f"load i64, ptr {size_pointer}")
+            position = self.alloca("i64")
+            self.instruction(f"store i64 0, ptr {position}")
+            header, live, body, latch, done = (
+                self.label(hint) for hint in ("lcfor", "lcentry", "lcbody", "lclatch", "lcend")
+            )
+            self.jump(header)
+            self.start(header)
+            current = self.value(f"load i64, ptr {size_pointer}")
+            self.fail_if(self.value(f"icmp ne i64 {current}, {size}"), HostStatus.CONTAINER_CHANGED)
+            index = self.value(f"load i64, ptr {position}")
+            used = self.value(f"load i64, ptr {used_pointer}")
+            self.branch_on(self.value(f"icmp ult i64 {index}, {used}"), live, done)
+            self.start(live)
+            hash_pointer = self.dict_member(container, index, 0)
+            removed = self.value(f"icmp eq i64 {self.value(f'load i64, ptr {hash_pointer}')}, -1")
+            self.branch_on(removed, latch, body)
+            self.start(body)
+            if view == "items":
+                assert isinstance(gen.target, ast.Tuple)
+                names = [item.id for item in gen.target.elts]  # type: ignore[attr-defined]
+                bound = [(names[0], 1, key_of(dict_type)), (names[1], 2, element_of(dict_type))]
+            else:
+                assert isinstance(gen.target, ast.Name)
+                member = 1 if view == "keys" else 2
+                bound = [(gen.target.id, member, key_of(dict_type) if member == 1 else element_of(dict_type))]
+            for name, member, member_type in bound:
+                pointer = self.dict_member(container, index, member)
+                if member_type.kind == "str":
+                    self.copy_str(self.slots[name], self.list_data(pointer), self.list_size(pointer))
+                elif self.program.is_place(member_type):
+                    self.instruction(f"store ptr {pointer}, ptr {self.slots[name]}")
+                else:
+                    self.store(self.load(member_type, pointer), member_type, self.slots[name])
+            emit_item(latch)
+            self.jump(latch)
+            self.start(latch)
+            cur = self.value(f"load i64, ptr {position}")
+            self.instruction(f"store i64 {self.value(f'add i64 {cur}, 1')}, ptr {position}")
+            self.jump(header)
+            self.start(done)
+        else:
+            assert isinstance(gen.target, ast.Name)
+            src_kind, src_state = self._setup_iter_source(iterated)
+            header, body, latch, done = (self.label(hint) for hint in ("lcfor", "lcbody", "lclatch", "lcend"))
+            self.jump(header)
+            self.start(header)
+            self.branch_on(self._source_has_next(src_kind, src_state), body, done)
+            self.start(body)
+            self._source_bind(src_kind, src_state, gen.target.id)
+            emit_item(latch)
+            self.jump(latch)
+            self.start(latch)
+            self._source_advance(src_kind, src_state)
+            self.jump(header)
+            self.start(done)
 
     def list_loop(self, statement: ast.For) -> None:
         # Like Python's list iterator, each step reads the current length and data, so the body may change the list.
         assert isinstance(statement.target, ast.Name)
+        if (const := self.const_table_of(statement.iter)) is not None:
+            gname, elem_ty, count = self.module.const_list_global(const)
+            element = element_of(const.value_type)
+            position = self.alloca("i64")
+            self.instruction(f"store i64 0, ptr {position}")
+            header, body, latch, otherwise, done = (
+                self.label(hint) for hint in ("for", "forbody", "forlatch", "forelse", "endfor")
+            )
+            self.jump(header)
+            self.start(header)
+            index = self.value(f"load i64, ptr {position}")
+            self.branch_on(self.value(f"icmp ult i64 {index}, {count}"), body, otherwise)
+            self.start(body)
+            address = self.value(f"getelementptr [{count} x {elem_ty}], ptr {gname}, i64 0, i64 {index}")
+            if element.kind == "str":
+                data, size = self._load_const_str_view(address)
+                self.copy_str(self.slots[statement.target.id], data, size)
+            else:
+                self.store(self.load(element, address), element, self.slots[statement.target.id])
+            self.loops.append((latch, done, len(self.scopes)))
+            self.block(statement.body)
+            self.loops.pop()
+            self.jump(latch)
+            self.start(latch)
+            current = self.value(f"load i64, ptr {position}")
+            self.instruction(f"store i64 {self.value(f'add i64 {current}, 1')}, ptr {position}")
+            self.jump(header)
+            self.start(otherwise)
+            self.block(statement.orelse)
+            self.jump(done)
+            self.start(done)
+            return
         list_type = self.info.expression_type(statement.iter)
         record = self.container(statement.iter)
         position = self.alloca("i64")
@@ -1579,7 +3124,12 @@ class _FunctionEmitter:
         self.start(body)
         element = element_of(list_type)
         address = self.list_element(record, list_type, index)
-        if self.program.is_place(element):
+        if element.kind == "str":
+            self.copy_str(self.slots[statement.target.id], self.list_data(address), self.list_size(address))
+        elif _is_owned_opt(element):
+            self.release(self.slots[statement.target.id], element)
+            self.copy_into(self.slots[statement.target.id], address, element)
+        elif self.program.is_place(element):
             self.instruction(f"store ptr {address}, ptr {self.slots[statement.target.id]}")
         else:
             self.store(self.load(element, address), element, self.slots[statement.target.id])
@@ -1605,6 +3155,83 @@ class _FunctionEmitter:
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             data, size = self.module.string(node.value)
             return data, str(size)
+        if (const := self.const_table_of(node)) is not None and const.value_type.kind == "str":
+            data, size = self.module.string(str(const.value))
+            return data, str(size)
+        if isinstance(node, ast.Subscript) and self.info.expression_type(node.value).kind == "str":
+            s_data, s_size = self.str_operand(node.value)
+            cp_len = self.value(f"call i64 {self.module.str_length_function()}(ptr {s_data}, i64 {s_size})")
+            record = self.owned_str()
+            if isinstance(node.slice, ast.Slice):
+                if node.slice.lower is None:
+                    lo = "0"
+                else:
+                    lt = self.info.expression_type(node.slice.lower)
+                    lo = self.convert_scalar(self.expression(node.slice.lower), lt.name, "i64")
+                    lo_neg = self.value(f"icmp slt i64 {lo}, 0")
+                    lo = self.value(f"select i1 {lo_neg}, i64 {self.value(f'add i64 {lo}, {cp_len}')}, i64 {lo}")
+                    lo_lt0 = self.value(f"icmp slt i64 {lo}, 0")
+                    lo = self.value(f"select i1 {lo_lt0}, i64 0, i64 {lo}")
+                    lo_gt = self.value(f"icmp sgt i64 {lo}, {cp_len}")
+                    lo = self.value(f"select i1 {lo_gt}, i64 {cp_len}, i64 {lo}")
+                if node.slice.upper is None:
+                    hi = cp_len
+                else:
+                    ut = self.info.expression_type(node.slice.upper)
+                    hi = self.convert_scalar(self.expression(node.slice.upper), ut.name, "i64")
+                    hi_neg = self.value(f"icmp slt i64 {hi}, 0")
+                    hi = self.value(f"select i1 {hi_neg}, i64 {self.value(f'add i64 {hi}, {cp_len}')}, i64 {hi}")
+                    hi_lt0 = self.value(f"icmp slt i64 {hi}, 0")
+                    hi = self.value(f"select i1 {hi_lt0}, i64 0, i64 {hi}")
+                    hi_gt = self.value(f"icmp sgt i64 {hi}, {cp_len}")
+                    hi = self.value(f"select i1 {hi_gt}, i64 {cp_len}, i64 {hi}")
+            else:
+                it = self.info.expression_type(node.slice)
+                idx = self.convert_scalar(self.expression(node.slice), it.name, "i64")
+                if not it.name.startswith("u"):
+                    neg = self.value(f"icmp slt i64 {idx}, 0")
+                    idx = self.value(f"select i1 {neg}, i64 {self.value(f'add i64 {idx}, {cp_len}')}, i64 {idx}")
+                self.fail_if(self.value(f"icmp uge i64 {idx}, {cp_len}"), HostStatus.INDEX_OUT_OF_RANGE)
+                lo = idx
+                hi = self.value(f"add i64 {idx}, 1")
+            st = self.value(
+                f"call i32 {self.module.str_slice_bytes_function()}(ptr {s_data}, i64 {s_size}, "
+                f"i64 {lo}, i64 {hi}, ptr {record}, ptr {self.allocator()})"
+            )
+            self.propagate(st)
+            return self.list_data(record), self.list_size(record)
+        if isinstance(node, ast.Subscript) and (const := self.const_table_of(node.value)) is not None:
+            if const.value_type.kind == "list":
+                ptr, _ = self.const_list_element_ptr(const, node.slice)
+                return self._load_const_str_view(ptr)
+            if const.value_type.kind == "dict":
+                idx, vals_name, val_ty, count, _ = self.const_dict_find(const, node.slice)
+                self.fail_if(self.value(f"icmp slt i64 {idx}, 0"), HostStatus.KEY_NOT_FOUND)
+                ptr = self.value(f"getelementptr [{count} x {val_ty}], ptr {vals_name}, i64 0, i64 {idx}")
+                return self._load_const_str_view(ptr)
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "get"
+            and (const := self.const_table_of(node.func.value)) is not None
+        ):
+            idx, vals_name, val_ty, count, _ = self.const_dict_find(const, node.args[0])
+            data_slot, size_slot = self.alloca("ptr"), self.alloca("i64")
+            hit, miss, done = self.label("cdhit"), self.label("cdmiss"), self.label("cdend")
+            self.branch_on(self.value(f"icmp sge i64 {idx}, 0"), hit, miss)
+            self.start(hit)
+            ptr = self.value(f"getelementptr [{count} x {val_ty}], ptr {vals_name}, i64 0, i64 {idx}")
+            hd, hs = self._load_const_str_view(ptr)
+            self.instruction(f"store ptr {hd}, ptr {data_slot}")
+            self.instruction(f"store i64 {hs}, ptr {size_slot}")
+            self.jump(done)
+            self.start(miss)
+            md, ms = self.str_operand(node.args[1])
+            self.instruction(f"store ptr {md}, ptr {data_slot}")
+            self.instruction(f"store i64 {ms}, ptr {size_slot}")
+            self.jump(done)
+            self.start(done)
+            return self.value(f"load ptr, ptr {data_slot}"), self.value(f"load i64, ptr {size_slot}")
         if isinstance(node, ast.IfExp):
             data_slot, size_slot = self.alloca("ptr"), self.alloca("i64")
             then_label, else_label, done = self.label("ifexp"), self.label("ifelse"), self.label("ifend")
@@ -1621,6 +3248,43 @@ class _FunctionEmitter:
             record = self.owned_str()
             self.instruction(f"store i64 0, ptr {self.list_size_pointer(record)}")
             self.append_str(record, node)
+        elif isinstance(node, ast.Call):
+            str_type = ConcreteType("str", "str")
+            if (
+                isinstance(node.func, ast.Attribute)
+                and id(node.func.value) in self.info.expressions
+                and self.info.expression_type(node.func.value).kind == "list"
+                and node.func.attr == "pop"
+            ):
+                list_type = self.info.expression_type(node.func.value)
+                record = self.owned_str()
+                self.release(record, str_type)
+                container, elem_ptr, index, size = self.list_pop_prepare(node.func.value, list_type, node)
+                self.move(record, elem_ptr, str_type)
+                self.list_pop_finish(container, list_type, index, size)
+            elif (
+                isinstance(node.func, ast.Attribute)
+                and id(node.func.value) in self.info.expressions
+                and self.info.expression_type(node.func.value).kind == "str"
+                and node.func.attr in {"strip", "lower", "upper", "replace"}
+            ):
+                record = self.owned_str()
+                self.release(record, str_type)
+                self.str_returning_method(node, record)
+            elif (
+                isinstance(node.func, ast.Attribute)
+                and id(node.func.value) in self.info.expressions
+                and self.info.expression_type(node.func.value).kind == "dict"
+                and node.func.attr in {"get", "pop"}
+            ):
+                record = self.owned_str()
+                self.release(record, str_type)
+                self.dict_str_method(node, record)
+            else:
+                callee = self.program.functions[_call_name(node)]
+                record = self.owned_str()
+                self.release(record, str_type)
+                self.function_call(callee, node, record)
         else:
             record = self.str_record(node)
         return self.list_data(record), self.list_size(record)
@@ -1638,12 +3302,197 @@ class _FunctionEmitter:
             return self.list_data(record), self.list_size(record)
         return self.str_operand(node)
 
-    def str_record(self, node: ast.expr) -> str:
-        """The record of a str local or str field."""
+    def str_record(self, node: ast.expr, store: bool = False) -> str:
+        """The record of a str local, str field, or str element of a list or dict."""
 
         if isinstance(node, ast.Name) and node.id in self.slots:
+            slot_type = self.info.local_types[node.id]
+            if _is_owned_opt(slot_type):
+                return self.value(
+                    f"getelementptr {self.module.memory_type(slot_type)}, ptr {self.slots[node.id]}, i32 0, i32 1"
+                )
             return self.slots[node.id]
+        if isinstance(node, ast.Subscript):
+            container_type = self.info.expression_type(node.value)
+            if container_type.kind == "list":
+                return self.list_index(node, self.container(node.value), container_type)
+            if container_type.kind == "dict":
+                return self.dict_value(node, store=store)
         return self.container(node)
+
+    def target_slot_type(self, target: ast.expr) -> ConcreteType:
+        if isinstance(target, ast.Name) and target.id in self.info.local_types:
+            return self.info.local_types[target.id]
+        if isinstance(target, ast.Subscript) and id(target.value) in self.info.expressions:
+            container_type = self.info.expression_type(target.value)
+            if container_type.kind in {"list", "dict"}:
+                return element_of(container_type)
+        if id(target) in self.info.expressions:
+            return self.info.expression_type(target)
+        return ConcreteType("none", "None")
+
+    def optional_str_address(self, node: ast.expr, store: bool = False) -> str:
+        """Returns a pointer to `{ i8, %vh.list }` for an Optional[str] (or coerced str/None) expression."""
+
+        opt_str = ConcreteType("optional", "Optional", (ConcreteType("str", "str"),))
+        if isinstance(node, ast.Name) and node.id in self.slots:
+            return self.slots[node.id]
+        if isinstance(node, ast.Subscript):
+            container_type = self.info.expression_type(node.value)
+            if container_type.kind == "list":
+                return self.list_index(node, self.container(node.value), container_type)
+            if container_type.kind == "dict":
+                return self.dict_value(node, store=store)
+        if store:
+            return self.container(node)
+        node_type = self.info.expression_type(node)
+        if node_type.kind == "none":
+            return self.owned_record(opt_str)
+        if node_type.kind == "str":
+            record = self.owned_record(opt_str)
+            data, size = self.str_operand(node)
+            inner = self.value(f"getelementptr {self.module.memory_type(opt_str)}, ptr {record}, i32 0, i32 1")
+            self.copy_str(inner, data, size)
+            self.instruction(f"store i8 1, ptr {record}")
+            return record
+        if isinstance(node, ast.IfExp):
+            record = self.owned_record(opt_str)
+            then_label, else_label, done = self.label("ifexp"), self.label("ifelse"), self.label("ifend")
+            self.branch_on(self.condition(node.test), then_label, else_label)
+            for label, branch in ((then_label, node.body), (else_label, node.orelse)):
+                self.start(label)
+                self.store_optional_str(record, branch)
+                self.jump(done)
+            self.start(done)
+            return record
+        if isinstance(node, ast.Call):
+            callee = self.program.functions[_call_name(node)]
+            record = self.owned_record(opt_str)
+            self.release(record, opt_str)
+            self.function_call(callee, node, record)
+            return record
+        return self.container(node)
+
+    def store_optional_str(self, dest: str, value: ast.expr) -> None:
+        """Evaluates `value` into a fresh Optional[str], releases `dest`, and moves it in (alias-safe)."""
+
+        opt_str = ConcreteType("optional", "Optional", (ConcreteType("str", "str"),))
+        tmp = self.owned_record(opt_str)
+        self.release(tmp, opt_str)
+        value_type = self.info.expression_type(value)
+        if value_type.kind == "none":
+            pass
+        elif value_type.kind == "str":
+            data, size = self.str_operand(value)
+            inner = self.value(f"getelementptr {self.module.memory_type(opt_str)}, ptr {tmp}, i32 0, i32 1")
+            self.copy_str(inner, data, size)
+            self.instruction(f"store i8 1, ptr {tmp}")
+        elif isinstance(value, ast.IfExp):
+            then_label, else_label, done = self.label("ifexp"), self.label("ifelse"), self.label("ifend")
+            self.branch_on(self.condition(value.test), then_label, else_label)
+            for label, branch in ((then_label, value.body), (else_label, value.orelse)):
+                self.start(label)
+                self.store_optional_str(tmp, branch)
+                self.jump(done)
+            self.start(done)
+        elif isinstance(value, ast.Call):
+            callee = self.program.functions[_call_name(value)]
+            self.function_call(callee, value, tmp)
+        else:
+            source = self.optional_str_address(value)
+            self.copy_into(tmp, source, opt_str)
+        self.release(dest, opt_str)
+        self.move(dest, tmp, opt_str)
+
+    def assign_optional_str(self, target: ast.expr, value: ast.expr) -> None:
+        opt_str = ConcreteType("optional", "Optional", (ConcreteType("str", "str"),))
+        tmp = self.owned_record(opt_str)
+        self.store_optional_str(tmp, value)
+        dest = self.optional_str_address(target, store=True)
+        self.release(dest, opt_str)
+        self.move(dest, tmp, opt_str)
+
+    def optional_has_value(self, node: ast.expr) -> str:
+        value_type = self.info.expression_type(node)
+        if value_type.kind == "none":
+            return "false"
+        if value_type.kind != "optional":
+            if value_type.kind == "str":
+                self.str_operand(node)
+            else:
+                self.expression(node)
+            return "true"
+        if _is_niche_opt(value_type):
+            return self.value(f"icmp ne i64 {self.expression(node)}, 0")
+        if _is_owned_opt(value_type):
+            ptr = self.optional_str_address(node)
+            tag = self.value(f"load i8, ptr {ptr}")
+            return self.value(f"icmp ne i8 {tag}, 0")
+        return self.extract(self.expression(node), value_type, 0)
+
+    def optional_equal(self, left_node: ast.expr, right_node: ast.expr, opt_type: ConcreteType) -> str:
+        inner = element_of(opt_type)
+        if _is_niche_opt(opt_type):
+            left = self.typed(left_node, opt_type)
+            right = self.typed(right_node, opt_type)
+            return self.value(f"icmp eq i64 {left}, {right}")
+        slot = self.alloca("i1")
+        if _is_owned_opt(opt_type):
+            l_ptr = self.optional_str_address(left_node)
+            r_ptr = self.optional_str_address(right_node)
+            l_has = self.value(f"icmp ne i8 {self.value(f'load i8, ptr {l_ptr}')}, 0")
+            r_has = self.value(f"icmp ne i8 {self.value(f'load i8, ptr {r_ptr}')}, 0")
+            both = self.value(f"and i1 {l_has}, {r_has}")
+            neither = self.value(f"and i1 {self.value(f'xor i1 {l_has}, true')}, {self.value(f'xor i1 {r_has}, true')}")
+            cmp_label, fast_label, done = self.label("opt_eq"), self.label("opt_fast"), self.label("opt_done")
+            self.branch_on(both, cmp_label, fast_label)
+            self.start(cmp_label)
+            mem = self.module.memory_type(opt_type)
+            l_str = self.value(f"getelementptr {mem}, ptr {l_ptr}, i32 0, i32 1")
+            r_str = self.value(f"getelementptr {mem}, ptr {r_ptr}, i32 0, i32 1")
+            eq = self.value(
+                f"call i1 {self.module.str_equal_function()}(ptr {self.list_data(l_str)}, i64 {self.list_size(l_str)}, "
+                f"ptr {self.list_data(r_str)}, i64 {self.list_size(r_str)})"
+            )
+            self.instruction(f"store i1 {eq}, ptr {slot}")
+            self.jump(done)
+            self.start(fast_label)
+            self.instruction(f"store i1 {neither}, ptr {slot}")
+            self.jump(done)
+            self.start(done)
+            return self.value(f"load i1, ptr {slot}")
+        left = self.typed(left_node, opt_type)
+        right = self.typed(right_node, opt_type)
+        l_has = self.extract(left, opt_type, 0)
+        r_has = self.extract(right, opt_type, 0)
+        both = self.value(f"and i1 {l_has}, {r_has}")
+        neither = self.value(f"and i1 {self.value(f'xor i1 {l_has}, true')}, {self.value(f'xor i1 {r_has}, true')}")
+        cmp_label, fast_label, done = self.label("opt_eq"), self.label("opt_fast"), self.label("opt_done")
+        self.branch_on(both, cmp_label, fast_label)
+        self.start(cmp_label)
+        lv = self.extract(left, opt_type, 1)
+        rv = self.extract(right, opt_type, 1)
+        eq = self.value_equal(lv, rv, inner)
+        self.instruction(f"store i1 {eq}, ptr {slot}")
+        self.jump(done)
+        self.start(fast_label)
+        self.instruction(f"store i1 {neither}, ptr {slot}")
+        self.jump(done)
+        self.start(done)
+        return self.value(f"load i1, ptr {slot}")
+
+    def value_equal(self, left: str, right: str, value_type: ConcreteType) -> str:
+        if value_type.kind == "scalar":
+            return self.compare_scalar("eq", left, right, value_type.name)
+        if value_type.kind in {"handle", "enum"}:
+            return self.value(f"icmp eq {self.module.memory_type(value_type)} {left}, {right}")
+        acc = "true"
+        for index, member in enumerate(self.member_types(value_type)):
+            item_eq = self.value_equal(
+                self.extract(left, value_type, index), self.extract(right, value_type, index), member
+            )
+            acc = self.value(f"and i1 {acc}, {item_eq}")
+        return acc
 
     def append_str(self, record: str, node: ast.expr, spec: FormatSpec | None = None) -> None:
         """Appends the str expression `node` to `record`, which nothing in `node` reads, padded under `spec`."""
@@ -1709,8 +3558,52 @@ class _FunctionEmitter:
         self.instruction(f"store i64 {size}, ptr {self.list_size_pointer(record)}")
 
     def assign_str(self, target: ast.expr, value: ast.expr) -> None:
+        if isinstance(target, ast.Subscript):
+            # Evaluate and copy the value before resolving the subscript, because inserting a dict key can move
+            # entries and invalidate pointers into the same dict.
+            str_type = ConcreteType("str", "str")
+            tmp = self.owned_str()
+            data, size = self.str_operand(value)
+            self.copy_str(tmp, data, size)
+            dest = self.str_record(target, store=True)
+            self.release(dest, str_type)
+            self.move(dest, tmp, str_type)
+            return
         data, size = self.str_operand(value)
         self.copy_str(self.str_record(target), data, size)
+
+    def dict_str_method(self, node: ast.Call, record: str) -> None:
+        assert isinstance(node.func, ast.Attribute)
+        container, method = node.func.value, node.func.attr
+        dict_type = self.info.expression_type(container)
+        str_type = ConcreteType("str", "str")
+        key = self.dict_key(node.args[0], dict_type)
+        default_tmp = None
+        if len(node.args) == 2:
+            default_tmp = self.owned_str()
+            d_data, d_size = self.str_operand(node.args[1])
+            self.copy_str(default_tmp, d_data, d_size)
+        index = self.dict_call("Find", container, key)
+        if default_tmp is None:
+            self.fail_if(self.value(f"icmp slt i64 {index}, 0"), HostStatus.KEY_NOT_FOUND)
+            self.move(record, self.dict_member(container, index, 2), str_type)
+            self.dict_call("Remove", container, key, self.allocator())
+            return
+        hit, miss, done = self.label("dicthit"), self.label("dictmiss"), self.label("dictend")
+        self.branch_on(self.value(f"icmp sge i64 {index}, 0"), hit, miss)
+        self.start(hit)
+        value_ptr = self.dict_member(container, index, 2)
+        if method == "pop":
+            self.move(record, value_ptr, str_type)
+            self.dict_call("Remove", container, key, self.allocator())
+        else:
+            self.copy_str(record, self.list_data(value_ptr), self.list_size(value_ptr))
+        self.release(default_tmp, str_type)
+        self.jump(done)
+        self.start(miss)
+        self.move(record, default_tmp, str_type)
+        self.jump(done)
+        self.start(done)
 
     def str_equal(self, left: ast.expr, right: ast.expr) -> str:
         left_data, left_size = self.stable_str_operand(left, [right])
@@ -1721,6 +3614,48 @@ class _FunctionEmitter:
     def str_length(self, node: ast.expr) -> str:
         data, size = self.str_operand(node)
         return self.value(f"call i64 {self.module.str_length_function()}(ptr {data}, i64 {size})")
+
+    def str_returning_method(self, node: ast.Call, record: str) -> None:
+        assert isinstance(node.func, ast.Attribute)
+        method = node.func.attr
+        s_data, s_size = self.stable_str_operand(node.func.value, list(node.args))
+        if method == "strip":
+            fn = self.module.str_strip_function()
+            status = self.value(f"call i32 {fn}(ptr {s_data}, i64 {s_size}, ptr {record}, ptr {self.allocator()})")
+            self.propagate(status)
+            return
+        if method in {"lower", "upper"}:
+            fn = self.module.str_case_function()
+            upper = "true" if method == "upper" else "false"
+            status = self.value(
+                f"call i32 {fn}(ptr {s_data}, i64 {s_size}, i1 {upper}, ptr {record}, ptr {self.allocator()})"
+            )
+            self.propagate(status)
+            return
+        assert method == "replace"
+        o_data, o_size = self.stable_str_operand(node.args[0], [node.args[1]])
+        n_data, n_size = self.str_operand(node.args[1])
+        fn = self.module.str_replace_function()
+        status = self.value(
+            f"call i32 {fn}(ptr {s_data}, i64 {s_size}, ptr {o_data}, i64 {o_size}, "
+            f"ptr {n_data}, i64 {n_size}, ptr {record}, ptr {self.allocator()})"
+        )
+        self.propagate(status)
+
+    def str_scalar_method(self, node: ast.Call) -> str:
+        assert isinstance(node.func, ast.Attribute)
+        method = node.func.attr
+        s_data, s_size = self.stable_str_operand(node.func.value, list(node.args))
+        a_data, a_size = self.str_operand(node.args[0])
+        if method == "startswith":
+            fn = self.module.str_startswith_function()
+            return self.value(f"call i1 {fn}(ptr {s_data}, i64 {s_size}, ptr {a_data}, i64 {a_size})")
+        if method == "endswith":
+            fn = self.module.str_endswith_function()
+            return self.value(f"call i1 {fn}(ptr {s_data}, i64 {s_size}, ptr {a_data}, i64 {a_size})")
+        assert method == "find"
+        fn = self.module.str_find_function()
+        return self.value(f"call i32 {fn}(ptr {s_data}, i64 {s_size}, ptr {a_data}, i64 {a_size})")
 
     # Dicts: a `%vh.dict` record in a class field, changed only through VernonRuntime; entries are
     # `{ i64 hash, K key, V value }`, and a removed entry's hash is all ones.
@@ -1925,6 +3860,98 @@ class _FunctionEmitter:
         self.release_elements(container)
         self.instruction(f"store i64 0, ptr {self.list_size_pointer(self.container(container))}")
 
+    def assign_list_display(self, target: ast.expr, display: ast.List) -> None:
+        """Builds a non-empty list display into a fresh record before replacing the target, so expressions that read
+        the target stay valid and an error leaves the target intact."""
+
+        list_type = self.local_or_expression_type(target)
+        built = self.owned_record(list_type)
+        self.release(built, list_type)
+        self._fill_list_display(built, list_type, display)
+        record = self.container(target)
+        self.release(record, list_type)
+        self.move(record, built, list_type)
+
+    def _fill_list_display(self, built: str, list_type: ConcreteType, display: ast.List) -> None:
+        element = element_of(list_type)
+        self.reserve(built, str(len(display.elts)), list_type)
+        size_pointer = self.list_size_pointer(built)
+        self.instruction(f"store i64 0, ptr {size_pointer}")
+        for index, item in enumerate(display.elts):
+            if self.program.is_place(element):
+                source = self.instance(item)
+                slot = self.list_element(built, list_type, str(index))
+                self.move(slot, source, element)
+                self.instruction(f"store i64 {index + 1}, ptr {size_pointer}")
+            elif element.kind == "str":
+                data, str_size = self.str_operand(item)
+                slot = self.list_element(built, list_type, str(index))
+                self.instruction(f"store %vh.list zeroinitializer, ptr {slot}")
+                self.instruction(f"store i64 {index + 1}, ptr {size_pointer}")
+                self.copy_str(slot, data, str_size)
+            elif _is_owned_opt(element):
+                slot = self.list_element(built, list_type, str(index))
+                self.instruction(f"store {self.module.memory_type(element)} zeroinitializer, ptr {slot}")
+                self.instruction(f"store i64 {index + 1}, ptr {size_pointer}")
+                self.store_optional_str(slot, item)
+            else:
+                value = self.typed(item, element)
+                slot = self.list_element(built, list_type, str(index))
+                self.store(value, element, slot)
+                self.instruction(f"store i64 {index + 1}, ptr {size_pointer}")
+
+    def assign_dict_display(self, target: ast.expr, display: ast.Dict) -> None:
+        """Builds a non-empty dict display into a fresh record before replacing the target, in source order."""
+
+        dict_type = self.local_or_expression_type(target)
+        built = self.owned_record(dict_type)
+        self.release(built, dict_type)
+        self._fill_dict_display(built, dict_type, display)
+        record = self.container(target)
+        self.release(record, dict_type)
+        self.move(record, built, dict_type)
+
+    def _fill_dict_display(self, built: str, dict_type: ConcreteType, display: ast.Dict) -> None:
+        key_type, element = key_of(dict_type), element_of(dict_type)
+        entry_type = self.module.memory_type(dict_entry(dict_type))
+        layout_name = self.module.dict_layout(dict_type)
+        insert = self.module.dict_runtime("Insert")
+        for key_node, val_node in zip(display.keys, display.values, strict=True):
+            assert key_node is not None
+            if key_type.kind == "str":
+                key_tmp = self.owned_str()
+                k_data, k_size = self.str_operand(key_node)
+                self.copy_str(key_tmp, k_data, k_size)
+                key_ptr = key_tmp
+            else:
+                key_ptr = self.dict_key(key_node, dict_type)
+            if self.program.is_place(element):
+                val_source = self.instance(val_node)
+            elif element.kind == "str":
+                val_source = self.owned_str()
+                v_data, v_size = self.str_operand(val_node)
+                self.copy_str(val_source, v_data, v_size)
+            elif _is_owned_opt(element):
+                val_source = self.owned_record(element)
+                self.store_optional_str(val_source, val_node)
+            else:
+                val_source = self.typed(val_node, element)
+            out = self.alloca("i64")
+            self.propagate(
+                self.value(
+                    f"call i32 {insert}(ptr {built}, ptr {key_ptr}, ptr {layout_name}, ptr {self.allocator()}, ptr {out})"
+                )
+            )
+            entries = self.value(f"inttoptr i64 {self.value(f'load i64, ptr {built}')} to ptr")
+            entry = self.value(f"getelementptr {entry_type}, ptr {entries}, i64 {self.value(f'load i64, ptr {out}')}")
+            dest = self.value(f"getelementptr {entry_type}, ptr {entry}, i32 0, i32 2")
+            if self.module.owns_memory(element):
+                self.release(dest, element)
+            if self.program.is_place(element) or element.kind == "str" or _is_owned_opt(element):
+                self.move(dest, val_source, element)
+            else:
+                self.store(val_source, element, dest)
+
     def dict_clear(self, container: ast.expr) -> None:
         self.release_elements(container)
         self.dict_call("Clear", container, None, self.allocator())
@@ -1932,6 +3959,21 @@ class _FunctionEmitter:
     def dict_method(self, node: ast.Call) -> str:
         assert isinstance(node.func, ast.Attribute)
         container, method = node.func.value, node.func.attr
+        if (const := self.const_table_of(container)) is not None and method == "get":
+            idx, vals_name, val_ty, count, value_type = self.const_dict_find(const, node.args[0])
+            default = self.typed(node.args[1], value_type)
+            slot = self.alloca(self.module.memory_type(value_type))
+            hit, miss, done = self.label("dicthit"), self.label("dictmiss"), self.label("dictend")
+            self.branch_on(self.value(f"icmp sge i64 {idx}, 0"), hit, miss)
+            self.start(hit)
+            ptr = self.value(f"getelementptr [{count} x {val_ty}], ptr {vals_name}, i64 0, i64 {idx}")
+            self.store(self.load(value_type, ptr), value_type, slot)
+            self.jump(done)
+            self.start(miss)
+            self.store(default, value_type, slot)
+            self.jump(done)
+            self.start(done)
+            return self.load(value_type, slot)
         if method == "clear":
             self.dict_clear(container)
             return "poison"
@@ -1960,6 +4002,9 @@ class _FunctionEmitter:
 
     def dict_contains(self, node: ast.Compare) -> str:
         container = node.comparators[0]
+        if (const := self.const_table_of(container)) is not None:
+            index, _, _, _, _ = self.const_dict_find(const, node.left)
+            return self.value(f"icmp {'sge' if isinstance(node.ops[0], ast.In) else 'slt'} i64 {index}, 0")
         index = self.dict_call("Find", container, self.dict_key(node.left, self.info.expression_type(container)))
         return self.value(f"icmp {'sge' if isinstance(node.ops[0], ast.In) else 'slt'} i64 {index}, 0")
 
@@ -1969,6 +4014,52 @@ class _FunctionEmitter:
         iterated = statement.iter
         view = iterated.func.attr if isinstance(iterated, ast.Call) else "keys"  # type: ignore[attr-defined]
         container = iterated.func.value if isinstance(iterated, ast.Call) else iterated  # type: ignore[attr-defined]
+        if (const := self.const_table_of(container)) is not None:
+            keys_name, key_ty, vals_name, val_ty, _, count = self.module.const_dict_globals(const)
+            key_type, val_type = key_of(const.value_type), element_of(const.value_type)
+            position = self.alloca("i64")
+            self.instruction(f"store i64 0, ptr {position}")
+            header, body, latch, otherwise, done = (
+                self.label(hint) for hint in ("for", "forbody", "forlatch", "forelse", "endfor")
+            )
+            self.jump(header)
+            self.start(header)
+            index = self.value(f"load i64, ptr {position}")
+            self.branch_on(self.value(f"icmp ult i64 {index}, {count}"), body, otherwise)
+            self.start(body)
+            if view == "items":
+                assert isinstance(statement.target, ast.Tuple)
+                names = [item.id for item in statement.target.elts]  # type: ignore[attr-defined]
+                entries = [
+                    (names[0], keys_name, key_ty, key_type),
+                    (names[1], vals_name, val_ty, val_type),
+                ]
+            elif view == "keys":
+                assert isinstance(statement.target, ast.Name)
+                entries = [(statement.target.id, keys_name, key_ty, key_type)]
+            else:
+                assert isinstance(statement.target, ast.Name)
+                entries = [(statement.target.id, vals_name, val_ty, val_type)]
+            for target_name, gname, elem_ty, elem_type in entries:
+                ptr = self.value(f"getelementptr [{count} x {elem_ty}], ptr {gname}, i64 0, i64 {index}")
+                if elem_type.kind == "str":
+                    d, s = self._load_const_str_view(ptr)
+                    self.copy_str(self.slots[target_name], d, s)
+                else:
+                    self.store(self.load(elem_type, ptr), elem_type, self.slots[target_name])
+            self.loops.append((latch, done, len(self.scopes)))
+            self.block(statement.body)
+            self.loops.pop()
+            self.jump(latch)
+            self.start(latch)
+            current = self.value(f"load i64, ptr {position}")
+            self.instruction(f"store i64 {self.value(f'add i64 {current}, 1')}, ptr {position}")
+            self.jump(header)
+            self.start(otherwise)
+            self.block(statement.orelse)
+            self.jump(done)
+            self.start(done)
+            return
         dict_type = self.info.expression_type(container)
         record = self.container(container)
         size_pointer = self.value(f"getelementptr %vh.dict, ptr {record}, i32 0, i32 1")
@@ -2111,9 +4202,10 @@ class _FunctionEmitter:
                 pointer = self.value(f"getelementptr [{rank} x i64], ptr {shape}, i32 0, i32 {axis}")
                 self.instruction(f"store i64 {extent}, ptr {pointer}")
         created = self.alloca(self.module.memory_type(storage_type))
+        _, alignment = self.module.storage_element_layout(storage_type)
         status = self.value(
             f"call i32 {self.module.storage_runtime('Allocate')}(ptr {created}, i32 {rank}, ptr {shape}, "
-            f"i64 {size}, i64 {size}, ptr {self.allocator()})"
+            f"i64 {size}, i64 {alignment}, ptr {self.allocator()})"
         )
         self.propagate(status)
         if values is not None:
@@ -2147,10 +4239,10 @@ class _FunctionEmitter:
             shape = self.alloca(f"[{rank} x i64]")
             extents = ", ".join(f"i64 {extent}" for extent in field.arguments[1])  # type: ignore[union-attr]
             self.instruction(f"store [{rank} x i64] [{extents}], ptr {shape}")
-            size = self.module.storage_element_size(field)
+            size, alignment = self.module.storage_element_layout(field)
             status = self.value(
                 f"call i32 {self.module.storage_runtime('Allocate')}(ptr {record}, i32 {rank}, ptr {shape}, "
-                f"i64 {size}, i64 {size}, ptr {self.allocator()})"
+                f"i64 {size}, i64 {alignment}, ptr {self.allocator()})"
             )
             self.propagate(status)
 
@@ -2193,6 +4285,8 @@ class _FunctionEmitter:
         if isinstance(node, ast.Subscript) and self.info.expression_type(node.value).kind == "storage":
             return self.storage_element(node)
         if isinstance(node, ast.Name):
+            if node.id in self.places:
+                return self.places[node.id]
             local = self.info.local_types.get(node.id)
             if local is not None and local.kind in {"list", "dict"}:
                 return self.slots[node.id]
@@ -2201,7 +4295,7 @@ class _FunctionEmitter:
                 return self.slots[node.id]
             if class_local is not None:
                 return self.value(f"load ptr, ptr {self.slots[node.id]}")
-            return self.places.get(node.id)
+            return None
         if isinstance(node, ast.Attribute):
             base_type = self.info.expression_type(node.value)
             if base_type.kind != "struct":
@@ -2212,8 +4306,18 @@ class _FunctionEmitter:
             index = [name for name, _ in self.module.fields(base_type.name)].index(node.attr)
             return self.value(f"getelementptr {self.module.memory_type(base_type)}, ptr {base}, i32 0, i32 {index}")
         if isinstance(node, ast.Subscript):
+            if (const := self.const_table_of(node.value)) is not None:
+                if const.value_type.kind == "list":
+                    ptr, _ = self.const_list_element_ptr(const, node.slice)
+                    return ptr
+                if const.value_type.kind == "dict":
+                    idx, vals_name, val_ty, count, _ = self.const_dict_find(const, node.slice)
+                    self.fail_if(self.value(f"icmp slt i64 {idx}, 0"), HostStatus.KEY_NOT_FOUND)
+                    return self.value(f"getelementptr [{count} x {val_ty}], ptr {vals_name}, i64 0, i64 {idx}")
             base_type = self.info.expression_type(node.value)
             if base_type.kind == "list":
+                if isinstance(node.slice, ast.Slice):
+                    return None
                 return self.list_index(node, self.container(node.value), base_type)
             if base_type.kind == "dict":
                 return self.dict_value(node, store)
@@ -2264,9 +4368,17 @@ class _FunctionEmitter:
         info = self.info
         result_type = info.expression_type(node)
         if isinstance(node, ast.Name):
+            if (const := self.const_table_of(node)) is not None:
+                return self.convert(
+                    self.load(const.value_type, self.module.const_value_global(const)),
+                    const.value_type,
+                    result_type,
+                )
             local_type = info.local_types[node.id]
             return self.convert(self.load(local_type, self.slots[node.id]), local_type, result_type)
         if isinstance(node, ast.Constant):
+            if node.value is None:
+                return "0"
             value = literal_value(node.value, result_type.name)
             if result_type.name == "bool":
                 return "true" if value else "false"
@@ -2274,6 +4386,8 @@ class _FunctionEmitter:
                 return _float_literal(value, result_type.name)
             return _int_literal(value, result_type.name)
         if isinstance(node, ast.BinOp):
+            if isinstance(node.op, ast.MatMult):
+                return self.matmul_values(node.left, node.right, result_type)
             left = self.expression(node.left)
             right = self.expression(node.right)
             return self.arithmetic(
@@ -2343,8 +4457,10 @@ class _FunctionEmitter:
         if isinstance(node, ast.Subscript):
             value_type = info.expression_type(node.value)
             if value_type.kind == "tuple":
-                assert isinstance(node.slice, ast.Constant)
-                return self.extract(self.expression(node.value), value_type, int(node.slice.value))
+                idx = _const_int_slice(node.slice)
+                if idx < 0:
+                    idx += len(value_type.arguments)
+                return self.extract(self.expression(node.value), value_type, idx)
             value = self.expression(node.value)
             offset = self.flat_index(node, value_type)
             pointer = self.spill(value, value_type)
@@ -2354,6 +4470,8 @@ class _FunctionEmitter:
             return self.load(element_of(value_type), element)
         if isinstance(node, ast.Attribute):
             value_type = info.expression_type(node.value)
+            if value_type.kind == "host_error":
+                return self.expression(node.value)
             if value_type.kind == "storage":
                 return self.storage_shape(node.value)
             value = self.expression(node.value)
@@ -2517,12 +4635,33 @@ class _FunctionEmitter:
     def compare(self, node: ast.Compare) -> str:
         if isinstance(node.ops[0], (ast.In, ast.NotIn)):
             return self.dict_contains(node)
+        if isinstance(node.ops[0], (ast.Is, ast.IsNot)):
+            left_type = self.info.expression_type(node.left)
+            right_type = self.info.expression_type(node.comparators[0])
+            if left_type.kind == "none" and right_type.kind == "none":
+                is_none = "true"
+            elif right_type.kind == "none":
+                is_none = self.value(f"xor i1 {self.optional_has_value(node.left)}, true")
+            else:
+                is_none = self.value(f"xor i1 {self.optional_has_value(node.comparators[0])}, true")
+            return is_none if isinstance(node.ops[0], ast.Is) else self.value(f"xor i1 {is_none}, true")
         operation = _COMPARE[type(node.ops[0])]
-        if self.info.expression_type(node.left).kind == "str":
-            equal = self.str_equal(node.left, node.comparators[0])
-            return equal if operation == "eq" else self.value(f"xor i1 {equal}, true")
         typed = self.info.expressions[id(node)]
         common = typed.operand_types[0] if typed.operand_types else self.info.expression_type(node.left)
+        if common.kind == "optional":
+            equal = self.optional_equal(node.left, node.comparators[0], common)
+            return equal if operation == "eq" else self.value(f"xor i1 {equal}, true")
+        if self.info.expression_type(node.left).kind == "str":
+            if operation in {"eq", "noteq"}:
+                equal = self.str_equal(node.left, node.comparators[0])
+                return equal if operation == "eq" else self.value(f"xor i1 {equal}, true")
+            l_data, l_size = self.stable_str_operand(node.left, [node.comparators[0]])
+            r_data, r_size = self.str_operand(node.comparators[0])
+            cmp_val = self.value(
+                f"call i32 {self.module.str_cmp_function()}(ptr {l_data}, i64 {l_size}, ptr {r_data}, i64 {r_size})"
+            )
+            pred = {"lt": "slt", "lte": "sle", "gt": "sgt", "gte": "sge"}[operation]
+            return self.value(f"icmp {pred} i32 {cmp_val}, 0")
         left = self.typed(node.left, common)
         right = self.typed(node.comparators[0], common)
         if common.kind in {"handle", "enum"}:
@@ -2738,7 +4877,11 @@ class _FunctionEmitter:
                 return self.dict_method(node)
             if receiver == "storage":
                 return self.storage_method(node)
+            if receiver == "str":
+                return self.str_scalar_method(node)
         if name == "len" and isinstance(node.func, ast.Name):
+            if (const := self.const_table_of(node.args[0])) is not None and const.value_type.kind in {"list", "dict"}:
+                return str(len(const.value))
             measured = self.info.expression_type(node.args[0])
             if measured.kind == "str":
                 size = self.str_length(node.args[0])
@@ -2768,6 +4911,8 @@ class _FunctionEmitter:
             return "0"
         if name in _CAST_NAMES:
             return self.typed(node.args[0], result_type)
+        if name in {"tensor.zeros", "tensor.full", "tensor.eye"}:
+            return self.tensor_constructor(name, node, result_type)
         if name in {"Vector", "Matrix", "Tensor"}:
             return self.aggregate(node, result_type)
         if name == "Tuple":
@@ -2804,13 +4949,25 @@ class _FunctionEmitter:
                 assert address is not None, "the Host validator admits only places and new instances as instances"
                 arguments.append(f"ptr {address}")
                 continue
+            if parameter.kind in {"list", "dict"}:
+                arguments.append(f"ptr {self.container(argument)}")
+                continue
+            if _is_owned_opt(parameter):
+                tmp = self.owned_record(parameter)
+                self.store_optional_str(tmp, argument)
+                arguments.append(f"ptr {tmp}")
+                continue
             value = self.typed(argument, parameter)
-            if parameter.kind in {"scalar", "handle", "enum"}:
+            if parameter.kind in {"scalar", "handle", "enum"} or _is_niche_opt(parameter):
                 arguments.append(f"{self.module.register_type(parameter)} {value}")
             else:
                 arguments.append(f"ptr {self.spill(value, parameter)}")
-        instance_result = callee.result is not None and self.program.is_place(callee.result)
-        assert (out is not None) == instance_result, "a class result is built where the caller says"
+        out_result = callee.result is not None and (
+            self.program.is_place(callee.result)
+            or callee.result.kind in {"str", "list", "dict"}
+            or _is_owned_opt(callee.result)
+        )
+        assert (out is not None) == out_result, "a class or str result is built where the caller says"
         if callee.result is not None:
             if out is None:
                 out = self.alloca(self.module.memory_type(callee.result))
@@ -2820,7 +4977,7 @@ class _FunctionEmitter:
         self.propagate(status)
         for address, parameter in temporaries:
             self.release(address, parameter)
-        if out is None or callee.result is None or instance_result:
+        if out is None or callee.result is None or out_result:
             return "poison"
         return self.load(callee.result, out)
 
@@ -2909,22 +5066,23 @@ class _FunctionEmitter:
 
     def aggregate(self, node: ast.Call, result_type: ConcreteType) -> str:
         element = element_of(result_type)
+        rank = len(result_type.arguments) - 1
         items: list[str] = []
 
-        def flatten(literal: ast.expr) -> None:
-            if isinstance(literal, (ast.List, ast.Tuple)):
+        def flatten(literal: ast.expr, depth: int) -> None:
+            if depth < rank and isinstance(literal, (ast.List, ast.Tuple)):
                 for item in literal.elts:
-                    flatten(item)
+                    flatten(item, depth + 1)
                 return
             item_type = self.info.expression_type(literal)
-            if item_type.kind == "tensor":
+            if item_type.kind == "tensor" and item_type != element:
                 target = ConcreteType("tensor", "Tensor", (element, *item_type.arguments[1:]))
                 value = self.typed(literal, target)
                 items.extend(self.extract(value, target, index) for index in range(tensor_count(target)))
             else:
                 items.append(self.typed(literal, element))
 
-        flatten(node.args[0])
+        flatten(node.args[0], 0)
         if len(items) == 1 and tensor_count(result_type) != 1:
             items = items * tensor_count(result_type)
         return self.build(result_type, items)
@@ -2960,7 +5118,9 @@ class _FunctionEmitter:
                 when_false = self.extract(false_value, result_type, index)
                 items.append(self.value(f"select i1 {picked}, {llvm_type} {when_true}, {llvm_type} {when_false}"))
             return self.build(result_type, items)
-        if name in {"dot", "norm", "normalize", "cross"}:
+        if name == "matmul":
+            return self.matmul_values(arguments[0], arguments[1], result_type)
+        if name in {"dot", "norm", "normalize", "cross", "reflect"}:
             vector_type = info.expression_type(arguments[0])
             if len(arguments) == 2:
                 vector_type = _common_tensor(vector_type, info.expression_type(arguments[1]))
@@ -2986,12 +5146,19 @@ class _FunctionEmitter:
                     ],
                 )
             left = components[0]
-            right = components[1] if name == "dot" else components[0]
+            right = components[1] if name in {"dot", "reflect"} else components[0]
             total = multiply(left[0], right[0])
             for a, b in zip(left[1:], right[1:], strict=True):
                 total = self.binary_scalar("add", total, multiply(a, b), scalar)
             if name == "dot":
                 return total
+            if name == "reflect":
+                two = _float_literal(2.0, scalar)
+                scale = multiply(two, total)
+                return self.build(
+                    vector_type,
+                    [subtract(d_item, multiply(scale, n_item)) for d_item, n_item in zip(left, right, strict=True)],
+                )
             length = self.unary_scalar("sqrt", total, scalar)
             if name == "norm":
                 return length
@@ -3041,6 +5208,90 @@ class _FunctionEmitter:
             return self.value(f"fcmp uno {llvm_type} {value}, {value}")
         magnitude = self.value(f"call {llvm_type} {self.module.intrinsic('fabs', llvm_type)}({llvm_type} {value})")
         return self.value(f"fcmp one {llvm_type} {magnitude}, 0x7FF0000000000000")
+
+    def tensor_constructor(self, name: str, node: ast.Call, result_type: ConcreteType) -> str:
+        """`vd.tensor.zeros(T, shape)`, `vd.tensor.full(T, shape, value)`, or `vd.tensor.eye(T, n)`."""
+
+        if name == "tensor.zeros":
+            return "zeroinitializer"
+        elem = element_of(result_type)
+        if name == "tensor.full":
+            fill = self.typed(node.args[2], elem)
+            return self.build(result_type, [fill] * tensor_count(result_type))
+        # tensor.eye(T, n)
+        size = int(result_type.arguments[1])  # type: ignore[arg-type]
+        if elem.name == "bool":
+            zero, one = "false", "true"
+        elif _is_float(elem.name):
+            zero, one = _float_literal(0.0, elem.name), _float_literal(1.0, elem.name)
+        else:
+            zero, one = "0", "1"
+        items = [one if row == col else zero for row in range(size) for col in range(size)]
+        return self.build(result_type, items)
+
+    def matmul_values(self, left_node: ast.expr, right_node: ast.expr, result_type: ConcreteType) -> str:
+        """Matrix/vector multiplication (`matmul(a, b)` or `a @ b`), matching GPU `lowering.py` and numpy semantics."""
+
+        info = self.info
+        left_type = info.expression_type(left_node)
+        right_type = info.expression_type(right_node)
+        scalar_type = element_of(result_type) if result_type.kind == "tensor" else result_type
+        scalar = scalar_type.name
+        left_target = ConcreteType("tensor", "Tensor", (scalar_type, *left_type.arguments[1:]))
+        right_target = ConcreteType("tensor", "Tensor", (scalar_type, *right_type.arguments[1:]))
+        left_val = self.typed(left_node, left_target)
+        right_val = self.typed(right_node, right_target)
+        l_items = [self.extract(left_val, left_target, idx) for idx in range(tensor_count(left_target))]
+        r_items = [self.extract(right_val, right_target, idx) for idx in range(tensor_count(right_target))]
+        l_shape = tuple(int(dim) for dim in left_type.arguments[1:])  # type: ignore[arg-type]
+        r_shape = tuple(int(dim) for dim in right_type.arguments[1:])  # type: ignore[arg-type]
+        l_eff = (1, l_shape[0]) if len(l_shape) == 1 else l_shape
+        r_eff = (r_shape[0], 1) if len(r_shape) == 1 else r_shape
+        l_batch, r_batch = l_eff[:-2], r_eff[:-2]
+        max_batch = max(len(l_batch), len(r_batch))
+        l_bpad = (1,) * (max_batch - len(l_batch)) + l_batch
+        r_bpad = (1,) * (max_batch - len(r_batch)) + r_batch
+        out_batch = tuple(max(a, b) for a, b in zip(l_bpad, r_bpad, strict=True))
+        m_dim, k_dim, n_dim = l_eff[-2], l_eff[-1], r_eff[-1]
+
+        def strides(shape: tuple[int, ...]) -> tuple[int, ...]:
+            out: list[int] = [1] * len(shape)
+            acc = 1
+            for i in range(len(shape) - 1, -1, -1):
+                out[i] = acc
+                acc *= shape[i]
+            return tuple(out)
+
+        l_strides = strides(l_bpad + (m_dim, k_dim))
+        r_strides = strides(r_bpad + (k_dim, n_dim))
+
+        from itertools import product
+
+        out_items: list[str] = []
+        batch_ranges = [range(d) for d in out_batch]
+        for b_idx in product(*batch_ranges) if batch_ranges else [()]:
+            l_base = sum((i if d > 1 else 0) * s for i, d, s in zip(b_idx, l_bpad, l_strides[:-2], strict=True))
+            r_base = sum((i if d > 1 else 0) * s for i, d, s in zip(b_idx, r_bpad, r_strides[:-2], strict=True))
+            for m in range(m_dim):
+                for n in range(n_dim):
+                    acc = self.binary_scalar(
+                        "mul",
+                        l_items[l_base + m * l_strides[-2]],
+                        r_items[r_base + n * r_strides[-1]],
+                        scalar,
+                    )
+                    for k in range(1, k_dim):
+                        prod = self.binary_scalar(
+                            "mul",
+                            l_items[l_base + m * l_strides[-2] + k * l_strides[-1]],
+                            r_items[r_base + k * r_strides[-2] + n * r_strides[-1]],
+                            scalar,
+                        )
+                        acc = self.binary_scalar("add", acc, prod, scalar)
+                    out_items.append(acc)
+        if result_type.kind != "tensor":
+            return out_items[0]
+        return self.build(result_type, out_items)
 
     def sign_scalar(self, value: str, scalar: str) -> str:
         """numpy's sign: 1, -1 or 0, with NaN kept."""
@@ -3100,26 +5351,68 @@ class _FunctionEmitter:
         return self.value(f"call {llvm_type} {function}({llvm_type} {left}, {llvm_type} {right})")
 
 
+def _const_int_slice(node: ast.AST) -> int:
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+        return node.value
+    if (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, (ast.USub, ast.UAdd))
+        and isinstance(node.operand, ast.Constant)
+        and isinstance(node.operand.value, int)
+        and not isinstance(node.operand.value, bool)
+    ):
+        return -node.operand.value if isinstance(node.op, ast.USub) else node.operand.value
+    raise TypeError(f"tuple index must be an integer literal, got {type(node).__name__}")
+
+
 def _owns_records(info: HostFunctionInfo, program: HostProgram) -> bool:
     """Whether a function needs records of its own: a str, storage, list or dict local, an instance an owned local
     or a temporary holds, or a str expression other than a literal, which an f-string or + builds into, or which a
     field is copied into before a call could change it."""
 
-    if any(value_type.kind in _OWNED_LOCAL_KINDS for value_type in info.local_types.values()):
+    if any(
+        value_type.kind in _OWNED_LOCAL_KINDS or _is_owned_opt(value_type) for value_type in info.local_types.values()
+    ):
+        return True
+    if info.result is not None and _is_owned_opt(info.result):
+        return True
+    if any(_is_owned_opt(t) for _, t in info.parameters):
         return True
     if "owned" in info.class_locals.values():
         return True
 
     def owns(node: ast.AST) -> bool:
+        if isinstance(node, (ast.List, ast.ListComp, ast.Dict)):
+            return True
+        if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice):
+            return True
         # The span of a dict passed to an extern is laid out in a list of the function's own.
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in program.externs:
             if any(parameter.kind == "dict" for _, parameter in program.externs[node.func.id].parameters):
                 return True
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "append"
+            and id(node.func.value) in info.expressions
+            and info.expression_type(node.func.value).kind == "list"
+            and element_of(info.expression_type(node.func.value)).kind == "str"
+        ):
+            return True
+        if (
+            isinstance(node, ast.Assign)
+            and isinstance(node.targets[0], ast.Subscript)
+            and id(node.value) in info.expressions
+            and info.expression_type(node.value).kind == "str"
+        ):
+            return True
         if id(node) not in info.expressions:
             return False
         value_type = info.expression_type(node)  # type: ignore[arg-type]
         if value_type.kind == "str":
             return not isinstance(node, ast.Constant)
+        if _is_owned_opt(value_type):
+            return True
         # A container copy and an extern's container result are built in records of the function's own.
         if isinstance(node, ast.Call) and value_type.kind in {"list", "dict"}:
             return True

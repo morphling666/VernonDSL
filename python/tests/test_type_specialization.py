@@ -313,7 +313,7 @@ class TypeSpecializationAssetTests(unittest.TestCase):
             "from typing import Annotated\n"
             "import vernon_dsl as vd\n"
             'OPERATOR = vd.specialization("OPERATOR", vd.type)\n'
-            "@vd.struct(shared=True)\n"
+            "@vd.struct\n"
             "class Scale:\n"
             "    factor: vd.f32\n"
             "@vd.kernel(workgroup_size=(1, 1, 1))\n"

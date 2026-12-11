@@ -102,7 +102,9 @@ class OwnershipChecker:
         self.record = FunctionOwnership(info)
         self.functions[info.symbol] = self.record
         self.params = {
-            name: index for index, (name, value_type) in enumerate(info.parameters) if self.is_class(value_type)
+            name: index
+            for index, (name, value_type) in enumerate(info.parameters)
+            if self.is_class(value_type) or self.holds_classes(value_type)
         }
         self.body = list(reached_nodes(info.source.body))
         typed_class = [
@@ -138,6 +140,13 @@ class OwnershipChecker:
                 for target in targets:
                     if isinstance(target, ast.Name) and self.is_class(info.local_types.get(target.id, _VOID)):
                         kinds[target.id] = ELEMENT_LOCAL
+            elif isinstance(node, ast.ListComp) and node.generators:
+                gen_target = node.generators[0].target
+                if isinstance(gen_target, (ast.Name, ast.Tuple)):
+                    targets = gen_target.elts if isinstance(gen_target, ast.Tuple) else [gen_target]
+                    for target in targets:
+                        if isinstance(target, ast.Name) and self.is_class(info.local_types.get(target.id, _VOID)):
+                            kinds[target.id] = ELEMENT_LOCAL
         for node in self.body:
             if not isinstance(node, (ast.Assign, ast.AnnAssign)) or node.value is None:
                 continue
@@ -164,21 +173,27 @@ class OwnershipChecker:
         loops in its body, so an inner loop over an element's container finds that element's path already."""
 
         for node in self.body:
-            if not isinstance(node, ast.For) or id(_iterated(node.iter)) not in self.info.expressions:
+            if isinstance(node, ast.For):
+                pairs = _iterated_pairs(node)
+                search_roots: list[ast.AST] = list(node.body)
+            elif isinstance(node, ast.ListComp) and node.generators:
+                gen = node.generators[0]
+                pairs = _iterated_pairs_raw(gen.iter, gen.target)
+                search_roots = [node.elt, *gen.ifs]
+            else:
                 continue
-            iterated = _iterated(node.iter)
-            if not self.holds_classes(self.info.expression_type(iterated)):
-                continue
-            container = self.path(iterated)
-            if container is None:
-                continue
-            target = node.target.elts[-1] if isinstance(node.target, ast.Tuple) else node.target
-            if not isinstance(target, ast.Name):
-                continue
-            for statement in node.body:
-                for use in ast.walk(statement):
-                    if isinstance(use, ast.Name) and use.id == target.id:
-                        self.name_paths[id(use)] = (*container, ELEMENT)
+            for iterated, target in pairs:
+                if id(iterated) not in self.info.expressions:
+                    continue
+                if not self.holds_classes(self.info.expression_type(iterated)):
+                    continue
+                container = self.path(iterated)
+                if container is None or not isinstance(target, ast.Name):
+                    continue
+                for root in search_roots:
+                    for use in ast.walk(root):
+                        if isinstance(use, ast.Name) and use.id == target.id:
+                            self.name_paths[id(use)] = (*container, ELEMENT)
 
     def bind_borrow(self, name: str, node: ast.Assign | ast.AnnAssign) -> None:
         assert node.value is not None
@@ -287,6 +302,15 @@ class OwnershipChecker:
         if isinstance(parent, ast.keyword):
             self.require_new(node, f"moved into field '{parent.arg}'")
             return
+        if isinstance(parent, ast.List) and any(item is node for item in parent.elts):
+            self.require_new(node, "placed in a list")
+            return
+        if isinstance(parent, ast.ListComp) and parent.elt is node:
+            self.require_new(node, "placed in a list")
+            return
+        if isinstance(parent, ast.Dict) and any(item is node for item in parent.values):
+            self.require_new(node, "placed in a dict")
+            return
         raise self.error(
             node,
             f"'{spelled}' is a Host class instance; read its fields, call its methods, pass it to a @host function, "
@@ -327,12 +351,12 @@ class OwnershipChecker:
                 for target in node.targets:
                     if isinstance(target, ast.Subscript) and self.holds_classes(info.expression_type(target.value)):
                         self.op(target.value, node, f"del {ast.unparse(target)}")
-            elif isinstance(node, ast.For) and id(_iterated(node.iter)) in info.expressions:
-                iterated = _iterated(node.iter)
-                if self.holds_classes(info.expression_type(iterated)):
-                    path = self.path(iterated)
-                    assert path is not None
-                    self.record.loops.append((path, node))
+            elif isinstance(node, ast.For):
+                for iterated, _ in _iterated_pairs(node):
+                    if id(iterated) in info.expressions and self.holds_classes(info.expression_type(iterated)):
+                        path = self.path(iterated)
+                        assert path is not None
+                        self.record.loops.append((path, node))
 
     def op(self, place: ast.expr, node: ast.AST, text: str) -> None:
         path = self.path(place)
@@ -384,7 +408,7 @@ class OwnershipChecker:
         operands = [
             (index, None if self.creates(argument) else self.path(argument), argument)
             for index, (argument, (_, parameter)) in enumerate(zip(node.args, callee.parameters, strict=True))
-            if self.is_class(parameter)
+            if self.is_class(parameter) or self.holds_classes(parameter)
         ]
         if operands:
             self.record.calls.append(_Call(callee.symbol, operands, node))
@@ -520,6 +544,21 @@ def _iterated(node: ast.expr) -> ast.expr:
     return node
 
 
+def _iterated_pairs_raw(iter_node: ast.expr, target_node: ast.expr) -> list[tuple[ast.expr, ast.expr]]:
+    """Pairs each iterated container expression with the target Name it binds."""
+    if isinstance(iter_node, ast.Call) and isinstance(iter_node.func, ast.Name):
+        if iter_node.func.id == "enumerate" and isinstance(target_node, ast.Tuple) and len(target_node.elts) == 2:
+            return [(iter_node.args[0], target_node.elts[1])]
+        if iter_node.func.id == "zip" and isinstance(target_node, ast.Tuple):
+            return list(zip(iter_node.args, target_node.elts, strict=False))
+    target = target_node.elts[-1] if isinstance(target_node, ast.Tuple) else target_node
+    return [(_iterated(iter_node), target)]
+
+
+def _iterated_pairs(node: ast.For) -> list[tuple[ast.expr, ast.expr]]:
+    return _iterated_pairs_raw(node.iter, node.target)
+
+
 class _MoveFlow:
     """Rejects a use of an owned local after it was moved, on any path: the state maps each local that may have been
     moved to the statement moving it."""
@@ -582,6 +621,16 @@ class _MoveFlow:
         if isinstance(statement, ast.If):
             self.uses([statement.test], state)
             return self.join(self.block(statement.body, dict(state)), self.block(statement.orelse, dict(state)))
+        if isinstance(statement, ast.Match):
+            self.uses([statement.subject], state)
+            has_wildcard = any(
+                isinstance(case.pattern, ast.MatchAs) and case.pattern.pattern is None and case.pattern.name is None
+                for case in statement.cases
+            )
+            outcomes = [self.block(case.body, dict(state)) for case in statement.cases]
+            if not has_wildcard:
+                outcomes.append(dict(state))
+            return self.join(*outcomes)
         if isinstance(statement, (ast.While, ast.For)):
             self.uses([statement.test if isinstance(statement, ast.While) else statement.iter], state)
             entry = dict(state)
@@ -606,12 +655,51 @@ class _MoveFlow:
                 if isinstance(item.optional_vars, ast.Name):
                     state.pop(item.optional_vars.id, None)
             return self.block(statement.body, state)
+        if isinstance(statement, ast.Try):
+            after_try = self.block(statement.body, dict(state))
+            branches = [after_try]
+            for handler in statement.handlers:
+                handler_state = dict(state)
+                if handler.name is not None:
+                    handler_state.pop(handler.name, None)
+                branches.append(self.block(handler.body, handler_state))
+            return self.join(*branches)
+        if isinstance(statement, ast.Raise):
+            if statement.exc is not None:
+                self.uses([statement.exc], state)
+            return None
         if isinstance(statement, ast.Break):
             self.breaks[-1].append(dict(state))
             return None
         if isinstance(statement, ast.Continue):
             self.continues[-1].append(dict(state))
             return None
+        if isinstance(statement, (ast.Assign, ast.AnnAssign)) and isinstance(statement.value, (ast.List, ast.Dict)):
+            state = dict(state)
+            targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+            if isinstance(statement.value, ast.List):
+                for item in statement.value.elts:
+                    self.uses([item], state)
+                    for name in self.moves(ast.Expr(value=item)):
+                        state[name] = statement
+                    if self.checker.owned_name(item):
+                        state[item.id] = statement  # type: ignore[attr-defined]
+            else:
+                for key, value in zip(statement.value.keys, statement.value.values, strict=True):
+                    if key is not None:
+                        self.uses([key], state)
+                        for name in self.moves(ast.Expr(value=key)):
+                            state[name] = statement
+                    self.uses([value], state)
+                    for name in self.moves(ast.Expr(value=value)):
+                        state[name] = statement
+                    if self.checker.owned_name(value):
+                        state[value.id] = statement  # type: ignore[attr-defined]
+            self.uses(list(targets), state)
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    state.pop(target.id, None)
+            return state
         self.uses([statement], state)
         moved = self.moves(statement)
         if isinstance(statement, ast.Return):

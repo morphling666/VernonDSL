@@ -22,6 +22,7 @@ from vernon_dsl.hostlang.aot import compile_programs
 from vernon_dsl.hostlang.externs import HostStr
 from vernon_dsl.hostlang.layout import layout, pack, unpack
 from vernon_dsl.hostlang.model import ExternAbi, HostExtern, HostFunctionInfo, HostProgram
+from vernon_dsl.hostlang.native import VhListRecord, release_record
 from vernon_dsl.hostlang.reflect import read_module
 from vernon_dsl.hostlang.values import from_python, to_python
 
@@ -335,4 +336,10 @@ class LinkedHost:
             raise HostExecutionError(status, f"Host function '{name}' failed")
         if out is None or info.result is None:
             return None
+        if info.result.kind == "str":
+            record = VhListRecord.from_address(ctypes.addressof(out))
+            try:
+                return ctypes.string_at(record.data, record.size).decode("utf-8") if record.size else ""
+            finally:
+                release_record(ctypes.addressof(out), 1, 1, self.table.allocator[0])
         return to_python(unpack(out.raw, info.result, fields), info.result, fields)

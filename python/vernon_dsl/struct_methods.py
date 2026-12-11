@@ -22,21 +22,26 @@ def _decorator(node: ast.expr, expected: str, filename: str) -> bool:
         _error(filename, node, f"expected @{expected} decorator")
     if not isinstance(node, ast.Call):
         return False
+    if expected == "struct":
+        if node.args:
+            _error(filename, node, "@struct accepts only keyword options c_type and meta")
+        for keyword in node.keywords:
+            # `c_type` names the struct in generated Host C headers, and `meta` annotates its Host reflection.
+            if (
+                keyword.arg == "c_type"
+                and isinstance(keyword.value, ast.Constant)
+                and isinstance(keyword.value.value, str)
+            ):
+                continue
+            if keyword.arg == "meta":
+                continue
+            _error(filename, keyword, "@struct accepts only c_type and meta keyword options")
+        return False
     if node.args:
         _error(filename, node, f"@{expected} accepts only the shared keyword option")
     shared = False
     seen = False
     for keyword in node.keywords:
-        # `c_type` only names the struct in generated Host C headers, and `meta` only annotates its Host reflection.
-        if (
-            expected == "struct"
-            and keyword.arg == "c_type"
-            and isinstance(keyword.value, ast.Constant)
-            and isinstance(keyword.value.value, str)
-        ):
-            continue
-        if expected == "struct" and keyword.arg == "meta":
-            continue
         if (
             keyword.arg != "shared"
             or seen
@@ -85,15 +90,13 @@ def _class_kind(node: ast.ClassDef) -> str | None:
     return None
 
 
-def _validate_method(method: ast.FunctionDef, kind: str, shared_owner: bool, filename: str) -> bool:
+def _validate_method(method: ast.FunctionDef, kind: str, filename: str) -> bool:
     owner = "struct" if kind == "struct" else "params"
     if len(method.decorator_list) != 1:
         _error(filename, method, f"{owner} methods require exactly one @func decorator")
     shared = _decorator(method.decorator_list[0], "func", filename)
     if shared and kind == "params":
         _error(filename, method, "params cannot be shared; put host/device code on its Value Structs")
-    if shared and not shared_owner:
-        _error(filename, method, "a shared method requires @struct(shared=True)")
     if not method.args.args or method.args.args[0].arg != "self":
         _error(filename, method, f"{owner} methods require 'self' as the first argument")
     if method.args.args[0].annotation is not None:
@@ -219,9 +222,8 @@ def normalize_struct_methods(module: ast.Module, filename: str) -> ast.Module:
         if kind == "params":
             if isinstance(node.decorator_list[0], ast.Call):
                 _error(filename, node, "params cannot be shared; put host/device code on its Value Structs")
-            shared_struct = False
         else:
-            shared_struct = _decorator(node.decorator_list[0], "struct", filename)
+            _decorator(node.decorator_list[0], "struct", filename)
         fields: dict[str, ast.expr] = {}
         methods: dict[str, str] = {}
         kept: list[ast.stmt] = []
@@ -250,7 +252,7 @@ def normalize_struct_methods(module: ast.Module, filename: str) -> ast.Module:
                 _error(filename, statement, f"@{kind} bodies may contain only fields and @func methods")
             if statement.name in methods or statement.name in fields:
                 _error(filename, statement, f"duplicate {kind.replace('_', ' ')} member '{statement.name}'")
-            _validate_method(statement, kind, shared_struct, filename)
+            _validate_method(statement, kind, filename)
             helper_name = f"{node.name}__{statement.name}"
             methods[statement.name] = helper_name
             helper = clone_tree(statement)

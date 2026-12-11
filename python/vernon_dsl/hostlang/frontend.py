@@ -13,11 +13,13 @@ import re
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 from ..diagnostics import CompileError, node_location
 from ..frontend.model import ConcreteType, LValue, TypedStatement, is_abi_stable_value
 from ..frontend.monomorphize import infer_and_monomorphize_helpers
 from ..frontend.type_parser import TypeParser
+from ..frontend.type_rules import is_pure_ssa_value, is_struct_field
 from ..frontend.type_solver import common_type
 from ..language.ast_utils import (
     call_name,
@@ -27,7 +29,8 @@ from ..language.ast_utils import (
     strip_docstrings,
     tensor_update_parts,
 )
-from ..language.syntax import STORAGE_CREATIONS
+from ..language.intrinsics_spec import PORTABLE_INTRINSICS
+from ..language.syntax import STORAGE_CREATIONS, VALUE_CONSTRUCTORS
 from ..module_graph import load_project
 from ..shader_contracts import DEVICE_ONLY_OPERATION_NAMES
 from ..struct_methods import method_tables, normalize_struct_methods
@@ -36,6 +39,7 @@ from .format_spec import parse_format_spec, spec_text, value_kind
 from .layout import OWNED_KINDS, TRANSFERRED_KINDS, layout
 from .model import (
     ExternAbi,
+    HostConstTable,
     HostEffect,
     HostEnum,
     HostExtern,
@@ -51,50 +55,17 @@ from .values import element_of, key_of, literal_value
 
 _DEVICE_KINDS = frozenset({"tensor_view", "tensor_storage", "texture", "sampler"})
 _CASTS = frozenset({"bool", "int", "float", "i32", "u32", "i64", "u64", "f32", "f64"})
-_INTRINSICS = frozenset(
-    {
-        "abs",
-        "acos",
-        "all",
-        "any",
-        "asin",
-        "atan",
-        "atan2",
-        "ceil",
-        "clamp",
-        "cos",
-        "cross",
-        "dot",
-        "exp",
-        "floor",
-        "fma",
-        "isfinite",
-        "isnan",
-        "log",
-        "max",
-        "min",
-        "norm",
-        "normalize",
-        "pow",
-        "round",
-        "rsqrt",
-        "select",
-        "sign",
-        "sin",
-        "sqrt",
-        "tan",
-        "tanh",
-        "trunc",
-    }
-)
+# Derived directly from `language/intrinsics_spec.py` (single source of truth across GPU and Host).
+_INTRINSICS = PORTABLE_INTRINSICS
 _AGGREGATES = frozenset({"Vector", "Matrix", "Tensor", "Tuple"})
 # The statements `llvm_emitter` lowers.
-_HOST_STATEMENTS = (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete, ast.Expr, ast.Return, ast.If, ast.While,
-                    ast.For, ast.Break, ast.Continue, ast.With, ast.Pass)  # fmt: skip
+_HOST_STATEMENTS = (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete, ast.Expr, ast.Return, ast.If, ast.Match,
+                    ast.While, ast.For, ast.Break, ast.Continue, ast.With, ast.Try, ast.Raise, ast.Pass)  # fmt: skip
 _LIST_METHODS = frozenset({"append", "pop", "clear", "copy"})
 _DICT_METHODS = frozenset({"get", "pop", "clear", "copy", "keys", "values", "items"})
 _DICT_VIEWS = frozenset({"keys", "values", "items"})
 _STORAGE_METHODS = frozenset({"fill", "copy_from_values", "to_values", "copy"})
+_STR_METHODS = frozenset({"startswith", "endswith", "find", "strip", "lower", "upper", "replace", "split"})
 # `copy.deepcopy`, spelled through the module or imported from it.
 _DEEPCOPY = frozenset({"deepcopy", "copy.deepcopy"})
 _STORAGE_LIKE = frozenset({"storage.zeros_like", "storage.empty_like"})
@@ -110,6 +81,15 @@ def _iterated(node: ast.expr) -> ast.expr:
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in _DICT_VIEWS:
         return node.func.value
     return node
+
+
+def _iterated_all(node: ast.expr) -> list[ast.expr]:
+    """Every container expression iterated by a for-loop or comprehension iter."""
+    if isinstance(node, ast.Call) and dotted_name(node.func) == "enumerate" and node.args:
+        return [node.args[0]]
+    if isinstance(node, ast.Call) and dotted_name(node.func) == "zip":
+        return list(node.args)
+    return [_iterated(node)]
 
 
 _BITWISE = (ast.BitAnd, ast.BitOr, ast.BitXor, ast.LShift, ast.RShift)
@@ -253,7 +233,9 @@ def _check_python_imports(module: ast.Module, python_imports: Mapping[str, str],
                     "keeps the float type",
                     node_location(value, filename),
                 )
-            if source is not None and not (value.id in _INTRINSICS and source == "vernon_dsl"):
+            if source is not None and not (
+                value.id in (_INTRINSICS | {"tensor", "storage"}) and source == "vernon_dsl"
+            ):
                 raise CompileError(
                     f"'{value.id}' comes from '{python_imports[value.id]}', which is not a Host source: Host code "
                     "reaches another module only when it imports vernon_dsl and is found in the project or along "
@@ -319,7 +301,7 @@ def _load(
 
     project = load_project(path, (), entry)
     _check_python_imports(project.module, project.python_imports, str(path))
-    module = copy.deepcopy(project.module)
+    module = copy.deepcopy(project.module) if generics is not None else project.module
     detach_shared_nodes(module)
     module, lowered = lower_host_classes(module, str(path), project.handle_methods)
     enum_docs = {
@@ -356,7 +338,7 @@ def _load(
         elif kinds == {"struct"}:
             context.structs[node.name] = ()
         else:
-            raise context.error(node, "Host programs declare classes only with @struct, @handle or @enum")
+            raise context.error(node, "Host programs declare classes only with @struct, @host, @handle or @enum")
     for node in class_nodes:
         if node.name in enums:
             continue
@@ -370,11 +352,7 @@ def _load(
             for keyword in decorator.keywords:
                 if keyword.arg == "c_type" and isinstance(keyword.value, ast.Constant):
                     options["c_type"] = str(keyword.value.value)
-        if node.name not in lowered.classes and not _shared(decorator):
-            raise context.error(
-                node,
-                f"Host code runs as Python, which constructs Struct '{node.name}'; declare it @struct(shared=True)",
-            )
+        is_place = node.name in lowered.classes
         fields: list[tuple[str, ConcreteType]] = []
         for statement in node.body:
             if isinstance(statement, ast.Pass):
@@ -392,7 +370,7 @@ def _load(
             node.name,
             tuple(fields),
             options.get("c_type"),
-            node.name in lowered.classes,
+            is_place,
             docs.doc if docs is not None else None,
             docs.metadata if docs is not None else (),
             tuple(replace(info, type=field_type) for info, (_, field_type) in zip(docs.fields, fields, strict=True))
@@ -406,8 +384,26 @@ def _load(
         words = layout(value_type, lambda name: ()).size // 8
         return ConcreteType("tensor", "Tensor", (ConcreteType("scalar", "u64"), words))
 
+    def abi_field(value: ConcreteType) -> ConcreteType:
+        if value.kind in OWNED_KINDS:
+            return record(value)
+        if value.kind == "optional":
+            inner = element_of(value)
+            if inner.kind == "handle":
+                return inner
+            return ConcreteType("tuple", "Tuple", (ConcreteType("scalar", "bool"), abi_field(inner)))
+        return value
+
+    place_names = frozenset(name for name, item in structs.items() if item.place)
+
+    def raw_struct_field_types(name: str) -> tuple[ConcreteType, ...]:
+        return tuple(value for _, value in structs[name].fields)
+
     def struct_field_types(name: str) -> tuple[ConcreteType, ...]:
-        return tuple(record(value) if value.kind in OWNED_KINDS else value for _, value in structs[name].fields)
+        return tuple(abi_field(value) for _, value in structs[name].fields)
+
+    struct_field_types.raw_fields = raw_struct_field_types  # type: ignore[attr-defined]
+    struct_field_types.place_names = place_names  # type: ignore[attr-defined]
 
     def contains_place(value_type: ConcreteType) -> bool:
         if value_type.kind == "tensor":
@@ -422,22 +418,56 @@ def _load(
         owner = structs[node.name]
         kind = "class" if owner.place else "Struct"
         for field_name, field_type in owner.fields:
+            annotation = lowered.annotations.get(node.name, {}).get(field_name, node)
+            if field_type.kind == "optional":
+                if element_of(field_type).kind == "str" and not owner.place:
+                    raise context.error(
+                        annotation,
+                        f"{kind} field '{node.name}.{field_name}' cannot be {field_type.spelling}: only mutable "
+                        "@vd.host class instances own memory",
+                    )
+                _check_optional(context, annotation, field_type, struct_field_types, contains_place)
+                continue
             if field_type.kind in OWNED_KINDS:
-                annotation = lowered.annotations.get(node.name, {}).get(field_name, node)
                 if not owner.place:
                     raise context.error(
                         annotation,
-                        f"Struct field '{node.name}.{field_name}' cannot be a {field_type.spelling}: a Struct is a "
-                        "value, and only class instances own memory",
+                        f"{kind} field '{node.name}.{field_name}' cannot be a {field_type.spelling}: only mutable "
+                        "@vd.host class instances own memory",
                     )
-                _check_container(context, annotation, field_type, struct_field_types, contains_place)
+                if field_type.kind == "storage":
+                    elem = element_of(field_type)
+                    if not is_pure_ssa_value(
+                        elem, raw_struct_field_types, host_only_structs=place_names, allow_f16=False
+                    ):
+                        raise context.error(
+                            annotation,
+                            f"Host TensorStorage elements must be Pure SSA Values (excluding f16); "
+                            f"{elem.spelling} is not one",
+                        )
+                else:
+                    _check_container(context, annotation, field_type, struct_field_types, contains_place)
+                continue
+            if not owner.place:
+                if not is_struct_field(field_type, raw_struct_field_types, place_structs=place_names):
+                    if contains_place(field_type):
+                        raise context.error(
+                            annotation,
+                            f"Host class {field_type.spelling} cannot be held in a Struct, which is a value; "
+                            "hold it as a class field",
+                        )
+                    raise context.error(
+                        annotation,
+                        f"Struct field '{node.name}.{field_name}' must be an immutable Host Value "
+                        f"(Pure SSA, @handle, @struct, or Optional of them); {field_type.spelling} is not one",
+                    )
                 continue
             if not _host_value(field_type, struct_field_types):
                 raise context.error(node, f"{kind} field '{node.name}.{field_name}' must be an ABI-stable Host Value")
             if contains_place(field_type) and (not owner.place or field_type.kind != "struct"):
                 where = "a Struct, which is a value," if not owner.place else "an array"
                 raise context.error(
-                    lowered.annotations.get(node.name, {}).get(field_name, node),
+                    annotation,
                     f"Host class {field_type.spelling} cannot be held in {where}; hold it as a class field",
                 )
     classes = {
@@ -462,7 +492,13 @@ def _load(
         kind = decorator_name(decorator)
         if kind not in {"host", "extern", "func"}:
             raise context.error(decorator, f"@{kind} entries cannot run in a Host program")
-        if node.args.posonlyargs or node.args.kwonlyargs or node.args.vararg or node.args.kwarg or node.args.defaults:
+        if (
+            node.args.posonlyargs
+            or node.args.kwonlyargs
+            or node.args.vararg
+            or node.args.kwarg
+            or (node.args.defaults and kind != "host")
+        ):
             raise context.error(node, "Host functions support only required positional arguments")
         if kind == "extern":
             extern = _extern(context, parser, node, struct_field_types)
@@ -495,7 +531,11 @@ def _load(
                     raise context.error(argument, f"Host argument '{argument.arg}' requires a type annotation")
                 continue
             annotated = parser.parse(argument.annotation)
-            if not (kind == "host" and annotated.type.kind == "str"):
+            if kind == "host" and annotated.type.kind in {"list", "dict"}:
+                _check_container(context, argument.annotation, annotated.type, struct_field_types, contains_place)
+            elif kind == "host" and annotated.type.kind == "optional":
+                _check_optional(context, argument.annotation, annotated.type, struct_field_types, contains_place)
+            elif not (kind == "host" and annotated.type.kind == "str"):
                 _require_host_value(context, argument.annotation, annotated.type, struct_field_types)
             if annotated.metadata:
                 raise context.error(argument.annotation, "Host arguments carry no interface metadata")
@@ -504,7 +544,12 @@ def _load(
             raise context.error(node, f"Host function '{node.name}' requires a result annotation")
         if node.returns is not None and not (isinstance(node.returns, ast.Constant) and node.returns.value is None):
             result_type = parser.parse_type(node.returns)
-            _require_host_value(context, node.returns, result_type, struct_field_types)
+            if kind == "host" and result_type.kind in {"list", "dict"}:
+                _check_container(context, node.returns, result_type, struct_field_types, contains_place)
+            elif kind == "host" and result_type.kind == "optional":
+                _check_optional(context, node.returns, result_type, struct_field_types, contains_place)
+            elif not (kind == "host" and result_type.kind == "str"):
+                _require_host_value(context, node.returns, result_type, struct_field_types)
             _require_class_boundary(context, node.returns, result_type, kind, contains_place, "returned")
     for extern in externs.values():
         if extern.closed_by is not None:
@@ -562,6 +607,20 @@ def _load(
         entry = exports[0][1] if exports else ""
         module_name = path.stem
 
+    const_tables: dict[str, HostConstTable] = {}
+    for node in module.body:
+        if (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.value is not None
+            and isinstance(node.annotation, ast.Subscript)
+            and (dotted_name(node.annotation.value) or "").split(".")[-1] == "Final"
+        ):
+            const_type = parser.parse_type(node.annotation.slice)
+            _check_const_table_type(context, node.annotation, const_type, struct_field_types, contains_place)
+            evaluated = _eval_const_value(context, node.value, const_type, structs, enums, const_tables)
+            const_tables[node.target.id] = HostConstTable(node.target.id, const_type, evaluated)
+
     program = HostProgram(
         path,
         entry,
@@ -574,6 +633,7 @@ def _load(
         classes,
         module_name,
         enums,
+        const_tables,
     )
     validator = _Validator(context, program, lowered.owners)
     for info in functions.values():
@@ -581,6 +641,148 @@ def _load(
     validator.ownership.finish()
     validator.propagate_effects()
     return program
+
+
+def _is_const_elem_type(
+    value_type: ConcreteType,
+    struct_fields: Callable[[str], tuple[ConcreteType, ...]],
+    contains_place: Callable[[ConcreteType], bool],
+) -> bool:
+    if value_type.kind == "str":
+        return True
+    if value_type.kind == "optional":
+        return _is_valid_optional(value_type, struct_fields, contains_place)
+    return _host_value(value_type, struct_fields) and not contains_place(value_type)
+
+
+def _check_const_table_type(
+    context: _HostContext,
+    node: ast.AST,
+    value_type: ConcreteType,
+    struct_fields: Callable[[str], tuple[ConcreteType, ...]],
+    contains_place: Callable[[ConcreteType], bool],
+) -> None:
+    if value_type.kind == "list":
+        elem = element_of(value_type)
+        if not _is_const_elem_type(elem, struct_fields, contains_place):
+            raise context.error(
+                node, f"Final list element {elem.spelling} must be an ABI-stable Value, Optional, or str"
+            )
+        return
+    if value_type.kind == "dict":
+        key, val = key_of(value_type), element_of(value_type)
+        if not ((key.kind == "scalar" and key.is_integer) or key.kind in {"enum", "str"}):
+            raise context.error(node, f"Final dict key {key.spelling} must be an integer, enum, or str")
+        if not _is_const_elem_type(val, struct_fields, contains_place):
+            raise context.error(node, f"Final dict value {val.spelling} must be an ABI-stable Value, Optional, or str")
+        return
+    if not _is_const_elem_type(value_type, struct_fields, contains_place):
+        raise context.error(
+            node, f"Final constant {value_type.spelling} must be an ABI-stable Value, Optional, str, list, or dict"
+        )
+
+
+def _eval_const_value(
+    context: _HostContext,
+    expr: ast.expr,
+    value_type: ConcreteType,
+    structs: dict[str, HostStruct],
+    enums: dict[str, HostEnum],
+    const_tables: dict[str, HostConstTable],
+) -> Any:
+    if isinstance(expr, ast.Name) and expr.id in const_tables:
+        existing = const_tables[expr.id]
+        if existing.value_type == value_type:
+            return existing.value
+    if value_type.kind == "optional":
+        if isinstance(expr, ast.Constant) and expr.value is None:
+            return None
+        return _eval_const_value(context, expr, element_of(value_type), structs, enums, const_tables)
+    if value_type.kind == "scalar":
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, (bool, int, float)):
+            try:
+                return literal_value(expr.value, value_type.name)
+            except OverflowError as err:
+                raise context.error(expr, str(err)) from None
+        if (
+            isinstance(expr, ast.UnaryOp)
+            and isinstance(expr.op, (ast.USub, ast.UAdd))
+            and isinstance(expr.operand, ast.Constant)
+            and isinstance(expr.operand.value, (int, float))
+            and not isinstance(expr.operand.value, bool)
+        ):
+            val = -expr.operand.value if isinstance(expr.op, ast.USub) else expr.operand.value
+            try:
+                return literal_value(val, value_type.name)
+            except OverflowError as err:
+                raise context.error(expr, str(err)) from None
+        raise context.error(expr, f"Final {value_type.spelling} requires a compile-time constant literal")
+    if value_type.kind == "str":
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+            try:
+                expr.value.encode("utf-8")
+            except UnicodeEncodeError:
+                raise context.error(expr, "str constants must be valid UTF-8") from None
+            return expr.value
+        raise context.error(expr, "Final str requires a compile-time string literal")
+    if value_type.kind == "enum":
+        if isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name) and expr.value.id == value_type.name:
+            enum_info = enums[value_type.name]
+            for member_name, member_val in enum_info.members:
+                if member_name == expr.attr:
+                    return member_val
+        raise context.error(expr, f"Final {value_type.name} requires an enum member like {value_type.name}.MEMBER")
+    if value_type.kind == "tuple":
+        if not isinstance(expr, ast.Tuple) or len(expr.elts) != len(value_type.arguments):
+            raise context.error(
+                expr, f"Final {value_type.spelling} requires a {len(value_type.arguments)}-element tuple literal"
+            )
+        return tuple(
+            _eval_const_value(context, item, arg, structs, enums, const_tables)  # type: ignore[arg-type]
+            for item, arg in zip(expr.elts, value_type.arguments, strict=True)
+        )
+    if value_type.kind == "struct":
+        if not isinstance(expr, ast.Call) or dotted_name(expr.func) != value_type.name:
+            raise context.error(expr, f"Final {value_type.name} requires a {value_type.name}(...) literal")
+        struct_fields = structs[value_type.name].fields
+        field_map = dict(struct_fields)
+        by_name: dict[str, ast.expr] = {}
+        for idx, arg in enumerate(expr.args):
+            if idx >= len(struct_fields):
+                raise context.error(arg, f"too many arguments for {value_type.name}")
+            by_name[struct_fields[idx][0]] = arg
+        for kw in expr.keywords:
+            if kw.arg is None or kw.arg not in field_map or kw.arg in by_name:
+                raise context.error(kw, f"invalid or duplicate keyword '{kw.arg}' for {value_type.name}")
+            by_name[kw.arg] = kw.value
+        if len(by_name) != len(struct_fields):
+            missing = [fname for fname, _ in struct_fields if fname not in by_name]
+            raise context.error(expr, f"{value_type.name} literal is missing field(s): {', '.join(missing)}")
+        return tuple(
+            _eval_const_value(context, by_name[fname], ftype, structs, enums, const_tables)
+            for fname, ftype in struct_fields
+        )
+    if value_type.kind == "list":
+        if not isinstance(expr, ast.List):
+            raise context.error(expr, f"Final {value_type.spelling} requires a list literal [...]")
+        elem = element_of(value_type)
+        return tuple(_eval_const_value(context, item, elem, structs, enums, const_tables) for item in expr.elts)
+    if value_type.kind == "dict":
+        if not isinstance(expr, ast.Dict) or any(k is None for k in expr.keys):
+            raise context.error(expr, f"Final {value_type.spelling} requires a dict literal {{...}}")
+        key_type, val_type = key_of(value_type), element_of(value_type)
+        entries: list[tuple[Any, Any]] = []
+        seen: set[Any] = set()
+        for k_node, v_node in zip(expr.keys, expr.values, strict=True):
+            assert k_node is not None
+            k_val = _eval_const_value(context, k_node, key_type, structs, enums, const_tables)
+            v_val = _eval_const_value(context, v_node, val_type, structs, enums, const_tables)
+            if k_val in seen:
+                entries = [(ek, ev) for ek, ev in entries if ek != k_val]
+            seen.add(k_val)
+            entries.append((k_val, v_val))
+        return tuple(entries)
+    raise context.error(expr, f"unsupported Final constant type {value_type.spelling}")
 
 
 def _enum(
@@ -651,7 +853,11 @@ def _host_value(value_type: ConcreteType, struct_fields) -> bool:
         return False
     if value_type.kind == "tensor":
         element = value_type.arguments[0]
-        return isinstance(element, ConcreteType) and element.kind == "scalar" and element.name != "f16"
+        raw_fields = getattr(struct_fields, "raw_fields", struct_fields)
+        place_names = getattr(struct_fields, "place_names", frozenset())
+        return isinstance(element, ConcreteType) and is_pure_ssa_value(
+            element, raw_fields, host_only_structs=place_names, allow_f16=False
+        )
     return is_abi_stable_value(value_type, struct_fields)
 
 
@@ -674,6 +880,34 @@ def _require_class_boundary(
         raise context.error(node, f"Host class instances are {how} one at a time; {value_type.spelling} holds them")
 
 
+def _is_valid_optional(
+    value_type: ConcreteType,
+    struct_fields: Callable[[str], tuple[ConcreteType, ...]],
+    contains_place: Callable[[ConcreteType], bool],
+) -> bool:
+    if value_type.kind != "optional":
+        return False
+    inner = element_of(value_type)
+    if inner.kind == "str":
+        return True
+    return _host_value(inner, struct_fields) and not contains_place(inner)
+
+
+def _check_optional(
+    context: _HostContext,
+    node: ast.AST,
+    value_type: ConcreteType,
+    struct_fields: Callable[[str], tuple[ConcreteType, ...]],
+    contains_place: Callable[[ConcreteType], bool],
+) -> None:
+    if not _is_valid_optional(value_type, struct_fields, contains_place):
+        inner = element_of(value_type)
+        raise context.error(
+            node,
+            f"Optional[{inner.spelling}] is not supported; Optional wraps Host Values, handles, enums, or str",
+        )
+
+
 def _check_container(
     context: _HostContext,
     node: ast.AST,
@@ -686,11 +920,13 @@ def _check_container(
 
     element = value_type.arguments[-1] if value_type.kind in {"list", "dict"} else None
     if isinstance(element, ConcreteType) and not (
-        (element.kind == "struct" and contains_place(element))
+        element.kind == "str"
+        or _is_valid_optional(element, struct_fields, contains_place)
+        or (element.kind == "struct" and contains_place(element))
         or (_host_value(element, struct_fields) and not contains_place(element))
     ):
         what = "list elements" if value_type.kind == "list" else "dict values"
-        raise context.error(node, f"{what} are Host Values or Host class instances; {element.spelling} is neither")
+        raise context.error(node, f"{what} are Host Values, str, or Host class instances; {element.spelling} is none")
     key = value_type.arguments[0] if value_type.kind == "dict" else None
     if isinstance(key, ConcreteType) and not (
         key.kind in {"handle", "enum", "str"} or (key.kind == "scalar" and not key.is_float)
@@ -760,6 +996,8 @@ def _extern(context: _HostContext, parser: TypeParser, node: ast.FunctionDef, st
         value_type = parser.parse_type(argument.annotation)
         if value_type.kind in {"list", "dict"}:
             _require_transfer(context, argument.annotation, value_type, struct_fields, "a span")
+        elif value_type.kind == "optional" and element_of(value_type).kind == "handle":
+            pass
         elif value_type.kind != "str":
             _require_host_value(context, argument.annotation, value_type, struct_fields)
         parameters.append((argument.arg, value_type))
@@ -768,7 +1006,9 @@ def _extern(context: _HostContext, parser: TypeParser, node: ast.FunctionDef, st
         raise context.error(node, f"extern '{node.name}' requires a result annotation")
     if not (isinstance(node.returns, ast.Constant) and node.returns.value is None):
         result = parser.parse_type(node.returns)
-        if result.kind in TRANSFERRED_KINDS:
+        if result.kind == "optional" and element_of(result).kind == "handle":
+            pass
+        elif result.kind in TRANSFERRED_KINDS:
             if abi != ExternAbi.STATUS:
                 raise context.error(
                     node.returns, f"an extern returns a {result.kind} only with abi='status', which owns it"
@@ -777,7 +1017,10 @@ def _extern(context: _HostContext, parser: TypeParser, node: ast.FunctionDef, st
                 _require_transfer(context, node.returns, result, struct_fields, "an owned result")
         else:
             _require_host_value(context, node.returns, result, struct_fields)
-        if abi == ExternAbi.DIRECT and result.kind not in {"scalar", "handle", "enum"}:
+        if abi == ExternAbi.DIRECT and not (
+            result.kind in {"scalar", "handle", "enum"}
+            or (result.kind == "optional" and element_of(result).kind == "handle")
+        ):
             raise context.error(node.returns, "a direct extern returns a scalar, handle or enum; use abi='status'")
     return HostExtern(
         node.name,
@@ -855,12 +1098,31 @@ class _Validator:
         info.local_types.update(info.parameters)
         self._locals(info, info.typed.body)
         for node in body:
+            if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                for target in _targets(node):
+                    if isinstance(target, ast.Name) and self._is_container_param(info, target):
+                        raise self.error(
+                            node,
+                            f"'{target.id}' is a container parameter, borrowed from the caller; "
+                            "mutate it in place or copy it into a local",
+                        )
             if isinstance(node, ast.For):
                 for name, target in self._loop_targets(info, node):
                     self._record_local(info, node, LValue("local", name, target))
-                iterated = _iterated(node.iter)
-                if isinstance(iterated, ast.Name) and self._is_container_local(info, iterated):
-                    self._validate_loop_keeps_container(node, iterated)
+                for iterated in _iterated_all(node.iter):
+                    if isinstance(iterated, ast.Name) and self._is_container_local(info, iterated):
+                        self._validate_loop_keeps_container(node, iterated)
+            elif isinstance(node, ast.ListComp):
+                parent = parents.get(id(node))
+                if not self._is_container_sink(node, parent):
+                    raise self.error(
+                        node,
+                        "a list comprehension declares a list local (xs: list[T] = [...]), replaces a list field "
+                        "or local, returns from a function, or passes to a @host list parameter",
+                    )
+                gen = node.generators[0]
+                for name, target in self._iter_targets(info, gen.target, gen.iter):
+                    self._record_local(info, parent or node, LValue("local", name, target))
             elif isinstance(node, ast.Constant) and isinstance(node.value, str):
                 try:
                     node.value.encode("utf-8")
@@ -880,6 +1142,8 @@ class _Validator:
                 except OverflowError as error:
                     raise self.error(node, str(error)) from None
             elif isinstance(node, ast.Call):
+                if isinstance(parents.get(id(node)), ast.Raise):
+                    continue
                 self._validate_call(info, node)
                 callee = self.program.externs.get(node.func.id) if isinstance(node.func, ast.Name) else None
                 if callee is not None and callee.result is not None and callee.result.kind in TRANSFERRED_KINDS:
@@ -914,7 +1178,10 @@ class _Validator:
             elif isinstance(node, ast.Compare) and len(node.ops) != 1:
                 raise self.error(node, "chained comparisons are not supported")
             elif isinstance(node, ast.Compare) and isinstance(node.ops[0], (ast.Is, ast.IsNot)):
-                raise self.error(node, "identity comparison is not Host syntax; compare Values with == or !=")
+                left_t = info.expression_type(node.left)
+                right_t = info.expression_type(node.comparators[0])
+                if left_t.kind != "none" and right_t.kind != "none":
+                    raise self.error(node, "identity comparison is not Host syntax; compare Values with == or !=")
             elif (
                 isinstance(node, ast.Compare)
                 and not isinstance(node.ops[0], (ast.Eq, ast.NotEq, ast.In, ast.NotIn))
@@ -922,22 +1189,20 @@ class _Validator:
             ):
                 operand = info.expression_type(node.left).spelling
                 raise self.error(node, f"{operand} values compare only with == and !=; convert an enum with int()")
-            elif isinstance(node, (ast.Lambda, ast.ListComp, ast.DictComp, ast.SetComp, ast.GeneratorExp)):
+            elif isinstance(node, (ast.Lambda, ast.DictComp, ast.SetComp, ast.GeneratorExp)):
                 raise self.error(node, f"{type(node).__name__} is not Host syntax")
-            elif isinstance(node, ast.Dict) and (
-                node.keys or not isinstance(parents.get(id(node)), (ast.Assign, ast.AnnAssign))
-            ):
+            elif isinstance(node, ast.Dict) and not self._is_container_sink(node, parents.get(id(node))):
                 raise self.error(
                     node,
-                    "a dict is not passed as a value; {} declares a dict local (x: dict[K, V] = {}) or empties a "
-                    "dict field or local",
+                    "a dict is not passed as a value; a dict literal declares a dict local (x: dict[K, V] = {...}), "
+                    "replaces a dict field or local, returns from a function, or passes to a @host dict parameter",
                 )
             elif isinstance(node, ast.Set):
                 raise self.error(node, "Set is not a Host Value")
             elif isinstance(node, ast.Delete):
                 for target in node.targets:
                     if not isinstance(target, ast.Subscript) or (
-                        self._place_root(info, target) is None and not self._is_container_local(info, target.value)
+                        self._place_root(info, target) is None and not self._is_container_name(info, target.value)
                     ):
                         raise self.error(
                             target, "del removes an entry of a dict field or local, as in del self.counts[key]"
@@ -946,6 +1211,25 @@ class _Validator:
                 raise self.error(node, f"{type(node).__name__} is not Host syntax")
             elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store):
                 self._validate_store(info, node)
+            elif (
+                isinstance(node, ast.Subscript)
+                and isinstance(node.slice, ast.Slice)
+                and id(node.value) in info.expressions
+                and info.expression_type(node.value).kind == "list"
+            ):
+                elem = element_of(info.expression_type(node.value))
+                if self.program.is_place(elem):
+                    raise self.error(
+                        node,
+                        f"slicing list[{elem.spelling}] would copy Host class instances; "
+                        "use copy.deepcopy or a list comprehension",
+                    )
+                if not self._is_container_expr_use(info, node, parents):
+                    raise self.error(
+                        node,
+                        f"'{ast.unparse(node)}' produces a new list; assign it, return it, iterate it, "
+                        "index it, pass it to a @host function, or measure it with len()",
+                    )
             elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
                 self._validate_field_store(info, node)
             elif (
@@ -984,10 +1268,27 @@ class _Validator:
             ):
                 self._validate_container_copy(node, parents)
             if (
-                isinstance(node, (ast.Name, ast.Attribute, ast.Constant, ast.JoinedStr, ast.BinOp, ast.IfExp))
+                isinstance(
+                    node,
+                    (
+                        ast.Name,
+                        ast.Attribute,
+                        ast.Constant,
+                        ast.JoinedStr,
+                        ast.BinOp,
+                        ast.IfExp,
+                        ast.Call,
+                        ast.Subscript,
+                    ),
+                )
                 and not isinstance(getattr(node, "ctx", None), (ast.Store, ast.Del))
                 and id(node) in info.expressions
                 and info.expression_type(node).kind == "str"
+                and not (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name)
+                    and node.func.id in self.program.externs
+                )
             ):
                 self._validate_str_use(info, node, parents)
             if (
@@ -1048,6 +1349,60 @@ class _Validator:
             and info.local_types[node.id].kind in {"list", "dict"}
         )
 
+    def _is_container_param(self, info: HostFunctionInfo, node: ast.expr | None) -> bool:
+        params = dict(info.parameters)
+        return isinstance(node, ast.Name) and node.id in params and params[node.id].kind in {"list", "dict"}
+
+    def _is_container_name(self, info: HostFunctionInfo, node: ast.expr | None) -> bool:
+        return self._is_container_local(info, node) or self._is_container_param(info, node)
+
+    def _host_container_parameter(self, call: ast.Call, node: ast.expr) -> bool:
+        name = call_name(call.func)
+        callee = self.program.functions.get(name)
+        if callee is None or callee.kind != "host":
+            return False
+        position = next((index for index, argument in enumerate(call.args) if argument is node), None)
+        return position is not None and callee.parameters[position][1].kind in {"list", "dict"}
+
+    def _is_container_sink(self, node: ast.expr, parent: ast.AST | None) -> bool:
+        """Where a fresh container display/comprehension (`[...]`, `{...}`, `[x for ...]`) may appear."""
+        if (
+            isinstance(parent, (ast.Assign, ast.AnnAssign))
+            and parent.value is node
+            and len(_targets(parent)) == 1
+            and isinstance(_targets(parent)[0], (ast.Name, ast.Attribute))
+        ):
+            return True
+        if isinstance(parent, ast.Return) and parent.value is node:
+            return True
+        if isinstance(parent, ast.Call) and self._host_container_parameter(parent, node):
+            return True
+        return False
+
+    def _is_container_expr_use(self, info: HostFunctionInfo, node: ast.expr, parents: dict[int, ast.AST]) -> bool:
+        """Where a freshly produced container expression (`copy`, `deepcopy`, `str.split`, list slice, `@host` call
+        returning list/dict) may appear."""
+        parent = parents.get(id(node))
+        if self._is_container_sink(node, parent):
+            return True
+        if isinstance(parent, ast.Call) and dotted_name(parent.func) in {"len", *_DEEPCOPY} and parent.args == [node]:
+            return True
+        if isinstance(parent, ast.Subscript) and parent.value is node:
+            return True
+        if isinstance(parent, (ast.For, ast.comprehension)) and parent.iter is node:
+            return True
+        if (
+            isinstance(parent, ast.Call)
+            and dotted_name(parent.func) in {"enumerate", "zip"}
+            and isinstance(parents.get(id(parent)), (ast.For, ast.comprehension))
+        ):
+            return True
+        if isinstance(parent, ast.Attribute) and parent.attr in _DICT_VIEWS:
+            return True
+        if isinstance(parent, ast.Expr) and parent.value is node and isinstance(node, ast.Call):
+            return True
+        return False
+
     def _validate_loop_keeps_container(self, loop: ast.For, container: ast.Name) -> None:
         """Python rebinds a name to a new container while its loop keeps iterating the old one, where compiled code
         empties the one record the loop reads; so a loop does not redeclare the local it iterates."""
@@ -1064,17 +1419,71 @@ class _Validator:
     def _validate_container_use(
         self, info: HostFunctionInfo, node: ast.Attribute | ast.Name, parents: dict[int, ast.AST]
     ) -> None:
-        """A list or dict field or local is used in place: it is never copied, so it appears only where an operation
-        reads or changes its own memory."""
+        """A list or dict field, local or parameter is used in place: it is never copied implicitly, so it appears
+        only where an operation reads, mutates, borrows, or moves its own memory."""
 
         value_type = info.expression_type(node)
         parent = parents.get(id(node))
+        if isinstance(node, ast.Name) and node.id in self.program.const_tables and node.id not in info.local_types:
+            if isinstance(parent, ast.Call) and dotted_name(parent.func) == "len" and parent.args == [node]:
+                return
+            if isinstance(parent, ast.Subscript) and parent.value is node:
+                if isinstance(parent.ctx, (ast.Store, ast.Del)):
+                    raise self.error(parent, f"Final constant '{node.id}' is read-only")
+                if isinstance(parent.slice, ast.Slice):
+                    raise self.error(
+                        parent, f"Final constant '{node.id}' does not support slicing; use a comprehension"
+                    )
+                return
+            if isinstance(parent, (ast.For, ast.comprehension)) and parent.iter is node:
+                return
+            if (
+                value_type.kind == "list"
+                and isinstance(parent, ast.Call)
+                and dotted_name(parent.func) in {"enumerate", "zip"}
+                and isinstance(parents.get(id(parent)), (ast.For, ast.comprehension))
+            ):
+                return
+            if (
+                value_type.kind == "dict"
+                and isinstance(parent, ast.Attribute)
+                and parent.attr in {"get", "keys", "values", "items"}
+            ):
+                return
+            if (
+                value_type.kind == "dict"
+                and isinstance(parent, ast.Compare)
+                and isinstance(parent.ops[0], (ast.In, ast.NotIn))
+                and parent.comparators[0] is node
+            ):
+                return
+            raise self.error(
+                node,
+                f"Final constant '{node.id}' is read-only and cannot be mutated or passed as a mutable {value_type.kind}",
+            )
         if isinstance(parent, ast.Call) and dotted_name(parent.func) in {"len", *_DEEPCOPY} and parent.args == [node]:
             return
         if value_type.kind in {"list", "dict"}:
+            if isinstance(parent, ast.Return) and parent.value is node:
+                if self._is_container_local(info, node):
+                    return
+                elem = element_of(value_type)
+                hint = "copy.deepcopy(...)" if self.program.is_place(elem) else f"{ast.unparse(node)}.copy()"
+                raise self.error(
+                    node,
+                    f"cannot return borrowed {value_type.kind} '{ast.unparse(node)}' directly; "
+                    f"return {hint} to return a fresh copy",
+                )
             if isinstance(parent, ast.Subscript) and parent.value is node:
                 return
-            if isinstance(parent, ast.For) and parent.iter is node:
+            if isinstance(parent, (ast.For, ast.comprehension)) and parent.iter is node:
+                return
+            if (
+                value_type.kind == "list"
+                and isinstance(parent, ast.Call)
+                and dotted_name(parent.func) in {"enumerate", "zip"}
+                and isinstance(parents.get(id(parent)), (ast.For, ast.comprehension))
+            ):
                 return
             if isinstance(parent, ast.Attribute) and parent.attr in (
                 _LIST_METHODS if value_type.kind == "list" else _DICT_METHODS
@@ -1087,6 +1496,8 @@ class _Validator:
                 and parent.comparators[0] is node
             ):
                 return
+            if isinstance(parent, ast.Call) and self._host_container_parameter(parent, node):
+                return
             if isinstance(parent, ast.Call) and self._extern_parameter(parent, node) is not None:
                 # Python passes the container itself, which a later call could change or rebind after C has read
                 # it.
@@ -1098,45 +1509,84 @@ class _Validator:
                         "method or extern; assign that argument to a local first",
                     )
                 return
-            where = "local" if isinstance(node, ast.Name) else "field"
+            where = (
+                "parameter"
+                if self._is_container_param(info, node)
+                else ("local" if isinstance(node, ast.Name) else "field")
+            )
             if value_type.kind == "list":
                 raise self.error(
                     node,
-                    f"'{ast.unparse(node)}' is a list {where}; index it, iterate it, or call len, append, pop, "
-                    "clear or copy; Python would share it, so copy it explicitly",
+                    f"'{ast.unparse(node)}' is a list {where}; index it, iterate it, pass it to a @host function, "
+                    "or call len, append, pop, clear or copy; Python would share it, so copy it explicitly",
                 )
             raise self.error(
                 node,
-                f"'{ast.unparse(node)}' is a dict {where}; index it, test 'in', iterate it, or call len, get, pop, "
-                "clear, copy, keys, values or items; Python would share it, so copy it explicitly",
+                f"'{ast.unparse(node)}' is a dict {where}; index it, test 'in', iterate it, pass it to a @host function, "
+                "or call len, get, pop, clear, copy, keys, values or items; Python would share it, so copy it explicitly",
             )
 
     def _validate_container_copy(self, node: ast.Call, parents: dict[int, ast.AST]) -> None:
-        """A copy of a list or dict is a new container, which Host code holds only in a container local or field:
-        functions take and return no containers."""
+        """A copy of a list or dict is a new container, which may be assigned, returned, or passed."""
 
         parent = parents.get(id(node))
-        if (
-            isinstance(parent, (ast.Assign, ast.AnnAssign))
-            and parent.value is node
-            and len(_targets(parent)) == 1
-            and isinstance(_targets(parent)[0], (ast.Name, ast.Attribute))
-        ):
+        if self._is_container_sink(node, parent):
             return
         raise self.error(
-            node, f"'{ast.unparse(node)}' copies a container only as the value of a list or dict local or field"
+            node,
+            f"'{ast.unparse(node)}' copies a container only as the value of a list or dict local or field, "
+            "a return value, or a @host container argument",
         )
 
     def _validate_str_use(self, info: HostFunctionInfo, node: ast.expr, parents: dict[int, ast.AST]) -> None:
-        """A str is read where it appears: copied into a str local or field, compared, formatted, joined, used as a
-        dict key, measured, or passed to an extern, a Host function's str parameter, or a constructor's str field.
-        A Host function copies a str parameter on entry and returns no str, so a str never leaves the function or
-        instance owning its bytes."""
+        """A str is read where it appears: copied into a str local or field, returned from a Host function or method,
+        compared, formatted, joined, used as a dict key, measured, or passed to an extern, a Host function's str
+        parameter, or a constructor's str field."""
 
         if info.kind != "host":
             raise self.error(node, f"@func helper '{info.symbol}' cannot use str values; they are Host-only")
         parent = parents.get(id(node))
         if isinstance(parent, (ast.Assign, ast.AnnAssign, ast.AugAssign)) and parent.value is node:
+            return
+        if isinstance(parent, ast.Return) and parent.value is node:
+            return
+        if isinstance(parent, ast.Expr) and parent.value is node and isinstance(node, ast.Call):
+            return
+        if isinstance(parent, ast.List) and any(item is node for item in parent.elts):
+            return
+        if isinstance(parent, ast.Dict) and any(item is node for item in parent.values):
+            return
+        if (
+            isinstance(parent, ast.Call)
+            and isinstance(parent.func, ast.Attribute)
+            and id(parent.func.value) in info.expressions
+            and (
+                (
+                    info.expression_type(parent.func.value).kind == "list"
+                    and parent.func.attr == "append"
+                    and parent.args == [node]
+                )
+                or (
+                    info.expression_type(parent.func.value).kind == "dict"
+                    and parent.func.attr in {"get", "pop"}
+                    and len(parent.args) == 2
+                    and parent.args[1] is node
+                )
+            )
+        ):
+            return
+        if isinstance(parent, ast.Attribute) and parent.value is node and parent.attr in _STR_METHODS:
+            return
+        if (
+            isinstance(parent, ast.Call)
+            and isinstance(parent.func, ast.Attribute)
+            and parent.func.attr in _STR_METHODS
+            and id(parent.func.value) in info.expressions
+            and info.expression_type(parent.func.value).kind == "str"
+            and any(arg is node for arg in parent.args)
+        ):
+            return
+        if isinstance(parent, ast.ListComp) and parent.elt is node:
             return
         if isinstance(parent, ast.FormattedValue) and parent.value is node:
             return
@@ -1148,11 +1598,24 @@ class _Validator:
             return
         if self._is_dict_key(info, node, parent):
             return
+        if isinstance(parent, ast.Subscript) and parent.value is node:
+            if isinstance(parent.ctx, (ast.Store, ast.Del)):
+                raise self.error(parent, "str is immutable and does not support item assignment")
+            return
         if isinstance(parent, ast.Compare) and not isinstance(parent.ops[0], (ast.In, ast.NotIn)):
-            if any(info.expression_type(operand).kind != "str" for operand in [parent.left, *parent.comparators]):
-                raise self.error(parent, "a str compares only with a str")
-            if not isinstance(parent.ops[0], (ast.Eq, ast.NotEq)):
-                raise self.error(parent, "str values compare only with == and !=")
+            if isinstance(parent.ops[0], (ast.Is, ast.IsNot)):
+                return
+            has_opt = False
+            for operand in [parent.left, *parent.comparators]:
+                op_t = info.expression_type(operand)
+                if op_t.kind in {"none", "optional"}:
+                    has_opt = True
+                if op_t.kind not in {"str", "none"} and not (
+                    op_t.kind == "optional" and element_of(op_t).kind == "str"
+                ):
+                    raise self.error(parent, "a str compares only with a str")
+            if has_opt and not isinstance(parent.ops[0], (ast.Eq, ast.NotEq)):
+                raise self.error(parent, "Optional[str] values compare only with ==, !=, is, and is not")
             return
         if isinstance(parent, ast.Call) and self._extern_parameter(parent, node) is not None:
             return
@@ -1187,14 +1650,17 @@ class _Validator:
         return parameter if parameter.kind in TRANSFERRED_KINDS else None
 
     def _host_str_parameter(self, call: ast.Call, node: ast.expr) -> bool:
-        """Whether `node` is passed to a str parameter of a Host function or method, which copies it on entry."""
+        """Whether `node` is passed to a str or Optional[str] parameter of a Host function or method."""
 
         name = call_name(call.func)
         callee = self.program.functions.get(name)
         if callee is None or callee.kind != "host":
             return False
         position = next((index for index, argument in enumerate(call.args) if argument is node), None)
-        return position is not None and callee.parameters[position][1].kind == "str"
+        if position is None:
+            return False
+        param_t = callee.parameters[position][1]
+        return param_t.kind == "str" or (param_t.kind == "optional" and element_of(param_t).kind == "str")
 
     def _validate_owned_result(self, info: HostFunctionInfo, node: ast.Call, parents: dict[int, ast.AST]) -> None:
         """An extern's str, list or dict result is received like a copy, into a local or field of its type: Host
@@ -1240,6 +1706,8 @@ class _Validator:
         def is_dict(value: ast.expr) -> bool:
             return id(value) in info.expressions and info.expression_type(value).kind == "dict"
 
+        if isinstance(parent, ast.Dict):
+            return any(key is node for key in parent.keys)
         if isinstance(parent, ast.Subscript):
             return parent.slice is node and is_dict(parent.value)
         if isinstance(parent, ast.Compare) and isinstance(parent.ops[0], (ast.In, ast.NotIn)):
@@ -1256,20 +1724,48 @@ class _Validator:
     def _loop_targets(self, info: HostFunctionInfo, node: ast.For) -> list[tuple[str, ConcreteType]]:
         """The locals a for loop binds and their types."""
 
-        if isinstance(node.iter, ast.Call) and dotted_name(node.iter.func) == "range":
-            assert isinstance(node.target, ast.Name)
-            return [(node.target.id, ConcreteType("scalar", "i32"))]
-        iterated = info.expression_type(node.iter)
+        return self._iter_targets(info, node.target, node.iter)
+
+    def _iter_targets(
+        self, info: HostFunctionInfo, target: ast.expr, iter_node: ast.expr
+    ) -> list[tuple[str, ConcreteType]]:
+        """The locals an iterable (range, list, dict view, enumerate, zip) binds and their types."""
+
+        i32 = ConcreteType("scalar", "i32")
+        if isinstance(iter_node, ast.Call) and dotted_name(iter_node.func) == "range":
+            assert isinstance(target, ast.Name)
+            return [(target.id, i32)]
+        if isinstance(iter_node, ast.Call) and dotted_name(iter_node.func) == "enumerate":
+            assert isinstance(target, ast.Tuple)
+            names = [item.id for item in target.elts]  # type: ignore[attr-defined]
+            src = iter_node.args[0]
+            elem = (
+                i32
+                if isinstance(src, ast.Call) and dotted_name(src.func) == "range"
+                else element_of(info.expression_type(src))
+            )
+            return [(names[0], i32), (names[1], elem)]
+        if isinstance(iter_node, ast.Call) and dotted_name(iter_node.func) == "zip":
+            assert isinstance(target, ast.Tuple)
+            names = [item.id for item in target.elts]  # type: ignore[attr-defined]
+            elems = [
+                i32
+                if isinstance(src, ast.Call) and dotted_name(src.func) == "range"
+                else element_of(info.expression_type(src))
+                for src in iter_node.args
+            ]
+            return list(zip(names, elems, strict=True))
+        iterated = info.expression_type(iter_node)
         if iterated.kind == "list":
-            assert isinstance(node.target, ast.Name)
-            return [(node.target.id, element_of(iterated))]
-        view = node.iter.func.attr if isinstance(node.iter, ast.Call) else "keys"  # type: ignore[attr-defined]
+            assert isinstance(target, ast.Name)
+            return [(target.id, element_of(iterated))]
+        view = iter_node.func.attr if isinstance(iter_node, ast.Call) else "keys"  # type: ignore[attr-defined]
         if view == "items":
-            assert isinstance(node.target, ast.Tuple)
-            names = [item.id for item in node.target.elts]  # type: ignore[attr-defined]
+            assert isinstance(target, ast.Tuple)
+            names = [item.id for item in target.elts]  # type: ignore[attr-defined]
             return [(names[0], key_of(iterated)), (names[1], element_of(iterated))]
-        assert isinstance(node.target, ast.Name)
-        return [(node.target.id, key_of(iterated) if view == "keys" else element_of(iterated))]
+        assert isinstance(target, ast.Name)
+        return [(target.id, key_of(iterated) if view == "keys" else element_of(iterated))]
 
     def _locals(self, info: HostFunctionInfo, statements: tuple[TypedStatement, ...]) -> None:
         for statement in statements:
@@ -1282,6 +1778,26 @@ class _Validator:
             return
         if lvalue.type.kind == "void":
             raise self.error(node, f"local '{lvalue.name}' is assigned a value of no type")
+        if lvalue.type.kind == "none":
+            previous = info.local_types.get(lvalue.name)
+            if previous is not None and previous.kind == "optional":
+                return
+            raise self.error(
+                node,
+                f"local '{lvalue.name}' assigned None requires an Optional annotation, as in {lvalue.name}: T | None = None",
+            )
+        if lvalue.type.kind == "optional":
+            if info.kind != "host":
+                raise self.error(
+                    node, f"@func helper '{info.symbol}' cannot hold {lvalue.type.spelling}; Optional is Host-only"
+                )
+            _check_optional(
+                self.context,
+                node,
+                lvalue.type,
+                lambda name: tuple(field for _, field in self.program.struct_fields(name)),
+                self._contains_place,
+            )
         if lvalue.type.kind in {"list", "dict"}:
             if info.kind != "host":
                 raise self.error(
@@ -1298,6 +1814,11 @@ class _Validator:
             raise self.error(node, f"'{lvalue.name}' names a borrowed instance; it cannot be rebound")
         previous = info.local_types.setdefault(lvalue.name, lvalue.type)
         if previous != lvalue.type:
+            if previous.kind == "optional" and element_of(previous) == lvalue.type:
+                return
+            if lvalue.type.kind == "optional" and element_of(lvalue.type) == previous:
+                info.local_types[lvalue.name] = lvalue.type
+                return
             raise self.error(
                 node,
                 f"Host local '{lvalue.name}' changes type from {previous.spelling} to {lvalue.type.spelling}; "
@@ -1307,6 +1828,20 @@ class _Validator:
     def _validate_call(self, info: HostFunctionInfo, node: ast.Call) -> None:
         name = call_name(node.func)
         if name in STORAGE_CREATIONS and info.expression_type(node).kind == "storage":
+            storage_type = info.expression_type(node)
+            elem = element_of(storage_type)
+
+            def raw_fields(sname: str) -> tuple[ConcreteType, ...]:
+                return tuple(ft for _, ft in self.program.structs[sname].fields)
+
+            place_names = frozenset(sname for sname, s in self.program.structs.items() if s.place)
+            if not is_pure_ssa_value(elem, raw_fields, host_only_structs=place_names, allow_f16=False):
+                raise self.error(
+                    node,
+                    f"Host TensorStorage elements must be Pure SSA Values (excluding f16); {elem.spelling} is not one",
+                )
+            return
+        if name in VALUE_CONSTRUCTORS and info.expression_type(node).kind == "tensor":
             return
         if dotted_name(node.func) in _DEEPCOPY and name not in self.program.functions:
             if info.kind != "host":
@@ -1345,8 +1880,11 @@ class _Validator:
                 (receiver == "list" and name in _LIST_METHODS)
                 or (receiver == "dict" and name in _DICT_METHODS)
                 or (receiver == "storage" and name in _STORAGE_METHODS)
+                or (receiver == "str" and name in _STR_METHODS)
             ):
                 return
+        if name in {"enumerate", "zip"} and isinstance(node.func, ast.Name):
+            return
         if name in self.program.functions:
             callee = self.program.functions[name]
             if callee.kind == "host" and info.kind != "host":
@@ -1385,6 +1923,8 @@ class _Validator:
             if not isinstance(node.op, ast.Add):
                 raise self.error(node, "str values join only with +")
             return
+        if isinstance(node.op, ast.MatMult):
+            return
         self._validate_operator(node, node.op, result)
         for operand in (node.left, node.right):
             operand_type = info.expression_type(operand)
@@ -1394,14 +1934,14 @@ class _Validator:
 
     def _place_root(self, info: HostFunctionInfo, node: ast.expr) -> ast.Name | None:
         """The place a chain of field and element accesses starts from, if it starts from one: a class parameter or
-        local, or a list or dict local."""
+        local, or a list or dict local or parameter."""
 
         while isinstance(node, (ast.Attribute, ast.Subscript)):
             node = node.value
         if not isinstance(node, ast.Name):
             return None
         local = info.local_types.get(node.id)
-        if local is None or not (self.program.is_place(local) or self._is_container_local(info, node)):
+        if local is None or not (self.program.is_place(local) or self._is_container_name(info, node)):
             return None
         return node
 
@@ -1421,9 +1961,9 @@ class _Validator:
 
     def _validate_store(self, info: HostFunctionInfo, node: ast.Subscript) -> None:
         # Values are never written into (typing rejects element stores into Tensors), so an indexed store writes a
-        # container: a storage, a list or dict local, or a list or dict field of an instance.
+        # container: a storage, a list or dict local or parameter, or a list or dict field of an instance.
         field = node.value
-        if info.expression_type(field).kind == "storage" or self._is_container_local(info, field):
+        if info.expression_type(field).kind == "storage" or self._is_container_name(info, field):
             return
         if (
             self._place_root(info, node) is None

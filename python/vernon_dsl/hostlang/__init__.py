@@ -5,9 +5,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from .check import CheckReport, LintWarning, check_host
 from .externs import ExternRegistry, HostBindingError, default_registry
 from .model import HostEffect, HostProgram, HostStatus
-from .values import HostExecutionError
+from .values import HostError, HostExecutionError
 
 if TYPE_CHECKING:
     from .module import HostModule
@@ -50,14 +51,18 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
+    "CheckReport",
     "ExternRegistry",
     "HostBindingError",
     "HostEffect",
+    "HostError",
     "HostExecutionError",
     "HostModule",
     "HostProgram",
     "HostStatus",
+    "LintWarning",
     "address_of",
+    "check_host",
     "default_registry",
     "library_identity",
     "load_host_module",

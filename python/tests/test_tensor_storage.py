@@ -37,14 +37,14 @@ def _context(session: object) -> SimpleNamespace:
     return SimpleNamespace(identity=session.identity, session=session)
 
 
-@vd.struct(shared=True)
+@vd.struct
 class StorageVertex:
     position: vd.Vector[vd.f32, 3]
     weight: vd.f64
     uv: vd.Vector[vd.f32, 2]
 
 
-@vd.struct(shared=True)
+@vd.struct
 class NestedRecord:
     vertex: StorageVertex
     pair: vd.Tuple[vd.f32, vd.i32]
@@ -203,8 +203,13 @@ class TensorStorageRuntimeTests(unittest.TestCase):
         storage._resident_buffer(_context(state))
         self.assertEqual(uploads, [(0, 32)])
         np.testing.assert_array_equal(np.frombuffer(bytes(backing), dtype=np.float32), np.full((8,), 0.5))
-        with self.assertRaisesRegex(TypeError, "Struct TensorStorage"):
-            vd.storage.zeros(dtype=StorageVertex, shape=(2,))[0]
+        struct_storage = vd.storage.zeros(dtype=StorageVertex, shape=(2,))
+        zero_vertex = struct_storage[0]
+        self.assertIsInstance(zero_vertex, StorageVertex)
+        self.assertEqual(zero_vertex.weight, 0.0)
+        struct_storage[1] = StorageVertex(position=vd.Vector([1.0, 2.0, 3.0]), weight=4.5, uv=vd.Vector([0.25, 0.75]))
+        self.assertEqual(struct_storage[1].weight, 4.5)
+        self.assertEqual(struct_storage[1].position.tolist(), [1.0, 2.0, 3.0])
 
     def test_fragmented_view_update_preserves_gpu_written_gaps(self) -> None:
         storage = vd.storage.zeros(dtype=vd.f32, shape=(1024,))
@@ -911,18 +916,19 @@ class TensorStorageRuntimeTests(unittest.TestCase):
 
     def test_struct_storage_rejects_non_projectable_or_unknown_fields(self) -> None:
         @vd.struct
-        class DeviceRecord:
+        class Record:
             pair: vd.Tuple[vd.f32, vd.i32]
 
-        storage = vd.storage.zeros(dtype=DeviceRecord, shape=(2,))
+        storage = vd.storage.zeros(dtype=Record, shape=(2,))
         with self.assertRaisesRegex(TypeError, "Scalar or Tensor"):
             storage.field("pair")
         with self.assertRaisesRegex(ValueError, "has no field"):
             storage.field("missing")
         aggregate_view = storage.view()
-        self.assertIs(aggregate_view.element_type, DeviceRecord)
-        with self.assertRaisesRegex(TypeError, "cannot materialize"):
-            storage.to_values()
+        self.assertIs(aggregate_view.element_type, Record)
+        values = storage.to_values()
+        self.assertEqual(len(values), 2)
+        self.assertTrue(all(isinstance(item, Record) and item.pair == (0.0, 0) for item in values))
 
     def test_struct_storage_round_trips_immutable_logical_values(self) -> None:
         values = tuple(

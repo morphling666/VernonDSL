@@ -7,7 +7,7 @@ class Entity:
     pass
 
 
-@vd.struct(shared=True, c_type="DemoTransform")
+@vd.struct(c_type="DemoTransform")
 class Transform:
     position: Vector[f32, 3]
     scale: f32

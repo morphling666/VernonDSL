@@ -15,6 +15,10 @@ Vernon is a statically typed GPU and graphics DSL embedded in Python syntax.
 The frontend parses source without importing or executing the shader module.
 Python spelling does not imply Python runtime semantics.
 
+> **Unified Language Contract:** The cross-cutting type taxonomy (Pure SSA Values vs `@vd.params` vs Device Storage
+> vs Host Memory & Runtime), single authoritative portable intrinsics table, and GPU/Host
+> anti-divergence rules are normatively defined in [`unified_contract.md`](unified_contract.md).
+
 ## 1. Semantic categories
 
 Every language type belongs to exactly one category:
@@ -93,8 +97,8 @@ sequence literal. The v3 `vec`, `mat`, `vec*`, and `mat*` spellings are removed.
 `Array` is removed. `Tensor[T, (N,)]` is the fixed-size homogeneous sequence
 Value.
 
-In device code, `vd.tensor.zeros(T, shape)`, `vd.tensor.full(T, shape, value)` and
-`vd.tensor.eye(T, n)` construct Tensor Values with compile-time shapes, and `k`
+In device and Host code, `vd.tensor.zeros(T, shape)`, `vd.tensor.full(T, shape, value)` and
+`vd.tensor.eye(T, n)` construct Pure SSA Tensor Values with compile-time shapes, and in device code `k`
 leading indices into a rank-`r` TensorView load or store the Tensor over its
 `r - k` trailing static axes ([`subtensor_values.md`](subtensor_values.md)).
 

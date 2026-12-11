@@ -64,12 +64,12 @@ _HOST_MODULES = {
     "unittest",
     "vernon_dsl",
 }
-# The package of `vernon_dsl` whose device functions kernels import; the rest of `vernon_dsl` is the language.
-_DEVICE_LIBRARY = "vernon_dsl.lib"
+# The packages of `vernon_dsl` whose functions device/host code imports; the rest of `vernon_dsl` is the language.
+_DSL_LIBRARIES = ("vernon_dsl.lib", "vernon_dsl.std")
 
 
 def _host_module(name: str) -> bool:
-    if name == _DEVICE_LIBRARY or name.startswith(_DEVICE_LIBRARY + "."):
+    if any(name == lib or name.startswith(lib + ".") for lib in _DSL_LIBRARIES):
         return False
     return name.split(".", 1)[0] in _HOST_MODULES
 
@@ -244,6 +244,8 @@ class _Module:
     # Module-level `NAME = expression` other than specialization declarations. The ones that fold at compile time
     # are module constants; folding needs the import graph, so `ModuleGraph._constant_value` does it.
     assignments: dict[str, ast.expr] = field(default_factory=dict)
+    # Module-level `NAME: Final[T] = ...` read-only Host constants/tables lowered to `.rodata`.
+    const_tables: dict[str, ast.AnnAssign] = field(default_factory=dict)
     import_specs: dict[str, _ImportSpec] = field(default_factory=dict)
     symbol_imports: dict[str, tuple["_Module", str]] = field(default_factory=dict)
     module_imports: dict[str, "_Module"] = field(default_factory=dict)
@@ -259,7 +261,12 @@ class _Module:
     def declares_symbol(self, name: str) -> bool:
         """Whether this module binds `name` at top level; an assignment only exports a value if it folds."""
 
-        return name in self.definitions or name in self.specializations or name in self.assignments
+        return (
+            name in self.definitions
+            or name in self.specializations
+            or name in self.assignments
+            or name in self.const_tables
+        )
 
     def type_variables(self) -> tuple[str, ...]:
         """The names this module binds to `TypeVar(...)`, which its generic externs' annotations use."""
@@ -932,6 +939,7 @@ class _ReferenceRewriter(ast.NodeTransformer):
     def __init__(self, module: _Module, emitted_names: dict[tuple[Path, str], str]):
         self.module = module
         self.emitted_names = emitted_names
+        self._locals: set[str] = set()
 
     def _resolve(self, node: ast.expr) -> ast.expr:
         if getattr(node, "_vernon_emitted", False):
@@ -940,7 +948,9 @@ class _ReferenceRewriter(ast.NodeTransformer):
             imported = self.module.symbol_imports.get(node.id)
             if imported:
                 target, symbol = imported
-                return copy_location(ast.Name(id=self.emitted_names[(target.path, symbol)], ctx=node.ctx), node)
+                if (target.path, symbol) in self.emitted_names:
+                    return copy_location(ast.Name(id=self.emitted_names[(target.path, symbol)], ctx=node.ctx), node)
+                return node
             if node.id in self.module.definitions:
                 misuse = _handle_member_misuse(self.module.definitions[node.id], node.id)
                 if misuse is not None and not getattr(node, "_vernon_handle_internal", False):
@@ -950,6 +960,11 @@ class _ReferenceRewriter(ast.NodeTransformer):
                         id=self.emitted_names[(self.module.path, node.id)],
                         ctx=node.ctx,
                     ),
+                    node,
+                )
+            if node.id in self.module.const_tables and (self.module.path, node.id) in self.emitted_names:
+                return copy_location(
+                    ast.Name(id=self.emitted_names[(self.module.path, node.id)], ctx=node.ctx),
                     node,
                 )
             return node
@@ -962,6 +977,8 @@ class _ReferenceRewriter(ast.NodeTransformer):
                 symbol = dotted.removeprefix(prefix)
                 if "." in symbol:
                     continue
+                if symbol in target.const_tables and (target.path, symbol) in self.emitted_names:
+                    return copy_location(ast.Name(id=self.emitted_names[(target.path, symbol)], ctx=node.ctx), node)
                 if symbol not in target.definitions:
                     self._error(node, f"module '{target.name}' has no symbol '{symbol}'")
                 misuse = _handle_member_misuse(target.definitions[symbol], symbol)
@@ -969,6 +986,32 @@ class _ReferenceRewriter(ast.NodeTransformer):
                     self._error(node, misuse)
                 return copy_location(ast.Name(id=self.emitted_names[(target.path, symbol)], ctx=node.ctx), node)
         return node
+
+    def visit_Name(self, node: ast.Name) -> ast.expr:
+        if isinstance(node.ctx, ast.Load) and node.id not in self._locals:
+            imported = self.module.symbol_imports.get(node.id)
+            if imported is not None:
+                target, symbol = imported
+                if symbol in target.const_tables and (target.path, symbol) in self.emitted_names:
+                    return copy_location(ast.Name(id=self.emitted_names[(target.path, symbol)], ctx=node.ctx), node)
+            if node.id in self.module.const_tables and (self.module.path, node.id) in self.emitted_names:
+                return copy_location(ast.Name(id=self.emitted_names[(self.module.path, node.id)], ctx=node.ctx), node)
+        return node
+
+    def visit_Attribute(self, node: ast.Attribute) -> ast.expr:
+        if isinstance(node.ctx, ast.Load):
+            dotted = _dotted_name(node) or ""
+            for alias, target in self.module.module_imports.items():
+                prefix = alias + "."
+                if dotted.startswith(prefix):
+                    symbol = dotted.removeprefix(prefix)
+                    if (
+                        "." not in symbol
+                        and symbol in target.const_tables
+                        and (target.path, symbol) in self.emitted_names
+                    ):
+                        return copy_location(ast.Name(id=self.emitted_names[(target.path, symbol)], ctx=node.ctx), node)
+        return self.generic_visit(node)
 
     def _rewrite_annotation(self, node: ast.expr | None) -> ast.expr | None:
         if node is None:
@@ -1016,9 +1059,17 @@ class _ReferenceRewriter(ast.NodeTransformer):
     def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
         original_name = node.name
         node.name = self.emitted_names.get((self.module.path, original_name), original_name)
-        node.args = self.visit(node.args)
-        node.returns = self._rewrite_annotation(node.returns)
-        node.body = [self.visit(statement) for statement in node.body]
+        previous_locals = self._locals
+        self._locals = {arg.arg for arg in node.args.args}
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                self._locals.add(sub.id)
+        try:
+            node.args = self.visit(node.args)
+            node.returns = self._rewrite_annotation(node.returns)
+            node.body = [self.visit(statement) for statement in node.body]
+        finally:
+            self._locals = previous_locals
         # The one decorator option naming a definition: a scoped extern's closer.
         for decorator in node.decorator_list:
             for keyword in decorator.keywords if isinstance(decorator, ast.Call) else ():
@@ -1032,9 +1083,17 @@ class _ReferenceRewriter(ast.NodeTransformer):
         rewritten: list[ast.stmt] = []
         for statement in node.body:
             if isinstance(statement, ast.FunctionDef):
-                statement.args = self.visit(statement.args)
-                statement.returns = self._rewrite_annotation(statement.returns)
-                statement.body = [self.visit(value) for value in statement.body]
+                previous_locals = self._locals
+                self._locals = {arg.arg for arg in statement.args.args}
+                for sub in ast.walk(statement):
+                    if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                        self._locals.add(sub.id)
+                try:
+                    statement.args = self.visit(statement.args)
+                    statement.returns = self._rewrite_annotation(statement.returns)
+                    statement.body = [self.visit(value) for value in statement.body]
+                finally:
+                    self._locals = previous_locals
                 rewritten.append(statement)
             else:
                 rewritten.append(self.visit(statement))
@@ -1195,6 +1254,20 @@ class ModuleGraph:
         library_externs: dict[str, tuple[Path, str, int, str | None]] = {}
         for module in self.order:
             rewriter = _ReferenceRewriter(module, emitted_names)
+            for original_name, const_node in module.const_tables.items():
+                if (module.path, original_name) not in self.reachable_symbols:
+                    continue
+                if self._constant_value(module, original_name) is not None:
+                    continue
+                transformed_const = clone_tree(const_node)
+                transformed_const = _Specializer(self, module, emitted_names).visit(transformed_const)
+                transformed_const = rewriter.visit(transformed_const)
+                assert isinstance(transformed_const, ast.AnnAssign) and isinstance(transformed_const.target, ast.Name)
+                transformed_const.target = copy_location(
+                    ast.Name(id=emitted_names[(module.path, original_name)], ctx=ast.Store()),
+                    transformed_const.target,
+                )
+                body.append(transformed_const)
             for original_name, definition in module.definitions.items():
                 if (module.path, original_name) not in self.reachable_symbols:
                     continue
@@ -1227,7 +1300,18 @@ class ModuleGraph:
                         # The call-graph check still remembers their original
                         # stage identity and rejects calls to them. Host functions
                         # and externs keep their decorators, which carry their ABI.
-                        transformed.decorator_list = [ast.Name(id="func", ctx=ast.Load())]
+                        # Shared @func(shared=True) helpers keep shared=True so
+                        # Host programs can call imported shared helpers too.
+                        if not is_entry and is_shared_function(transformed):
+                            transformed.decorator_list = [
+                                ast.Call(
+                                    func=ast.Name(id="func", ctx=ast.Load()),
+                                    args=[],
+                                    keywords=[ast.keyword(arg="shared", value=ast.Constant(True))],
+                                )
+                            ]
+                        else:
+                            transformed.decorator_list = [ast.Name(id="func", ctx=ast.Load())]
                 transformed = rewriter.visit(transformed)
                 assert isinstance(transformed, (ast.FunctionDef, ast.ClassDef))
                 if isinstance(transformed, ast.FunctionDef):
@@ -1307,6 +1391,8 @@ class ModuleGraph:
         owners: dict[str, Path] = {}
         for module in self.order:
             prefix = "" if module is root else self._symbol_prefix(module)
+            for symbol in module.const_tables:
+                emitted_names[(module.path, symbol)] = symbol if not prefix else f"{prefix}{symbol}"
             for symbol, definition in module.definitions.items():
                 keeps_name = _is_struct_declaration(definition) or (
                     isinstance(definition, ast.ClassDef)
@@ -1371,6 +1457,16 @@ class ModuleGraph:
 
     def _collect_definitions(self, module: _Module) -> None:
         for node in module.tree.body:
+            if (
+                isinstance(node, ast.AnnAssign)
+                and isinstance(node.target, ast.Name)
+                and node.value is not None
+                and isinstance(node.annotation, ast.Subscript)
+                and (_dotted_name(node.annotation.value) or "").split(".")[-1] == "Final"
+            ):
+                module.const_tables[node.target.id] = node
+                module.assignments[node.target.id] = node.value
+                continue
             if isinstance(node, ast.Assign):
                 self._collect_specialization(module, node)
                 if (
@@ -1531,6 +1627,7 @@ class ModuleGraph:
             self._error(module, spec.node, misuse)
         if (
             symbol not in target.definitions
+            and symbol not in target.const_tables
             and not target.declares_specialization(symbol)
             and self._constant_value(target, symbol) is None
         ):
@@ -1566,6 +1663,10 @@ class ModuleGraph:
                 # A method call names no extern, and its receiver's type is known only after inference.
                 for extern in _handle_externs(definition):
                     self._touch_symbol(module, extern)
+                return
+            const_table = module.const_tables.get(name)
+            if const_table is not None:
+                self._follow_references(module, const_table)
                 return
             if module.declares_symbol(name):
                 # Folding during discovery loads the modules a constant's value comes from, so they are hashed.

@@ -176,7 +176,7 @@ def compute_texture_sample(
     output[gid[0]] = vd.texture_sample(image, image_sampler, vd.Vector([u, 0.5]), 0.0)[0]
 
 
-@vd.struct(shared=True)
+@vd.struct
 class SampleCoordinate:
     u: vd.f32
     scale: vd.f32
@@ -556,19 +556,19 @@ def guarded_nested_assignments(
     output[0] = assignments_after_early_return(controls[0], controls[1])
 
 
-@vd.struct(shared=True)
+@vd.struct
 class AggregateRecord:
     vector: vd.Tensor[vd.f32, (2,)]
     pair: vd.Tuple[vd.i32, vd.f32]
 
 
-@vd.struct(shared=True)
+@vd.struct
 class RuntimeParameters:
     scale: vd.f32
     bias: vd.f32
 
 
-@vd.struct(shared=True)
+@vd.struct
 class OtherRuntimeParameters:
     scale: vd.f32
     bias: vd.f32

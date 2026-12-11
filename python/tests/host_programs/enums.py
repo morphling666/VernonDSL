@@ -23,7 +23,7 @@ class Light(IntEnum):
     GREEN = 1
 
 
-@vd.struct(shared=True)
+@vd.struct
 class Body:
     mode: Mode
     speed: f32

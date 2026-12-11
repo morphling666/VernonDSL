@@ -312,10 +312,10 @@ def _compile_error(tmp_path: Path, body: str) -> str:
             class Bag:
                 values: dict[i32, f32]
 
-                def fill(self) -> None:
-                    self.values = {1: 2.0}
+                def fill(self) -> i32:
+                    return i32(len({1: 2.0}))
             """,
-            "{} declares a dict local (x: dict[K, V] = {}) or empties a dict field or local",
+            "a dict is not passed as a value",
         ),
         (
             """

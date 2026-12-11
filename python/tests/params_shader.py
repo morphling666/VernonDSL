@@ -5,7 +5,7 @@ from typing import Annotated
 import vernon_dsl as vd
 
 
-@vd.struct(shared=True)
+@vd.struct
 class SurfaceParams:
     tint: vd.Vector[vd.f32, 4]
     gain: vd.f32

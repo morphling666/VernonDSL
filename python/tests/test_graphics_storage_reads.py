@@ -346,7 +346,7 @@ def pull_triangle_vertex(
     return vd.Vector([positions[vertex_index, 0], positions[vertex_index, 1], 0.0, 1.0])
 
 
-@vd.struct(shared=True)
+@vd.struct
 class MaterialRow:
     color: vd.Vector[vd.f32, 4]
     gain: vd.f32

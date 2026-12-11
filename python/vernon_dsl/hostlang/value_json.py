@@ -26,6 +26,7 @@ from .native import (
     clear_dict,
     dict_layout,
     insert_dict_entry,
+    release_record,
     replace_storage,
     reserve_record,
 )
@@ -184,19 +185,22 @@ def _initialize(descriptor: VhType, address: int, path: str) -> Callable[[], Non
     return write
 
 
-def _release_elements(descriptor: VhType, data: int, count: int) -> None:
-    if descriptor.fini:
+def _release_elements(descriptor: VhType, data: int, count: int, allocator: int | None = None) -> None:
+    if descriptor.kind == STR:
+        for index in range(count):
+            release_record(data + index * descriptor.size, 1, 1, allocator)
+    elif descriptor.fini:
         fini = _FINI(descriptor.fini)
         for index in range(count):
             fini(data + index * descriptor.size)
 
 
-def _release_list(element: VhType, address: int) -> Callable[[], None]:
+def _release_list(element: VhType, address: int, allocator: int | None) -> Callable[[], None]:
     """Releases what the elements a list holds own, before the list is replaced."""
 
     def write() -> None:
         record = VhListRecord.from_address(address)
-        _release_elements(element, record.data, record.size)
+        _release_elements(element, record.data, record.size, allocator)
 
     return write
 
@@ -223,11 +227,11 @@ def _refill(
         for step in staged:
             step()
         record = VhDictRecord.from_address(address)
-        if element.fini:
+        if element.fini or element.kind == STR:
             for index in range(record.used):
                 at = record.entries + index * entry.entry_size
                 if ctypes.c_uint64.from_address(at).value != _REMOVED:
-                    _release_elements(element, at + entry.value_offset, 1)
+                    _release_elements(element, at + entry.value_offset, 1, allocator)
         clear_dict(address, entry, allocator)
         for _, key, value in entries:
             target = insert_dict_entry(record, key, entry, allocator)
@@ -281,7 +285,7 @@ def _plan(
                 write()
 
         writes.append(build)
-        writes.append(_release_list(element, address))
+        writes.append(_release_list(element, address, allocator))
         record = VhListRecord.from_address(address)
         writes.append(_replace(record, scratch, len(value), element.size, element.alignment, allocator))
     elif kind == DICT:

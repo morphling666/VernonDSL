@@ -21,7 +21,7 @@ def mix_color(
     return left * (vd.f32(1.0) - amount) + right * amount
 
 
-@vd.struct(shared=True)
+@vd.struct
 class Palette:
     warm: vd.Vector[vd.f32, 4]
     cool: vd.Vector[vd.f32, 4]

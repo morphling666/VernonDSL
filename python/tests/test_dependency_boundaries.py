@@ -142,6 +142,20 @@ class DependencyBoundaryTests(unittest.TestCase):
                     imports,
                 )
 
+    def test_unified_language_registries_and_inference_split_boundaries(self) -> None:
+        spec_imports = imported_modules(ROOT / "language" / "intrinsics_spec.py")
+        self.assertFalse(
+            any(part in module for module in spec_imports for part in ("frontend", "hostlang", "_runtime", "compiler")),
+            spec_imports,
+        )
+        for name in ("inference_core.py", "inference_device.py", "type_rules.py"):
+            with self.subTest(module=name):
+                imports = imported_modules(ROOT / "frontend" / name)
+                self.assertFalse(
+                    any("hostlang" in module or "_runtime" in module for module in imports),
+                    imports,
+                )
+
     def test_bundle_planning_does_not_import_frontend_or_runtime(self) -> None:
         for path in sorted((ROOT / "bundle").glob("*.py")):
             with self.subTest(path=path.name):

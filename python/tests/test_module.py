@@ -40,7 +40,7 @@ class ModulePair:
     right: vd.f32
 
 
-@vd.struct(shared=True)
+@vd.struct
 class ModuleBounds:
     low: vd.i32
     extents: vd.Tensor[vd.i32, (3,)]

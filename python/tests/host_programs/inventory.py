@@ -4,7 +4,7 @@ import vernon_dsl as vd
 from vernon_dsl import Vector, f32, i32
 
 
-@vd.struct(shared=True)
+@vd.struct
 class Item:
     weight: f32
     count: i32

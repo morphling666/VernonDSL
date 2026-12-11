@@ -28,6 +28,7 @@ from .decorators import (
 )
 from .diagnostics import CompileError
 from .host_values import TangentLayout, TangentValue, replace
+from .hostlang.values import HostError
 from .intrinsics import (
     abs,
     acos,
@@ -322,6 +323,7 @@ __all__ = [
     "atomic_max",
     "atomic_min",
     "CompileError",
+    "HostError",
     "Compiler",
     "DepthStencilState",
     "DrawCommand",

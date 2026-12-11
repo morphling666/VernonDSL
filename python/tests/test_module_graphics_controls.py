@@ -111,7 +111,7 @@ blended_pipeline = vd.pipeline(
 )
 
 
-@vd.struct(shared=True)
+@vd.struct
 class CapturedShade:
     color: vd.Vector[vd.f32, 3]
     gain: vd.f32

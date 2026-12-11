@@ -552,7 +552,7 @@ def _compile_error(tmp_path: Path, body: str) -> str:
             T = TypeVar("T")
 
 
-            @vd.struct(shared=True)
+            @vd.struct
             class Point:
                 x: f32
 
@@ -623,7 +623,7 @@ def _compile_error(tmp_path: Path, body: str) -> str:
         ),
         (
             """
-            @vd.struct(shared=True)
+            @vd.struct
             class Bad:
                 inner: Inner
             """,

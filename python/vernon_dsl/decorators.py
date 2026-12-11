@@ -92,17 +92,26 @@ def kernel(function: Callable[..., Any] | None = None, *, workgroup_size: Workgr
     return decorate(function) if function is not None else decorate
 
 
-def host(function: Any = None, *, effects: str = "io", meta: Mapping[str, Any] | None = None) -> Any:
+def host(
+    function: Any = None,
+    *,
+    effects: str = "io",
+    meta: Mapping[str, Any] | None = None,
+) -> Any:
     """Declare Host code: CPU code that may call `@extern` C functions. In development it runs as the Python it is
     written in; packaged builds compile it ahead of time to a native or wasm32 object.
 
     On a function, `effects` bounds what its extern calls may do: pure, read, write, or io.
 
-    On a class, the annotated fields are mutable state with defaults, and methods take `self` by reference; a
-    method is `io` unless it carries its own `@host(effects=...)`. Instances keep their state in the C layout the
-    compiled code uses; compiled, `<Class>__init` initializes memory the application owns. `meta=vd.meta(...)`
-    attaches metadata the compiler records in the reflection table without interpreting it; fields take theirs as
-    `Annotated[T, vd.meta(...)]`."""
+    On a class, the annotated fields are mutable state with defaults (single-owner place with borrow checking and move
+    semantics), and methods take `self` by reference; a method is `io` unless it carries its own `@host(effects=...)`.
+    Instances keep their state in the C layout the compiled code uses; compiled, `<Class>__init` initializes memory
+    the application owns.
+
+    For immutable copy-by-value records (C ABI `VH_STRUCT`), use `@vd.struct` instead.
+
+    `meta=vd.meta(...)` attaches metadata the compiler records in the reflection table without interpreting it; fields
+    take theirs as `Annotated[T, vd.meta(...)]`."""
 
     def decorate(value: Any) -> Any:
         if isinstance(value, type):
@@ -298,23 +307,30 @@ def enum(value: _T | None = None, *, c_type: str | None = None, meta: Mapping[st
 def struct(
     value: _T | None = None,
     *,
-    shared: bool = False,
     c_type: str | None = None,
     meta: Mapping[str, Any] | None = None,
 ) -> _T | Callable[[_T], _T]:
-    """Declare a Value Struct. In Host code, `meta=vd.meta(...)` and fields annotated `Annotated[T, vd.meta(...)]`
-    record metadata in the reflection table, as on `@host` classes."""
+    """Declare an immutable Value Struct (C ABI `VH_STRUCT`, copy-by-value, `vd.replace`).
+
+    Like C++/CUDA structs, `@vd.struct` carries no execution-space flag: its usable domain is derived from its fields.
+    Structs whose fields are all Pure SSA Values are usable in GPU kernels, pipelines, `Tensor`/`TensorView`/
+    `TensorStorage`, and Host code; structs holding Host-only values (`i64`, `u64`, `@vd.handle`, or `Optional` of a
+    Host Value) are Host-only and rejected in GPU code (handles and `Optional` are also rejected in `Tensor`/
+    `TensorStorage`); structs holding `f16` are Device-only. Heap-owning containers (`str`, `list`, `dict`,
+    `TensorStorage`) and mutable `@vd.host` classes are never allowed in a Struct.
+
+    In Host code, `c_type="Name"` names the C typedef, and `meta=vd.meta(...)` / `Annotated[T, vd.meta(...)]` record
+    metadata in the reflection table."""
 
     def decorate(cls: _T) -> _T:
-        from .host_values import forbid_struct_construction, make_shared_struct
+        from .host_values import make_struct
 
         options: dict[str, Any] = {"c_type": c_type} if c_type is not None else {}
         if meta is not None:
             options["meta"] = dict(meta)
-        mark(cls, "struct", shared=shared, **options)
+        mark(cls, "struct", **options)
         record_declaration_source(cls)
-        transformed = make_shared_struct(cls) if shared else forbid_struct_construction(cls)
-        return transformed
+        return make_struct(cls)
 
     return decorate(value) if value is not None else decorate
 

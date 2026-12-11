@@ -25,6 +25,11 @@ only the rest.
   performance on the linked-schedule runtime: targets, ISPC-style
   SIMT-to-SIMD CPU kernels, exact floating point, fusion, 64-bit integers
   and the Vulkan high tier.
+- [`unified_specialization_and_polymorphism.md`](unified_specialization_and_polymorphism.md)
+  (proposed): unified compile-time specialization (`TypeVar` + `Protocol`,
+  module-level `vd.const`, `vd.When`, static branches, `<module>:<Name>`
+  identity) and `@vd.variant` tagged unions across Device and Host (Python
+  3.11+).
 
 ## Graphics Programs
 

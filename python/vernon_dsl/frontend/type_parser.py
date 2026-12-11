@@ -9,7 +9,6 @@ from ..language.ast_utils import dotted_name, subscript_items
 from ..language.scalar_types import HOST_SCALAR_TYPES, SCALAR_ALIASES, SCALAR_TYPES
 from ..types import Interpolation
 from .model import (
-    HOST_STORAGE_ELEMENTS,
     HOST_STORAGE_MAX_RANK,
     ConcreteType,
     InterfaceMetadata,
@@ -51,6 +50,17 @@ class TypeParser:
         return AnnotatedType(self.parse_type(node))
 
     def parse_type(self, node: ast.AST) -> ConcreteType:
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            if not self.host:
+                raise self.context.error(node, "union types are Host-only; device code cannot use them")
+            left_none = isinstance(node.left, ast.Constant) and node.left.value is None
+            right_none = isinstance(node.right, ast.Constant) and node.right.value is None
+            if left_none == right_none:
+                raise self.context.error(node, "union types are supported only as T | None (Optional[T])")
+            inner = self.parse_type(node.right if left_none else node.left)
+            if inner.kind == "optional":
+                raise self.context.error(node, "nested Optional is not supported")
+            return ConcreteType("optional", "Optional", (inner,))
         type_name = (dotted_name(node) or "").split(".")[-1]
         type_name = SCALAR_ALIASES.get(type_name, type_name)
         if type_name in SCALAR_TYPES:
@@ -76,6 +86,15 @@ class TypeParser:
 
         constructor = (dotted_name(node.value) or "").split(".")[-1]
         items = subscript_items(node)
+        if constructor == "Optional":
+            if not self.host:
+                raise self.context.error(node, "'Optional' is a Host-only type; device code cannot use it")
+            if len(items) != 1:
+                raise self.context.error(node, "Optional takes one type argument")
+            inner = self.parse_type(items[0])
+            if inner.kind == "optional":
+                raise self.context.error(node, "nested Optional is not supported")
+            return ConcreteType("optional", "Optional", (inner,))
         if constructor == "list" and dotted_name(node.value) == "list":
             if not self.host:
                 raise self.context.error(node, "'list' is a Host-only type; device code cannot use it")
@@ -112,16 +131,18 @@ class TypeParser:
             return ConcreteType("tuple", "Tuple", elements)
         if constructor == "TensorStorage" and self.host:
             # A Host storage owns its elements, so it has no access mode; its rank is static and each extent is
-            # a size or dyn.
+            # a size or dyn. Elements must be Pure SSA Values (excluding f16).
             if len(items) != 2 or not isinstance(items[1], ast.Tuple) or not items[1].elts:
                 raise self.context.error(
                     node, "a Host TensorStorage takes an element type and a shape, as in TensorStorage[f32, (dyn, 4)]"
                 )
             element = self.parse_type(items[0])
-            if element.kind != "scalar" or element.name not in HOST_STORAGE_ELEMENTS:
+            if element.kind not in {"scalar", "enum", "struct", "tuple", "tensor"} or (
+                element.kind == "scalar" and element.name == "f16"
+            ):
                 raise self.context.error(
                     items[0],
-                    f"Host TensorStorage elements are bool, i32, u32, f32 or f64; {element.spelling} is not one",
+                    f"Host TensorStorage elements must be Pure SSA Values (excluding f16); {element.spelling} is not one",
                 )
             if len(items[1].elts) > HOST_STORAGE_MAX_RANK:
                 raise self.context.error(items[1], f"a Host TensorStorage has at most {HOST_STORAGE_MAX_RANK} axes")

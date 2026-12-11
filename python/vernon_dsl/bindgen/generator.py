@@ -121,6 +121,8 @@ class Library:
     def value_handle(self, value_type: ConcreteType) -> _Handle | None:
         """The handle `value_type` is when its bits convert to a C++ value."""
 
+        if value_type.kind == "optional" and element_of(value_type).kind == "handle":
+            value_type = element_of(value_type)
         if value_type.kind != "handle":
             return None
         handle = self.handles[value_type.name]
@@ -346,6 +348,10 @@ def _type_parameter(extern: HostExtern) -> tuple[int, str] | None:
     return index, extern.source.args.args[index].arg if extern.type_passed else "type"
 
 
+def _is_optional_handle(value_type: ConcreteType) -> bool:
+    return value_type.kind == "optional" and element_of(value_type).kind == "handle"
+
+
 def _items(value_type: ConcreteType) -> list[ConcreteType]:
     """What a list or dict holds: its element, or its key and value."""
 
@@ -364,14 +370,14 @@ def _check(library: Library, extern: HostExtern) -> None:
             continue
         if parameter.kind in {"list", "dict"}:
             _check_items(library, f"{where}: parameter {name}", parameter)
-        elif parameter.kind not in {*_ITEM_KINDS, "str"}:
+        elif parameter.kind not in {*_ITEM_KINDS, "str"} and not _is_optional_handle(parameter):
             raise BindgenError(f"{where}: parameter {name} is a {parameter.spelling}, which bindings do not pass yet")
         if library.handle(parameter) is not None and not status:
             raise BindgenError(f"{where} takes a {parameter.name} handle, so it is abi='status': a stale handle fails")
     result = extern.result
     if result is not None and not _is_variable(extern, result):
         allowed = {*_ITEM_KINDS, *_OWNED_RESULTS} if status else {"scalar", "enum", "handle"}
-        if result.kind not in allowed:
+        if result.kind not in allowed and not _is_optional_handle(result):
             raise BindgenError(f"{where}: a {result.spelling} result is not generated for abi='{extern.abi}'")
         if result.kind in {"list", "dict"}:
             _check_items(library, f"{where}: its result", result)
@@ -415,7 +421,7 @@ def _c_parameter(library: Library, extern: HostExtern, name: str, value_type: Co
     if value_type.kind in {"list", "dict"}:
         return f"VhSpan {name}"
     c_name = library.names.name(value_type)
-    if value_type.kind in {"scalar", "enum", "handle"}:
+    if value_type.kind in {"scalar", "enum", "handle"} or _is_optional_handle(value_type):
         return f"{c_name} {name}"
     if value_type.kind == "str":
         return f"VhStrArg {name}"
@@ -785,7 +791,7 @@ def _thunk(library: Library, extern: HostExtern) -> list[str]:
             item = _items_type(value_type, lambda item: _cpp_item(library, item))
             body.append(f"vh::Span<{item}> {name}_items({name});")
             arguments.append(f"{name}_items")
-        elif converter is not None and value_type.kind == "handle":
+        elif converter is not None and (value_type.kind == "handle" or _is_optional_handle(value_type)):
             arguments.append(f"{namespace}::{converter}({name})")
         elif struct is not None and struct.convert is not None:
             body.append(f"{struct.cpp} {name}_value = {namespace}::{struct.convert}(*{name});")
@@ -876,7 +882,7 @@ def _thunk(library: Library, extern: HostExtern) -> list[str]:
                 "    return VH_STATUS_OUT_OF_MEMORY;",
                 "}",
             ]
-        elif converter is not None and result.kind == "handle":
+        elif converter is not None and (result.kind == "handle" or _is_optional_handle(result)):
             body.append(f"*out = {namespace}::{converter}(returned.value());")
         elif result.kind in _OWNED_RESULTS:
             body += [
@@ -1202,6 +1208,8 @@ def _python_type(library: Library, extern: HostExtern | None, value_type: Concre
         return _PYTHON_SCALARS.get(value_type.name, "int")
     if value_type.kind in {"handle", "enum"}:
         return value_type.name
+    if value_type.kind == "optional":
+        return f"{_python_type(library, None, element_of(value_type))} | None"
     if value_type.kind == "str":
         return "str"
     if value_type.kind == "tensor":
@@ -1248,6 +1256,8 @@ def _nanobind_parameter(library: Library, extern: HostExtern, name: str, value_t
         # A destroyed handle's object forgets its bits, so an Owned one does not destroy it again.
         constant = "" if _destroys(extern) == name else "const "
         return f"{constant}{c_name} &{name}", name
+    if _is_optional_handle(value_type):
+        return f"std::optional<{c_name}> {name}", f"{name}.value_or({c_name}{{0}})"
     if value_type.kind == "str":
         return f"std::string_view {name}", f"VhStrArg{{{name}.data(), {name}.size()}}"
     if value_type.kind == "struct":
@@ -1307,6 +1317,9 @@ def _nanobind_function(
         call = f"{extern.symbol}({', '.join(arguments)})"
         if result is None:
             body.append(f"{call};")
+        elif _is_optional_handle(result):
+            body.append(f"auto out = {call};")
+            body.append("return out.bits == 0 ? nb::none() : nb::cast(out);")
         else:
             body.append(f"return {call};")
     elif destroys is not None and result is None:
@@ -1319,7 +1332,8 @@ def _nanobind_function(
         ]
     elif result is not None and _is_variable(extern, result):
         assert typed is not None
-        body.append(f"nb::object out = {typed[1]}();")
+        ctor = typed[1] if extern.type_passed else f"{names[typed[0]]}.type()"
+        body.append(f"nb::object out = {ctor}();")
         body.append(f"check({extern.symbol}({', '.join([*arguments, 'nb::inst_ptr<void>(out)'])}));")
         body.append("return out;")
     elif result is not None and result.kind in _OWNED_RESULTS:
@@ -1358,6 +1372,8 @@ def _nanobind_function(
                 # The created object keeps the Python object of its parent alive, which destroying would destroy it.
                 parent = names.index(_parent_parameter(library, extern, handle))
                 policies = f", nb::keep_alive<0, {parent + 1}>()"
+        elif result is not None and _is_optional_handle(result):
+            body.append("return out.bits == 0 ? nb::none() : nb::cast(out);")
         elif result is not None:
             body.append("return out;")
     keywords = "".join(f', "{keyword}"_a' for keyword in (names if target == "m" or static else names[1:]))
@@ -1507,6 +1523,11 @@ def _nanobind(library: Library) -> str:
         "// ExternRegistry.bind_module binds Python-mode Host code to.",
         "#include <nanobind/nanobind.h>",
         "#include <nanobind/stl/array.h>",
+        *(
+            ["#include <nanobind/stl/optional.h>"]
+            if any(_is_optional_handle(parameter) for extern in library.externs for _, parameter in extern.parameters)
+            else []
+        ),
         "#include <nanobind/stl/string.h>",
         "#include <nanobind/stl/string_view.h>",
         "#include <nanobind/stl/vector.h>",

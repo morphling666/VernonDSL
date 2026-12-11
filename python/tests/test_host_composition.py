@@ -64,3 +64,38 @@ def test_nested_owned_memory_runs_alike_and_fini_releases_it(tmp_path: Path) -> 
     assert live_before_fini > 6, "each nested Bag holds records of its own"
     assert counting.live == {}, "fini releases owned memory through every nested class"
     assert counting.mismatched == []
+
+
+def test_python_mode_resolves_imported_host_class_entries(tmp_path: Path) -> None:
+    helper = tmp_path / "helper_cls.py"
+    helper.write_text(
+        "import vernon_dsl as vd\n"
+        "from vernon_dsl import i32\n\n"
+        "@vd.host\n"
+        "class Counter:\n"
+        "    value: i32 = 1\n"
+        "    def bump(self, delta: i32) -> i32:\n"
+        "        self.value = self.value + delta\n"
+        "        return self.value\n",
+        encoding="utf-8",
+    )
+    entry = tmp_path / "entry_cls.py"
+    entry.write_text(
+        "import vernon_dsl as vd\n"
+        "from vernon_dsl import i32\n"
+        "from helper_cls import Counter\n\n"
+        "@vd.host\n"
+        "class Holder:\n"
+        "    counter: Counter\n"
+        "    def step(self, n: i32) -> i32:\n"
+        "        return self.counter.bump(n)\n",
+        encoding="utf-8",
+    )
+    module = HostModule(entry, ExternRegistry(), eager=False)
+    # Touching `table` builds trampolines for every class in the program, including imported `Counter`.
+    table = module.table
+    names = {table.types[i].contents.name for i in range(table.type_count)}
+    assert b"Counter" in names and b"Holder" in names
+    holder = module.namespace.Holder()
+    assert holder.step(4) == 5
+    assert holder.step(3) == 8

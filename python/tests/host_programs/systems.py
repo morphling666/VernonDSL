@@ -9,7 +9,7 @@ class Entity:
     pass
 
 
-@vd.struct(shared=True)
+@vd.struct
 class Transform:
     position: Vector[f32, 3]
     scale: f32
@@ -80,7 +80,7 @@ def scaled(value: f32, factor: i32) -> f32:
 T = TypeVar("T")
 
 
-@vd.struct(shared=True, meta=vd.meta(role="component", name="demo:Health"))
+@vd.struct(meta=vd.meta(role="component", name="demo:Health"))
 class Health:
     """Hit points."""
 

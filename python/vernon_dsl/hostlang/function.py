@@ -71,11 +71,15 @@ class HostFunction:
                 cached = self._runtimes[id(registry)] = (registry, HostRuntime([program], registry, entries))
             return cached[1]
 
-    def call(self, *args: Any, registry: ExternRegistry | None = None) -> Any:
+    def call(self, *args: Any, registry: ExternRegistry | None = None, **kwargs: Any) -> Any:
         from .native import active_runtime
 
         if registry is None and active_runtime() is not None:
-            return self.function(*args)
+            return self.function(*args, **kwargs)
+        if kwargs or len(args) != len(inspect.signature(self.function).parameters):
+            bound = inspect.signature(self.function).bind(*args, **kwargs)
+            bound.apply_defaults()
+            args = bound.args
         if registry is None:
             attached = self._module()
             if attached is not None:
@@ -86,8 +90,8 @@ class HostFunction:
         assert self._entry is not None
         return runtime.invoke(self._entry, args)
 
-    def __call__(self, *args: Any) -> Any:
-        return self.call(*args)
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self.call(*args, **kwargs)
 
     def _module(self) -> HostModule | None:
         """The HostModule attached to the imported module defining the function; None for a function whose module

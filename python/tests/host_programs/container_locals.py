@@ -13,7 +13,7 @@ class Mode(IntEnum):
     RUN = 4
 
 
-@vd.struct(shared=True)
+@vd.struct
 class Hit:
     damage: f32
     critical: bool

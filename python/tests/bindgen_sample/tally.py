@@ -24,14 +24,14 @@ class Mode(IntEnum):
     MAX = 1
 
 
-@vd.struct(shared=True)
+@vd.struct
 class Stats:
     count: i32
     total: i64
     recent: Vector[f32, 3]
 
 
-@vd.struct(shared=True, meta=vd.meta(cpp="tally::Sample", header="tally/counter.h"))
+@vd.struct(meta=vd.meta(cpp="tally::Sample", header="tally/counter.h"))
 class Sample:
     """An amount and its weight; tally::Sample has this layout."""
 
@@ -39,12 +39,12 @@ class Sample:
     weight: f32
 
 
-@vd.struct(shared=True)
+@vd.struct
 class Marker:
     """No fields: counter_store keeps one as a flag."""
 
 
-@vd.struct(shared=True, meta=vd.meta(cpp="tally::Range", header="tally/counter.h", convert="convert"))
+@vd.struct(meta=vd.meta(cpp="tally::Range", header="tally/counter.h", convert="convert"))
 class Range:
     """Inclusive bounds; tally::Range holds them as int64_t, so the library converts."""
 

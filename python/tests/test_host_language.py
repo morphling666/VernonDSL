@@ -45,7 +45,7 @@ class Node:
     pass
 
 
-@vd.struct(shared=True)
+@vd.struct
 class Link:
     node: Node
     weight: vd.f64
@@ -649,7 +649,7 @@ def test_rebinding_an_extern_reloads_the_compiled_module() -> None:
         ),
         (
             """
-            @vd.struct
+            @vd.struct(shared=True)
             class Point:
                 x: f32
 
@@ -657,7 +657,7 @@ def test_rebinding_an_extern_reloads_the_compiled_module() -> None:
             def run() -> f32:
                 return Point(x=1.0).x
             """,
-            r"declare it @struct\(shared=True\)",
+            r"accepts only c_type and meta",
         ),
         (
             """
@@ -726,7 +726,7 @@ def test_rebinding_an_extern_reloads_the_compiled_module() -> None:
         ),
         (
             """
-            @vd.struct(shared=True)
+            @vd.struct
             class Point:
                 x: f32
                 y: f32
@@ -881,15 +881,6 @@ def test_rebinding_an_extern_reloads_the_compiled_module() -> None:
                 return floor(value)
             """,
             "'floor' comes from 'math'",
-        ),
-        (
-            """
-            @vd.host(effects="pure")
-            def run() -> i32:
-                lanes = vd.tensor.zeros(f32, (4,))
-                return 0
-            """,
-            "vd.tensor.zeros builds a Tensor Value in device code",
         ),
     ],
 )

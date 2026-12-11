@@ -5,6 +5,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
+from typing import Any
 
 from ..frontend.model import ConcreteType, TypedExpression, TypedFunctionInstance, TypedStatement
 
@@ -46,6 +47,8 @@ class HostStatus(IntEnum):
     # A TensorStorage was created with a negative extent, or copied from a Tensor of another shape (numpy's
     # ValueError).
     INVALID_SHAPE = -7
+    # A value passed to a builtin method is invalid (e.g. empty separator in str.split("")).
+    INVALID_VALUE = -8
 
 
 class ExternAbi:
@@ -196,6 +199,15 @@ class HostFunctionInfo:
 
 
 @dataclass(frozen=True)
+class HostConstTable:
+    """A module-level `Final[T]` read-only constant or data table lowered to `.rodata` in AOT."""
+
+    name: str
+    value_type: ConcreteType
+    value: Any
+
+
+@dataclass(frozen=True)
 class HostProgram:
     """Host code typed once and shared by Python mode's checks, reflection, and AOT: one `@host` entry with
     everything reachable from it, or a whole module's exported functions and classes."""
@@ -214,6 +226,7 @@ class HostProgram:
     # The module name the reflection table records; empty for single-entry programs.
     module_name: str = ""
     enums: dict[str, HostEnum] = field(default_factory=dict)
+    const_tables: dict[str, HostConstTable] = field(default_factory=dict)
 
     @property
     def entry_function(self) -> HostFunctionInfo:
@@ -259,13 +272,28 @@ def reached_nodes(statements: list[ast.stmt]) -> Iterator[ast.AST]:
     types."""
     for statement in statements:
         yield statement
+        if isinstance(statement, ast.Match):
+            yield from ast.walk(statement.subject)
+            for case in statement.cases:
+                yield case
+                yield from ast.walk(case.pattern)
+                if case.guard is not None:
+                    yield from ast.walk(case.guard)
+                yield from reached_nodes(case.body)
+            continue
+        if isinstance(statement, ast.Try):
+            yield from reached_nodes(statement.body)
+            for handler in statement.handlers:
+                yield handler
+                yield from reached_nodes(handler.body)
+            continue
         for _, value in ast.iter_fields(statement):
             children = value if isinstance(value, list) else [value]
             if children and isinstance(children[0], ast.stmt):
                 yield from reached_nodes(children)
             else:
                 yield from (node for child in children if isinstance(child, ast.AST) for node in ast.walk(child))
-        if isinstance(statement, (ast.Return, ast.Break, ast.Continue)):
+        if isinstance(statement, (ast.Return, ast.Break, ast.Continue, ast.Raise)):
             return
 
 

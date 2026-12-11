@@ -17,7 +17,7 @@ def inverse_square_falloff(distance: vd.f32) -> vd.f32:
     )
 
 
-@vd.struct(shared=True)
+@vd.struct
 class Light:
     position: vd.Vector[vd.f32, 3]
     color: vd.Vector[vd.f32, 3]

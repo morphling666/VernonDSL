@@ -42,7 +42,7 @@ from vernon_dsl.types import SpecializationAssignment
 _GROUPS = """
 from vernon_dsl import *
 
-@struct(shared=True)
+@struct
 class Params:
     tint: Vector[f32, 4]
     gain: f32

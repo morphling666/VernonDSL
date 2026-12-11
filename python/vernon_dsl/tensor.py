@@ -1,6 +1,6 @@
 """Tensor Value constructors: `vd.tensor.zeros(T, shape)`, `vd.tensor.full(T, shape, value)`, `vd.tensor.eye(T, n)`.
 
-Each builds an immutable Tensor Value, in device code and in Python mode alike. Storage is allocated by `vd.storage`.
+Each builds an immutable Tensor Value, in device, host, and Python mode alike. Storage is allocated by `vd.storage`.
 """
 
 from __future__ import annotations

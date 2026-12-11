@@ -60,6 +60,10 @@ def members(value_type: ConcreteType, fields: StructFields) -> tuple[ConcreteTyp
         return tuple(field for _, field in fields(value_type.name))
     if value_type.kind == "tuple":
         return tuple(element for element in value_type.arguments if isinstance(element, ConcreteType))
+    if value_type.kind == "optional":
+        inner = value_type.arguments[0]
+        assert isinstance(inner, ConcreteType)
+        return (ConcreteType("scalar", "bool"), inner)
     raise ValueError(f"{value_type.spelling} has no members")
 
 
@@ -74,6 +78,15 @@ def layout(value_type: ConcreteType, fields: StructFields) -> Layout:
         return Layout(size, size)
     if value_type.kind == "handle":
         return Layout(8, 8)
+    if value_type.kind == "optional":
+        inner = value_type.arguments[0]
+        assert isinstance(inner, ConcreteType)
+        if inner.kind == "handle":
+            return Layout(8, 8)
+        inner_layout = layout(inner, fields)
+        val_offset = _align(1, inner_layout.alignment)
+        size = _align(val_offset + inner_layout.size, inner_layout.alignment)
+        return Layout(size, inner_layout.alignment, (0, val_offset))
     if value_type.kind == "dict":
         return Layout(48, 8, (0, 8, 16, 24, 32, 40))
     if value_type.kind == "storage":

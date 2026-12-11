@@ -184,6 +184,7 @@ class CNames:
         self.handles: dict[str, Any] = {}
         self.enums: dict[str, Any] = {}
         self.tuples: dict[ConcreteType, str] = {}
+        self.optionals: dict[ConcreteType, str] = {}
         for program in programs:
             self.structs.update(program.structs)
             self.handles.update(program.handles)
@@ -205,6 +206,13 @@ class CNames:
             if value_type not in self.tuples:
                 self.tuples[value_type] = f"{self.type_prefix}Tuple{len(self.tuples)}"
             return self.tuples[value_type]
+        if value_type.kind == "optional":
+            inner = element_of(value_type)
+            if inner.kind == "handle":
+                return self.name(inner)
+            if value_type not in self.optionals:
+                self.optionals[value_type] = f"{self.type_prefix}Opt{len(self.optionals)}"
+            return self.optionals[value_type]
         if value_type.kind == "tensor":
             return self.name(element_of(value_type))
         # reflect.h spells these as the VhList, VhDict and storage records in C, and containers.hpp as the typed vh::
@@ -268,6 +276,12 @@ def boundary_types(
                 if isinstance(argument, ConcreteType):
                     visit(argument)
             return
+        if value_type.kind == "optional":
+            inner = element_of(value_type)
+            visit(inner)
+            if inner.kind != "handle" and value_type not in ordered:
+                ordered.append(value_type)
+            return
         if value_type.kind not in {"struct", "handle", "enum", "tuple"} or value_type in ordered:
             return
         if value_type in visiting:
@@ -321,6 +335,10 @@ def _header(programs: list[HostProgram], names: CNames, prefix: str, types_heade
         for value_type in boundary
         if value_type.kind not in {"handle", "enum"}
         for member in members(value_type, names.fields)
+    ) or any(
+        info.result is not None and info.result.kind in OWNED_KINDS
+        for program in programs
+        for _, info in program.exported()
     ):
         lines += ["#ifdef __cplusplus", '#include "vernon_host/containers.hpp"', "#endif"]
     lines += [
@@ -351,9 +369,11 @@ def _header(programs: list[HostProgram], names: CNames, prefix: str, types_heade
             declared.add(exported)
             parameters = []
             for name, parameter in info.parameters:
-                if program.is_place(parameter):
+                if program.is_place(parameter) or parameter.kind in {"list", "dict"}:
                     parameters.append(f"{names.name(parameter)} *{name}")
-                elif parameter.kind in {"scalar", "handle", "enum"}:
+                elif parameter.kind in {"scalar", "handle", "enum"} or (
+                    parameter.kind == "optional" and element_of(parameter).kind == "handle"
+                ):
                     parameters.append(f"{names.name(parameter)} {name}")
                 elif parameter.kind == "str":
                     # A borrowed view, which the callee copies before anything it calls could change the text.
@@ -399,6 +419,8 @@ def type_declarations(
         value_layout = layout(value_type, names.fields)
         if value_type.kind == "struct":
             field_names = [name for name, _ in names.fields(value_type.name)]
+        elif value_type.kind == "optional":
+            field_names = ["has_value", "value"]
         else:
             field_names = [f"item{index}" for index in range(len(value_layout.offsets))]
         member_types = members(value_type, names.fields)

@@ -33,18 +33,21 @@ deployment contract axis.
 
 ## Normative contracts
 
-1. [`language/contract.md`](language/contract.md) defines language semantic
+1. [`language/unified_contract.md`](language/unified_contract.md) defines the
+   unified four-tier type system, single authoritative portable intrinsics, and
+   shared GPU/Host language contract.
+2. [`language/contract.md`](language/contract.md) defines language semantic
    categories, types, effects, entry interfaces, specialization, and supported
    differentiation boundaries.
-2. [`language/tensor_view.md`](language/tensor_view.md) defines Tensor,
+3. [`language/tensor_view.md`](language/tensor_view.md) defines Tensor,
    TensorStorage, TensorView, workgroup storage, indexing, and descriptor
    semantics in detail.
-3. [`language/placement.md`](language/placement.md) defines `@vd.params`,
+4. [`language/placement.md`](language/placement.md) defines `@vd.params`,
    per-leaf placement and groups.
-4. [`program/execution_manifest.md`](program/execution_manifest.md) is the
+5. [`program/execution_manifest.md`](program/execution_manifest.md) is the
    field-level Program JSON, artifact, resolve, ABI, and fail-closed validation
    contract.
-5. [`autodiff/contract.md`](autodiff/contract.md) defines compute Program VJP,
+6. [`autodiff/contract.md`](autodiff/contract.md) defines compute Program VJP,
    residuals, pullbacks, tangent layout, and deployment behavior.
 
 Normative field definitions must appear in one of these documents only.

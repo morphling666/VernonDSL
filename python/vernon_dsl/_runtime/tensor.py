@@ -28,6 +28,12 @@ from .session import _invocation_context, _InvocationContext, _session_state, cp
 
 _ACCESS_MODES = frozenset({"read", "write", "read_write"})
 _VALUE_FIELD = "__value"
+_STORAGE_SCALAR_DTYPES: dict[str, np.dtype[Any]] = {
+    **NUMPY_DTYPE_BY_SCALAR,
+    "i64": np.dtype(np.int64),
+    "u64": np.dtype(np.uint64),
+}
+_STORAGE_NUMPY_DTYPES = frozenset(_STORAGE_SCALAR_DTYPES.values())
 _DLPACK_CUDA = 2
 _DLPACK_LEGACY_STREAMS = (None, 1)
 _DLPACK_TYPE_CODES = {"i": 0, "u": 1, "f": 2, "b": 6}
@@ -601,7 +607,7 @@ class TensorStorage:
     ):
         if not isinstance(array, np.ndarray) or not array.flags.c_contiguous:
             raise ValueError("TensorStorage requires a contiguous NumPy array")
-        if array.dtype not in NUMPY_DTYPE_BY_SCALAR.values() and element_type is None:
+        if array.dtype not in _STORAGE_NUMPY_DTYPES and element_type is None:
             raise TypeError(f"unsupported TensorStorage dtype {array.dtype}")
         if element_layout is not None and array.dtype != _storage_array_dtype(element_layout):
             raise TypeError("TensorStorage array dtype does not match its canonical element ABI")
@@ -641,9 +647,9 @@ class TensorStorage:
 
     @staticmethod
     def _dtype(dtype: _Scalar) -> np.dtype[Any]:
-        if not isinstance(dtype, _Scalar) or dtype.name not in NUMPY_DTYPE_BY_SCALAR:
-            raise TypeError("dtype must be a Vernon scalar type")
-        return NUMPY_DTYPE_BY_SCALAR[dtype.name]
+        if isinstance(dtype, _Scalar) and dtype.name in _STORAGE_SCALAR_DTYPES:
+            return _STORAGE_SCALAR_DTYPES[dtype.name]
+        raise TypeError("dtype must be a Vernon scalar type")
 
     @staticmethod
     def _storage_dtype(dtype: Any) -> tuple[np.dtype[Any], HostAbiLayout | None]:
@@ -707,7 +713,7 @@ class TensorStorage:
     def from_numpy(cls, array: np.ndarray) -> TensorStorage:
         if not isinstance(array, np.ndarray):
             raise TypeError("array must be a NumPy ndarray")
-        if array.dtype not in NUMPY_DTYPE_BY_SCALAR.values():
+        if array.dtype not in _STORAGE_NUMPY_DTYPES:
             raise TypeError(f"unsupported TensorStorage dtype {array.dtype}")
         return cls(np.array(array, copy=True, order="C"))
 
@@ -798,28 +804,57 @@ class TensorStorage:
         if self._element_layout is not None:
             raise TypeError("index a Struct TensorStorage through to_values, copy_from_values or update_values")
 
+    def _require_structured_value_elements(self) -> None:
+        if isinstance(self._element_layout, TangentLayout) or self._element_type is None:
+            self._require_plain_elements()
+
     @_scoped_host_access("read")
     def _read_elements(self, index: Any) -> Any:
-        self._require_plain_elements()
-        selected = self._borrowed_array()[runtime_key(index, self.shape, clamp=False)]
-        return Tensor._result(selected.copy()) if isinstance(selected, np.ndarray) else selected
+        key = runtime_key(index, self.shape, clamp=False)
+        raw = self._borrowed_array()
+        if self._element_layout is None:
+            selected = raw[key]
+            return Tensor._result(selected.copy()) if isinstance(selected, np.ndarray) else selected
+        self._require_structured_value_elements()
+        slot = raw[key]
+        packed = self._native_host_array()[key]
+        if isinstance(slot, np.ndarray):
+            if self._element_layout.dtype.subdtype is not None:
+                return Tensor._result(packed.copy())
+            values = tuple(unpack_host_value(self._element_type, packed[idx]) for idx in np.ndindex(slot.shape))
+            return Tensor._from_components(values, slot.shape)
+        return unpack_host_value(self._element_type, packed)
 
     @_scoped_host_access("write")
     def _write_elements(self, index: Any, value: Any) -> None:
-        self._require_plain_elements()
-        index = runtime_key(index, self.shape, clamp=False)
-        target = self._native_host_array()
-        window = self._basic_window(target, index)
+        key = runtime_key(index, self.shape, clamp=False)
+        if self._element_layout is not None:
+            self._require_structured_value_elements()
+        window = self._basic_window(self._array, key)
         if window is None:
             # An advanced index selects no single window of the array, so the whole storage is brought to the
             # host first and then republished.
             self.synchronize()
-            target[index] = value
-            self._mark_host_dirty([(0, self._array.nbytes)])
-            return
-        dirty_ranges = self._prepare_partial_host_write(_array_byte_ranges(window, self._array))
-        target[index] = value
-        self._mark_host_dirty(dirty_ranges, host_complete=False)
+            dirty_ranges, host_complete = [(0, self._array.nbytes)], True
+        else:
+            dirty_ranges = self._prepare_partial_host_write(_array_byte_ranges(window, self._array))
+            host_complete = False
+        target = self._native_host_array()
+        if self._element_layout is None:
+            target[key] = value
+        else:
+            slot = self._array[key]
+            if isinstance(slot, np.ndarray):
+                packed = np.empty(slot.shape, dtype=self._element_layout.dtype)
+                for idx in np.ndindex(slot.shape):
+                    elem = value
+                    for component in idx:
+                        elem = elem[component]
+                    packed[idx] = pack_host_value(self._element_type, elem)
+                target[key] = packed
+            else:
+                target[key] = pack_host_value(self._element_type, value)
+        self._mark_host_dirty(dirty_ranges, host_complete=host_complete)
 
     @staticmethod
     def _basic_window(target: np.ndarray, index: Any) -> np.ndarray | None:

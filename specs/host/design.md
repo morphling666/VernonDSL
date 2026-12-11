@@ -31,7 +31,7 @@ source.py -> module graph -> class lowering -> typed Host model (frontend.py)
 - **Values in Python mode are numpy values.** `f32(x)` is `np.float32`,
   integers are numpy integers, and `Vector`, `Matrix` and `Tensor` are
   read-only ndarray subclasses. Handles are Python ints. Struct instances are
-  the `@struct(shared=True)` Python classes.
+  the `@struct` Python classes.
 - **Why not generate Python, and why no JIT.** An earlier backend generated
   Python that applied the compiled scalar rules operation by operation. It was
   exact, but the rewrite cost CPython speed and put generated code under the
@@ -46,9 +46,10 @@ source.py -> module graph -> class lowering -> typed Host model (frontend.py)
   differences in integer and float width, conversions, NaN handling and error
   reporting are listed in [`language.md`](language.md#python-mode-differences);
   `parity_cases.PYTHON_DIFFERENCES` pins them in the tests.
-- **Rules that make the source valid Python.** Structs and helpers must be
-  declared `shared=True`, because Python constructs and calls them, and values
-  are immutable, so sharing one is never observable. Mutation goes only
+- **Rules that make the source valid Python.** Helper functions called by Host
+  code must be declared `@func(shared=True)` (or `@host`) because Python calls
+  them directly; `@struct` types are always constructible as immutable Python
+  values, so sharing one is never observable. Mutation goes only
   through class instances, which are references in Python and pointers in
   compiled code. [`language.md`](language.md#values-and-places) states the
   rules.

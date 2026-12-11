@@ -5,7 +5,7 @@ from tally import Counter, Mode, Range, Sample, live_counters, scaled_total
 from vernon_dsl import f32, i32, i64
 
 
-@vd.struct(shared=True)
+@vd.struct
 class Note:
     """A value the counter keeps for its user, which tally sees only as bytes."""
 

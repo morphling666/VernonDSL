@@ -15,13 +15,13 @@ from backend_test_matrix import (
 from vernon_dsl.diagnostics import ProgramCompileError
 
 
-@vd.struct(shared=True)
+@vd.struct
 class Inner:
     bias: vd.Vector[vd.f32, 2]
     count: vd.i32
 
 
-@vd.struct(shared=True)
+@vd.struct
 class Params:
     tint: vd.Vector[vd.f32, 4]
     gain: vd.f32
@@ -29,7 +29,7 @@ class Params:
     basis: vd.Tensor[vd.f32, (2, 2)]
 
 
-@vd.struct(shared=True)
+@vd.struct
 class Flags:
     enabled: vd.bool
     flip: vd.bool
@@ -37,7 +37,7 @@ class Flags:
     last: vd.bool
 
 
-@vd.struct(shared=True)
+@vd.struct
 class Wide:
     value: vd.f64
     gain: vd.f32

@@ -1425,8 +1425,6 @@ class _FunctionEmitter:
 
     def _attribute(self, node: ast.Attribute) -> Value:
         value = self._expression(node.value)
-        if node.attr == "shape":
-            return lower_shape_attribute(self, node, value)
         if value.type.kind == "struct":
             fields = self.context.structs[value.type.name]
             field_names = [name for name, _ in fields]
@@ -1443,6 +1441,8 @@ class _FunctionEmitter:
                 f"({value.type.mlir}) -> {result_type.mlir}"
             )
             return Value(result, result_type)
+        if node.attr == "shape":
+            return lower_shape_attribute(self, node, value)
         if value.type.kind == "tensor" and node.attr and set(node.attr) <= _SWIZZLES:
             shape = value.type.arguments[1:]
             if len(shape) != 1:
@@ -1469,8 +1469,17 @@ class _FunctionEmitter:
     def _index(self, node: ast.Subscript) -> Value:
         value = self._expression(node.value)
         if value.type.kind == "tuple":
-            assert isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, int)
-            index = node.slice.value
+            if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, int):
+                index = node.slice.value
+            elif (
+                isinstance(node.slice, ast.UnaryOp)
+                and isinstance(node.slice.op, (ast.USub, ast.UAdd))
+                and isinstance(node.slice.operand, ast.Constant)
+                and isinstance(node.slice.operand.value, int)
+            ):
+                index = -node.slice.operand.value if isinstance(node.slice.op, ast.USub) else node.slice.operand.value
+            else:
+                raise self.context.error(node.slice, "Tuple indexing requires an integer literal")
             if index < 0:
                 index += len(value.type.arguments)
             fields = self._tuple_fields(node, value)

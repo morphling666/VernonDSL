@@ -30,6 +30,10 @@ def default_type(value_type: InferenceType) -> ConcreteType:
 def contextualize(value_type: InferenceType, expected: ConcreteType | None) -> ConcreteType:
     if isinstance(value_type, ConcreteType):
         return value_type
+    if expected is not None and expected.kind == "optional":
+        inner = expected.arguments[0]
+        assert isinstance(inner, ConcreteType)
+        expected = inner
     if expected is None or expected.kind != "scalar" or expected.name == "bool":
         return default_type(value_type)
     if value_type.category == "floating" and not expected.is_float:
@@ -53,6 +57,42 @@ def common_type(
     *,
     division: bool = False,
 ) -> InferenceType | None:
+    if isinstance(left, ConcreteType) and left.kind == "none":
+        if isinstance(right, ConcreteType) and right.kind == "none":
+            return left
+        if isinstance(right, ConcreteType) and right.kind == "optional":
+            return right
+        concrete = default_type(right)
+        if concrete.kind in {"void", "list", "dict", "storage"}:
+            return None
+        return ConcreteType("optional", "Optional", (concrete,))
+    if isinstance(right, ConcreteType) and right.kind == "none":
+        if isinstance(left, ConcreteType) and left.kind == "optional":
+            return left
+        concrete = default_type(left)
+        if concrete.kind in {"void", "list", "dict", "storage"}:
+            return None
+        return ConcreteType("optional", "Optional", (concrete,))
+    if isinstance(left, ConcreteType) and left.kind == "optional":
+        left_inner = left.arguments[0]
+        assert isinstance(left_inner, ConcreteType)
+        right_inner: InferenceType = (
+            right.arguments[0]  # type: ignore[assignment]
+            if isinstance(right, ConcreteType) and right.kind == "optional"
+            else right
+        )
+        merged = common_type(left_inner, right_inner, division=division)
+        if merged is None:
+            return None
+        return ConcreteType("optional", "Optional", (default_type(merged),))
+    if isinstance(right, ConcreteType) and right.kind == "optional":
+        right_inner2 = right.arguments[0]
+        assert isinstance(right_inner2, ConcreteType)
+        merged = common_type(left, right_inner2, division=division)
+        if merged is None:
+            return None
+        return ConcreteType("optional", "Optional", (default_type(merged),))
+
     if isinstance(left, LiteralType) and isinstance(right, LiteralType):
         if division or "floating" in {left.category, right.category}:
             return LiteralType("floating", 0.0)
@@ -95,6 +135,16 @@ def common_type(
 
 
 def can_convert(value_type: InferenceType, target: ConcreteType) -> bool:
+    if target.kind == "optional":
+        inner = target.arguments[0]
+        assert isinstance(inner, ConcreteType)
+        if isinstance(value_type, ConcreteType) and value_type.kind == "none":
+            return True
+        if isinstance(value_type, ConcreteType) and value_type.kind == "optional":
+            src_inner = value_type.arguments[0]
+            assert isinstance(src_inner, ConcreteType)
+            return can_convert(src_inner, inner)
+        return can_convert(value_type, inner)
     source = contextualize(value_type, target)
     if source == target:
         return True

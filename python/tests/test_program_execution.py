@@ -102,7 +102,7 @@ def program_product(
     output[0] = left[0] * right[0]
 
 
-@vd.struct(shared=True)
+@vd.struct
 class ProgramValueRecord:
     weight: vd.f32
     offset: vd.Vector[vd.f32, 2]

@@ -15,7 +15,7 @@ from .cache import frontend_cache
 from .emission import emit_mlir_module
 from .lowering import _FunctionEmitter
 from .lowering_types import DslType, FunctionSignature, ModuleContext
-from .model import AccessMode, ConcreteType, StorageEffect, StorageOwnerKind, StorageRegionKind, is_abi_stable_value
+from .model import AccessMode, ConcreteType, StorageEffect, StorageOwnerKind, StorageRegionKind
 from .monomorphize import infer_and_monomorphize_helpers
 from .parameter_paths import split_parameter_path
 from .params import flatten_params
@@ -23,6 +23,7 @@ from .request import FrontendAnalysis, FrontendCompileRequest, FrontendCompileRe
 from .scatter import rewrite_scatters
 from .specialization import specialize_frontend_module
 from .type_parser import AnnotatedType, TypeParser
+from .type_rules import is_pure_ssa_value
 
 
 class Compiler:
@@ -402,7 +403,7 @@ class Compiler:
                 context.structs[node.name],
                 strict=True,
             ):
-                if not is_abi_stable_value(annotation.type, field_types):
+                if not is_pure_ssa_value(annotation.type, field_types):
                     raise context.error(
                         statement.annotation,
                         f"Struct field '{node.name}.{field_name}' must be an ABI-stable Value",

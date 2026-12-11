@@ -25,7 +25,7 @@ from vernon_dsl import (
 )
 
 
-@vd.struct(shared=True)
+@vd.struct
 class Pair:
     low: i32
     high: f64

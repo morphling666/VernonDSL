@@ -18,7 +18,7 @@ _LIGHTING = """from vernon_dsl import *
 @func(shared=True)
 def boost(value: f32) -> f32:
     return value + 1.0
-@struct(shared=True)
+@struct
 class Light:
     intensity: f32
     @func(shared=True)
@@ -32,7 +32,7 @@ def shared_length(value: vd.Vector[vd.f32, 3]) -> vd.f32:
     return vd.norm(value)
 
 
-@vd.struct(shared=True)
+@vd.struct
 class SharedLight:
     position: vd.Vector[vd.f32, 3]
     intensity: vd.f32
@@ -76,13 +76,19 @@ class SharedHostTests(unittest.TestCase):
             return value
 
         @vd.struct
-        class DeviceValue:
+        class Value:
             value: vd.f32
+
+            @vd.func
+            def device_only(self) -> vd.f32:
+                return self.value
 
         with self.assertRaisesRegex(TypeError, "shader-only"):
             helper(1.0)
+        instance = Value(1.0)
+        self.assertEqual(float(instance.value), 1.0)
         with self.assertRaisesRegex(TypeError, "shader-only"):
-            DeviceValue(1.0)
+            instance.device_only()
 
     def test_shared_helper_matches_cpu_compilation(self) -> None:
         vd.init(arch=vd.cpu)
@@ -100,7 +106,7 @@ class SharedCompilerTests(unittest.TestCase):
         source = """
 from vernon_dsl import *
 
-@struct(shared=True)
+@struct
 class Light:
     position: Vector[f32, 3]
     intensity: f32
@@ -161,19 +167,16 @@ def shared(value: f32) -> f32:
             (
                 """
 from vernon_dsl import *
-@struct
+@struct(shared=True)
 class Value:
     value: f32
-    @func(shared=True)
-    def get(self) -> f32:
-        return self.value
 """,
-                "requires @struct\\(shared=True\\)",
+                "accepts only c_type and meta",
             ),
             (
                 """
 from vernon_dsl import *
-@struct(shared=True)
+@struct
 class Value:
     value: f32
     @func
@@ -188,7 +191,7 @@ class Value:
             (
                 """
 from vernon_dsl import *
-@struct(shared=True)
+@struct
 class Value:
     value: f32
     @func(shared=True)
@@ -201,10 +204,10 @@ class Value:
             (
                 """
 from vernon_dsl import *
-@struct(shared=True)
+@struct
 class Base:
     value: f32
-@struct(shared=True)
+@struct
 class Child(Base):
     other: f32
 """,
@@ -213,7 +216,7 @@ class Child(Base):
             (
                 """
 from vernon_dsl import *
-@struct(shared=True)
+@struct
 class Value:
     value: f32
     @func(shared=True)
@@ -228,7 +231,7 @@ class Value:
             (
                 """
 from vernon_dsl import *
-@struct(shared=True)
+@struct
 class Value:
     value: f32
     @func(shared=True)
@@ -263,7 +266,7 @@ def sample(image: Texture["2d", f32]) -> f32:
                 "@func(shared=True)\n"
                 "def scale(value: f32) -> f32:\n"
                 "    return value * 2.0\n"
-                "@struct(shared=True)\n"
+                "@struct\n"
                 "class Value:\n"
                 "    value: f32\n"
                 "    @func(shared=True)\n"
@@ -309,7 +312,7 @@ def sample(image: Texture["2d", f32]) -> f32:
             shader.write_text(
                 "from vernon_dsl import *\n"
                 "import lighting\n"
-                "@struct(shared=True)\n"
+                "@struct\n"
                 "class Light:\n"
                 "    intensity: f32\n"
                 "@fragment\n"
@@ -360,7 +363,7 @@ def sample(image: Texture["2d", f32]) -> f32:
             path = Path(directory) / "recursive_method.py"
             path.write_text(
                 "from vernon_dsl import *\n"
-                "@struct(shared=True)\n"
+                "@struct\n"
                 "class Value:\n"
                 "    value: f32\n"
                 "    @func(shared=True)\n"

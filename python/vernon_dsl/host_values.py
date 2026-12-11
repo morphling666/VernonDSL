@@ -5,13 +5,13 @@ import importlib
 import json
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
-from types import MappingProxyType
-from typing import Annotated, Any, get_args, get_origin, get_type_hints
+from types import MappingProxyType, UnionType
+from typing import Annotated, Any, Union, get_args, get_origin, get_type_hints
 
 import numpy as np
 
 from ._dtypes import NUMPY_DTYPE_BY_SCALAR
-from ._markers import dsl_kind, dsl_options, is_struct_class
+from ._markers import dsl_kind, is_struct_class
 from .language.scalar_types import ALL_SCALAR_TYPES, SCALAR_TYPES
 from .types import Matrix, Tensor, TypeExpr, Vector, _Scalar
 
@@ -621,8 +621,6 @@ def unpack_host_value(annotation: Any, value: Any) -> Any:
         result.setflags(write=False)
         return result
     if is_struct_class(annotation):
-        if not dsl_options(annotation).get("shared", False):
-            raise TypeError(f"device-only Struct '{annotation.__name__}' cannot materialize as a host Value")
         return annotation(
             *(unpack_host_value(field_type, value[name]) for name, field_type in declared_fields(annotation).items())
         )
@@ -662,6 +660,13 @@ _SCALAR_ALIASES = {bool: "bool", int: "i32", float: "f32"}
 
 def coerce_host_value(annotation: Any, value: Any, field_name: str) -> Any:
     annotation = _base_annotation(annotation)
+    origin = get_origin(annotation)
+    if origin in {Union, UnionType}:
+        args = [arg for arg in get_args(annotation) if arg is not type(None)]
+        if len(args) == 1 and type(None) in get_args(annotation):
+            if value is None:
+                return None
+            return coerce_host_value(args[0], value, field_name)
     scalar = annotation.name if isinstance(annotation, _Scalar) else _SCALAR_ALIASES.get(annotation)
     if scalar is not None:
         try:
@@ -735,7 +740,7 @@ def make_handle(cls: type[Any]) -> type[Any]:
     return cls
 
 
-def make_shared_struct(cls: type[Any]) -> type[Any]:
+def make_struct(cls: type[Any]) -> type[Any]:
     if cls.__bases__ != (object,):
         raise TypeError("@struct classes do not support inheritance")
     annotations = declared_fields(cls)
@@ -788,14 +793,3 @@ def replace(value: Any, /, **changes: Any) -> Any:
         if name not in fields:
             raise TypeError(f"{struct.__name__} has no field named '{name}'")
     return struct(*(changes[name] if name in changes else getattr(value, name) for name in fields))
-
-
-def forbid_struct_construction(cls: type[Any]) -> type[Any]:
-    declared_fields(cls)
-
-    def __init__(self: Any, *args: Any, **kwargs: Any) -> None:
-        del self, args, kwargs
-        raise TypeError(f"@struct class '{cls.__name__}' is shader-only and cannot be instantiated from host Python")
-
-    cls.__init__ = __init__  # type: ignore[method-assign]
-    return cls

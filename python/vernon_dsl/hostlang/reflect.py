@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 
 REFLECT_VERSION = 3
 KIND_CODES = {"bool": 1, "i32": 2, "u32": 3, "i64": 4, "u64": 5, "f32": 6, "f64": 7}
-HANDLE, ARRAY, STRUCT, TUPLE, CLASS, LIST, STR, DICT, STORAGE, ENUM = 8, 9, 10, 11, 12, 13, 14, 15, 16, 17
+HANDLE, ARRAY, STRUCT, TUPLE, CLASS, LIST, STR, DICT, STORAGE, ENUM, OPTIONAL = 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
 
 # Records starting with `i32` begin with their `struct_size`.
 _TYPES = {
@@ -86,6 +86,8 @@ def canonical(value_type: ConcreteType, fields: _Fields, spelling: frozenset[str
         return f"[{shape}]{canonical(element_of(value_type), fields, spelling)}"
     if value_type.kind == "str":
         return "str"
+    if value_type.kind == "optional":
+        return f"optional[{canonical(element_of(value_type), fields, spelling)}]"
     if value_type.kind == "list":
         return f"list[{canonical(element_of(value_type), fields, spelling)}]"
     if value_type.kind == "dict":
@@ -254,6 +256,12 @@ class _Describer:
             self.type(record.element)
         elif value_type.kind == "str":
             record.kind, record.name, record.owns = STR, "str", True
+        elif value_type.kind == "optional":
+            inner = element_of(value_type)
+            self.type(inner)
+            record.kind, record.name = OPTIONAL, value_type.spelling
+            record.element = inner
+            record.owns = self.records[inner].owns
         elif value_type.kind == "dict":
             record.kind, record.name, record.owns = DICT, value_type.spelling, True
             record.key, record.element = key_of(value_type), element_of(value_type)

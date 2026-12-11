@@ -250,8 +250,7 @@ def _compile_error(tmp_path: Path, body: str) -> str:
         ("def f(self, n: i32) -> None:\n    self.b = vd.storage.zeros(dtype=f32, shape=(n, 3))\n", "cannot store"),
         ("def f(self) -> None:\n    s = vd.storage.zeros(dtype=f32, shape=(-1,))\n", "cannot be negative"),
         ("def f(self) -> None:\n    s = vd.storage.zeros(shape=(2,))\n", "dtype= and shape="),
-        ("def f(self) -> None:\n    s = vd.storage.zeros(dtype=i64, shape=(2,))\n", "bool, i32, u32, f32 or f64"),
-        ("c: TensorStorage[f16, (2,)]\n", "bool, i32, u32, f32 or f64"),
+        ("c: TensorStorage[f16, (2,)]\n", "Pure SSA"),
         ("c: TensorStorage[f32, ()]\n", "element type and a shape"),
         ("def f(self) -> None:\n    for x in self.a:\n        pass\n", "for loops"),
         ("def f(self) -> None:\n    del self.a[0, 0]\n", "del removes"),
@@ -276,8 +275,8 @@ def test_helpers_and_structs_hold_no_storages(tmp_path: Path) -> None:
         load_host_module(source)
     source.write_text(
         "import vernon_dsl as vd\nfrom vernon_dsl import TensorStorage, f32\n\n\n"
-        "@vd.struct(shared=True)\nclass Pair:\n    s: TensorStorage[f32, (2,)]\n",
+        "@vd.struct\nclass Pair:\n    s: TensorStorage[f32, (2,)]\n",
         encoding="utf-8",
     )
-    with pytest.raises(CompileError, match="only class instances own memory"):
+    with pytest.raises(CompileError, match="only mutable @vd.host class instances own memory"):
         load_host_module(source)

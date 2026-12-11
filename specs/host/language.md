@@ -1,8 +1,12 @@
 # Host language reference
 
 Status: normative for the implemented Host language. It states what a program
-may contain and what it means. The reasons behind the design, the pipeline and
-the reflection table are in [`design.md`](design.md).
+may contain and what it means. The cross-cutting type taxonomy (Pure SSA Values
+vs `@vd.params` vs Host values & mutable `@vd.host` classes), single portable math
+intrinsics table, and GPU/Host anti-divergence contract live in
+[`../language/unified_contract.md`](../language/unified_contract.md). The
+reasons behind the design, the pipeline and the reflection table are in
+[`design.md`](design.md).
 
 A Host program is a Python file that `vernon_dsl.hostlang` type-checks. It runs
 in two modes:
@@ -28,10 +32,10 @@ A program is one module and the modules it imports. Its top level may declare:
 | Declaration | Purpose |
 |---|---|
 | `@vd.host` / `@vd.host(effects=...)` function | Host code; exported when defined in the root file |
-| `@vd.host` / `@vd.host(meta=...)` class | mutable state with methods |
-| `@vd.struct(shared=True)` class | immutable value type |
+| `@vd.host` / `@vd.host(meta=...)` class | mutable Host state with methods (single-owner place) |
+| `@vd.struct` class | immutable value record (C ABI `VH_STRUCT`; Pure SSA when all fields are Pure SSA, or Host-only Value when holding `i64`/`u64`/`@vd.handle`/`Optional`) |
 | `@vd.handle` / `@vd.handle(c_type=...)` class | opaque reference to an object the application owns |
-| `@vd.enum` / `@vd.enum(c_type=...)` `IntEnum` class | named `int32_t` constants |
+| `@vd.enum` / `@vd.enum(c_type=...)` `IntEnum` class | named `int32_t` constants (Pure SSA value) |
 | `@vd.extern(...)` function | a C function the application provides |
 | `@vd.func(shared=True)` function | pure helper, also usable by device code |
 
@@ -70,17 +74,35 @@ A program is one module and the modules it imports. Its top level may declare:
 ### Aggregates
 
 - **Tensors.** `Vector[T, N]`, `Matrix[T, R, C]` and `Tensor[T, D0, D1, ...]`
-  have scalar elements and fixed extents. They are laid out as row-major C
-  arrays. In Python mode they are read-only `Vector`/`Matrix`/`Tensor`
-  ndarrays. Elements of Structs, handles or classes are rejected.
+  have Pure SSA elements (`Scalar`, `@vd.enum`, Pure-SSA `@vd.struct`,
+  `Tuple[SSA, ...]`, or nested `Tensor`) and fixed extents, matching
+  [`../language/unified_contract.md`](../language/unified_contract.md). They
+  are laid out as row-major C arrays. In Python mode they are read-only
+  `Vector`/`Matrix`/`Tensor` values. Non-SSA elements (Host-only `@vd.struct`,
+  `@vd.handle`, `Optional`, memory-owning containers, or `@vd.host` classes)
+  are rejected.
 - **Tuples.** `Tuple[T0, T1, ...]` is a fixed product of values, built with
   `Tuple(a, b, ...)` and unpacked with `a, b = ...`. In Python mode it is a
   Python tuple.
-- **Structs.** A `@vd.struct(shared=True)` class has annotation-only fields of
-  value types, without defaults. Construct it with every field, positionally,
-  by name or both, `Point(x, y)` or `Point(x, y=y)`, and read its fields with
-  `p.x`. Device code constructs Structs positionally. A Struct may have `@vd.func(shared=True)` methods.
-  Options:
+- **Structs.** A `@vd.struct` class is an immutable nominal value
+  type (C ABI `VH_STRUCT`, copy-by-value) with annotation-only fields. Like
+  C++/CUDA structs, `@vd.struct` carries no execution-space flag; its tier is
+  derived automatically from its fields:
+  - When every field is recursively Pure SSA, it is a **Pure SSA Value**
+    (shared with GPU kernels/pipelines and nestable in `Tensor`, `TensorView`,
+    and `TensorStorage`).
+  - When any field is `@vd.handle` or `Optional` of a Host Value (directly or
+    transitively), it is a **Host-only Value** (usable in `@vd.host`,
+    `@vd.extern`, `list`, `dict`, and bindgen, and rejected in device code and
+    inside `Tensor`, `TensorView`, or `TensorStorage`).
+  - Memory-owning containers (`str`, `list`, `dict`, `TensorStorage`,
+    `Optional[str]`) and mutable `@vd.host` classes are never allowed in a
+    Struct.
+
+  Construct a Struct with every field, positionally, by name or both,
+  `Point(x, y)` or `Point(x, y=y)`, read its fields with `p.x`, and update via
+  `vd.replace(p, x=...)`. Device code constructs Structs positionally. A Struct
+  may have `@vd.func(shared=True)` methods. Options:
   - `c_type="Name"` names the C typedef;
   - `meta=vd.meta(...)` attaches metadata.
 
@@ -150,14 +172,16 @@ A program is one module and the modules it imports. Its top level may declare:
   integer, `bool`, handle, enum or `str`; floats are rejected because NaN and
   signed zero have no single equality. `V` is a value type without
   containers or classes, or a Host class.
-- **TensorStorage[T, (e0, e1, ...)].** A dense row-major array of `bool`,
-  `i32`, `u32`, `f32` or `f64` elements, in host memory owned by the class
-  instance or the function that holds it (see
-  [Tensor storages](#tensor-storages)). The rank is fixed at 1 to 8; each
+- **TensorStorage[T, (e0, e1, ...)].** A dense row-major array of Pure SSA
+  elements (`Scalar` excluding `f16`, `@vd.enum`, `@vd.struct`, `Tuple[SSA, ...]`,
+  or nested `Tensor`), in host memory owned by the class instance or the
+  function that holds it, created via `vd.storage.zeros`, `vd.storage.empty`,
+  `vd.storage.zeros_like`, `vd.storage.empty_like`, or `vd.storage.from_values`
+  (see [Tensor storages](#tensor-storages)). The rank is fixed at 1 to 8; each
   extent is a constant or `dyn`.
 - **Host classes.** See [Classes](#classes).
 
-Other device types (tensor views, textures, samplers) are rejected.
+Other device types (textures, samplers) are rejected.
 
 ## Values and places
 
@@ -392,6 +416,12 @@ The supported statements are:
 - expression statements;
 - `return`;
 - `if`/`elif`/`else`;
+- `match` over `@vd.enum` and integer (`i32`, `u32`, `i64`, `u64`) subjects,
+  with enum-member / integer-literal patterns, OR patterns (`case 0 | 1:`),
+  and a final wildcard `case _:`. Guards, capture patterns, duplicate values,
+  and `bool` subjects (whose CPython `MatchSingleton` identity check disagrees
+  with `np.bool_`) are rejected; a non-void function's `match` requires a
+  `case _:` arm to be treated as exhaustive;
 - `while` with an optional `else`;
 - `for i in range(stop)`, `range(start, stop)` and `range(start, stop, step)`,
   with `i32` bounds and an optional `else`. A zero step is an
@@ -640,10 +670,14 @@ class Poison:
   keys.
 - A container field is used in place, and copied only
   [explicitly](#copies):
-  - a list is indexed, iterated, passed to `len`, or has `append`, `pop`,
-    `clear` or `copy` called on it; `self.items = []` clears it;
-  - a dict is indexed, iterated, tested with `in`, passed to `len`, has its
-    methods called, or has a key deleted; `self.d = {}` clears it;
+  - a list holds Host Values, `str`, or Host class instances; it is indexed,
+    iterated, passed to `len`, or has `append`, `pop`, `clear` or `copy`
+    called on it; `self.items = []` clears it and `self.items = [a, b]`
+    replaces it from a list display;
+  - a dict's values are Host Values, `str`, or Host class instances; it is
+    indexed, iterated, tested with `in`, passed to `len`, has its methods
+    called, or has a key deleted; `self.d = {}` clears it and
+    `self.d = {k: v}` replaces it from a dict display;
   - a `str` field is used as any `str` (see [Strings](#strings)).
 - A field default is `[]` for a list, `{}` for a dict, or a string literal
   for a `str`; without one the field starts empty.
@@ -651,8 +685,9 @@ class Poison:
   missing key is `KEY_NOT_FOUND`, and failing to grow a container is
   `OUT_OF_MEMORY`.
 - **Locals.** A `@host` function declares a list or dict local with its
-  type, `counts: dict[Mode, i32] = {}` or `values: list[f32] = []`. The
-  element and key rules are those of fields.
+  type, `counts: dict[Mode, i32] = {}` (or `{k: v}`) or
+  `values: list[f32] = []` (or `[1.0, 2.0]`). The element and key rules are
+  those of fields.
   - The function owns it, and every exit releases it: a return, an early
     return, or a failing status.
   - It is used in place like a field, so it is never assigned to another
@@ -757,10 +792,11 @@ class Logbook:
   on every path. Assigning to it or to a `str` field copies the text, so a
   `str` is a value like any other.
 - A `str` is used to:
-  - assign a local or a field, or `+=` onto one;
+  - assign a local, field, or `list[str]`/`dict[K, str]` element, or `+=` onto one;
+  - return from a `@host` function or method (`-> str`, writing into an owned `VH_STR *out` record);
   - join with `+`, format in an f-string, or pick in `a if c else b`;
   - compare with `==` or `!=`;
-  - index or test a dict with `str` keys;
+  - index or test a dict with `str` keys, or store in `list[str]` / `dict[K, str]`;
   - pass to `len`, to an extern `str` parameter, or to a `@host` function or
     method `str` parameter.
 - `@func` helpers cannot use `str`, since they are shared with device code.

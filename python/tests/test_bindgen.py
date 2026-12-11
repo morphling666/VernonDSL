@@ -507,7 +507,7 @@ class Id:
     pass
 
 
-@vd.struct(shared=True, meta=vd.meta(cpp="bad::Pair", convert="convert"))
+@vd.struct(meta=vd.meta(cpp="bad::Pair", convert="convert"))
 class Pair:
     first: i32
     second: i32
@@ -551,7 +551,7 @@ class Pair:
             "extern drop: destroying Thing destroys its Part objects through it, so it takes only the Part",
         ),
         (
-            '@vd.struct(shared=True, meta=vd.meta(convert="convert"))\nclass Loose:\n    value: i32\n\n\n'
+            '@vd.struct(meta=vd.meta(convert="convert"))\nclass Loose:\n    value: i32\n\n\n'
             '@vd.extern(effects="pure")\ndef loose(value: Loose) -> i32: ...',
             "struct Loose: convert names an unqualified C\\+\\+ function, and needs cpp=",
         ),

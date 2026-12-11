@@ -29,7 +29,7 @@ class Glossy:
         return self.lookup.weights[x] * self.gain + self.offset
 
 
-@vd.struct(shared=True)
+@vd.struct
 class SurfaceParams:
     tint: vd.Vector[vd.f32, 4]
     gain: vd.f32

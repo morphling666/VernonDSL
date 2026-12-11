@@ -20,6 +20,8 @@ from .source_identity import module_identity
 def _host_dtype(values: tuple[Any, ...]) -> np.dtype[Any]:
     dtypes: list[np.dtype[Any]] = []
     for value in values:
+        if not isinstance(value, (bool, int, float, np.generic, np.ndarray)):
+            return np.dtype(object)
         array = np.asarray(value)
         if isinstance(value, float) and not isinstance(value, np.generic):
             dtypes.append(np.dtype(np.float32))
@@ -34,9 +36,18 @@ def _host_tensor(name: str, values: tuple[Any, ...], shape: tuple[int, ...]) -> 
     if not values:
         raise TypeError(f"{name} requires component arguments")
     dtype = _host_dtype(values)
+    expected = int(np.prod(shape))
+    if dtype == np.dtype(object):
+        if len(values) != expected:
+            raise TypeError(f"{name} requires exactly {expected} elements")
+        result = np.empty(expected, dtype=object)
+        for index, value in enumerate(values):
+            result[index] = value
+        result = result.reshape(shape)
+        result.setflags(write=False)
+        return result
     components = [np.asarray(value, dtype=dtype).reshape(-1) for value in values]
     result = np.concatenate(components)
-    expected = int(np.prod(shape))
     if result.size != expected:
         raise TypeError(f"{name} requires exactly {expected} scalar components")
     result = result.reshape(shape)
@@ -215,6 +226,8 @@ class Vector(Tensor):
 
     def __new__(cls, values: Any) -> Vector:
         components = tuple(values)
+        if any(not isinstance(component, (bool, int, float, np.generic, np.ndarray)) for component in components):
+            return cls._from_components(components, (len(components),))
         size = sum(np.asarray(component).size for component in components)
         return cls._from_components(components, (size,))
 

@@ -5,7 +5,7 @@ import vernon_dsl as vd
 from vernon_dsl import f32, i32
 
 
-@vd.struct(shared=True)
+@vd.struct
 class Sample:
     weight: f32
     count: i32

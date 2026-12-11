@@ -7,6 +7,7 @@ application reaches development code exactly as it reaches the packaged object.
 
 from __future__ import annotations
 
+import ast
 import ctypes
 import importlib
 import itertools
@@ -16,12 +17,67 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..language.ast_utils import dotted_name
 from ..source_identity import import_root, package_module_name, source_file_digest
 from .aot import HostSources, load_programs, source_paths
 from .externs import ExternRegistry, default_registry
-from .model import HostProgram
-from .native import Entry, HostRuntime, address_of, check_layout, initializer
-from .reflect import CLASS, DICT, LIST, STORAGE, STR, VhType
+from .model import HostProgram, HostStatus
+from .native import (
+    Entry,
+    HostRuntime,
+    VhDictRecord,
+    VhListRecord,
+    address_of,
+    check_layout,
+    dict_layout,
+    initializer,
+    insert_dict_entry,
+    reserve_record,
+)
+from .reflect import CLASS, DICT, LIST, OPTIONAL, STORAGE, STR, VhType
+from .values import HostError
+
+_HOST_ERROR_CAUGHT = (HostError, ZeroDivisionError, IndexError, KeyError, ValueError, RuntimeError, MemoryError)
+
+
+def _normalize_host_error(exc: BaseException) -> HostError:
+    if isinstance(exc, HostError):
+        return exc
+    if isinstance(exc, ZeroDivisionError):
+        return HostError(int(HostStatus.DIVISION_BY_ZERO), str(exc))
+    if isinstance(exc, IndexError):
+        return HostError(int(HostStatus.INDEX_OUT_OF_RANGE), str(exc))
+    if isinstance(exc, KeyError):
+        return HostError(int(HostStatus.KEY_NOT_FOUND), str(exc))
+    if isinstance(exc, MemoryError):
+        return HostError(int(HostStatus.OUT_OF_MEMORY), str(exc))
+    if isinstance(exc, ValueError):
+        if "step" in str(exc).lower():
+            return HostError(int(HostStatus.INVALID_RANGE_STEP), str(exc))
+        return HostError(int(HostStatus.INVALID_VALUE), str(exc))
+    if isinstance(exc, RuntimeError):
+        return HostError(int(HostStatus.CONTAINER_CHANGED), str(exc))
+    return HostError(int(HostStatus.INVALID_VALUE), str(exc))
+
+
+class _HostTryRewriter(ast.NodeTransformer):
+    def visit_ExceptHandler(self, node: ast.ExceptHandler) -> ast.AST:
+        self.generic_visit(node)
+        name = dotted_name(node.type) if node.type is not None else None
+        if name is not None and (name == "HostError" or name.endswith(".HostError")):
+            node.type = ast.Name(id="_vh_host_error_types", ctx=ast.Load())
+            if node.name is not None:
+                normalize = ast.Assign(
+                    targets=[ast.Name(id=node.name, ctx=ast.Store())],
+                    value=ast.Call(
+                        func=ast.Name(id="_vh_normalize_host_error", ctx=ast.Load()),
+                        args=[ast.Name(id=node.name, ctx=ast.Load())],
+                        keywords=[],
+                    ),
+                )
+                node.body = [normalize, *node.body]
+        return node
+
 
 _MODULE_NAMES = itertools.count()
 _ATTACHED: dict[str, HostModule] = {}
@@ -46,7 +102,12 @@ def _execute(path: Path) -> types.ModuleType:
     sys.path[0:0] = added
     try:
         # Compiled from the text, not through the bytecode cache, which keys on whole-second modification times.
-        exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), module.__dict__)  # noqa: S102
+        source_text = path.read_text(encoding="utf-8")
+        tree = _HostTryRewriter().visit(ast.parse(source_text, filename=str(path)))
+        ast.fix_missing_locations(tree)
+        module.__dict__["_vh_host_error_types"] = _HOST_ERROR_CAUGHT
+        module.__dict__["_vh_normalize_host_error"] = _normalize_host_error
+        exec(compile(tree, str(path), "exec"), module.__dict__)  # noqa: S102
     except BaseException:
         del sys.modules[name]
         raise
@@ -87,6 +148,25 @@ class _Source:
     def defined_classes(self) -> list[str]:
         exported = {symbol for _, symbol in self.program.exports}
         return [name for name, host_class in self.program.classes.items() if host_class.init in exported]
+
+    def resolve_class(self, class_name: str) -> type[Any] | None:
+        candidate = getattr(self.namespace, class_name, None)
+        if isinstance(candidate, type) and "__vernon_defaults__" in candidate.__dict__:
+            return candidate
+        dep_paths = {path.resolve() for path, _ in self.program.dependencies}
+        for mod in list(sys.modules.values()):
+            mod_file = getattr(mod, "__file__", None)
+            if mod_file is None:
+                continue
+            try:
+                if Path(mod_file).resolve() not in dep_paths:
+                    continue
+            except OSError:
+                continue
+            candidate = getattr(mod, class_name, None)
+            if isinstance(candidate, type) and "__vernon_defaults__" in candidate.__dict__:
+                return candidate
+        return None
 
 
 def _reload_dependencies(programs: list[HostProgram]) -> None:
@@ -134,11 +214,22 @@ class HostModule:
             _Source(path, program, module) for path, program, module in zip(paths, programs, namespaces, strict=True)
         ]
         self.runtime = HostRuntime(programs, self.registry, self._entry, eager=eager, prefix=prefix, module_name=name)
+        defined: set[str] = set()
         for source in self.sources:
             for class_name in source.defined_classes():
+                defined.add(class_name)
                 cls = getattr(source.namespace, class_name)
                 check_layout(cls, source.program)
                 cls.__vernon_runtime__ = self.runtime
+        for source in self.sources:
+            for class_name in source.program.classes:
+                if class_name in defined:
+                    continue
+                cls = source.resolve_class(class_name)
+                if cls is not None:
+                    check_layout(cls, source.program)
+                    if "__vernon_runtime__" not in cls.__dict__:
+                        cls.__vernon_runtime__ = self.runtime
 
     def _single(self) -> _Source:
         if len(self.sources) != 1:
@@ -228,6 +319,7 @@ class HostModule:
             [source.path for source in self.sources], self.registry, prefix=self.runtime.prefix, name=self.name
         )
         reloaded.asset_id = self.asset_id
+        reloaded.runtime.allocator.value = self.runtime.allocator.value
         return reloaded
 
     def call(self, name: str, *args: Any) -> Any:
@@ -286,6 +378,21 @@ class HostModule:
             address_of(instance),
             self.runtime.descriptor(name),
             address_of(migrated),
+            self.runtime.allocator.value,
+        )
+        return migrated
+
+    def migrate_from_address(self, from_type_address: int, source_address: int, class_name: str) -> Any:
+        """A new instance of this module's class `class_name`, migrating fields directly from a live C instance
+        described by the `VhType` at `from_type_address` (such as a Host system owned by an engine schedule)."""
+
+        migrated = self.new(class_name)
+        _migrate(
+            VhType.from_address(from_type_address),
+            source_address,
+            self.runtime.descriptor(class_name),
+            address_of(migrated),
+            self.runtime.allocator.value,
         )
         return migrated
 
@@ -304,6 +411,16 @@ class HostModule:
                 for method in host_class.methods:
                     if method.symbol == symbol:
                         return Entry.of(getattr(cls, method.name).__vernon_function__, cls)
+        for source in self.sources:
+            for class_name, host_class in source.program.classes.items():
+                cls = source.resolve_class(class_name)
+                if cls is None:
+                    continue
+                if symbol == host_class.init:
+                    return initializer(cls)
+                for method in host_class.methods:
+                    if method.symbol == symbol:
+                        return Entry.of(getattr(cls, method.name).__vernon_function__, cls)
         # A source's own exports first: another source may import a function of the same name.
         owners = sorted(self.sources, key=lambda source: symbol not in dict(source.program.exports))
         for source in owners:
@@ -314,6 +431,8 @@ class HostModule:
 
 
 _FINI = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+_INIT = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p)
+_DICT_REMOVED = 0xFFFFFFFFFFFFFFFF
 
 
 def _forget(value_type: VhType, address: int) -> None:
@@ -321,14 +440,31 @@ def _forget(value_type: VhType, address: int) -> None:
 
     if value_type.kind in {LIST, STR, DICT, STORAGE}:
         ctypes.memset(address, 0, value_type.size)
+    elif value_type.kind == OPTIONAL and value_type.fini:
+        ctypes.memset(address, 0, value_type.size)
     elif value_type.kind == CLASS and value_type.fini:
         for index in range(value_type.field_count):
             field = value_type.fields[index]
             _forget(field.type.contents, address + field.offset)
 
 
-def _migrate(from_type: VhType, source: int, to_type: VhType, target: int) -> None:
-    """`vh_migrate`: containers move, releasing the target's defaults and zeroing the source's records."""
+def _can_migrate(old: VhType, new: VhType) -> bool:
+    if old.layout_hash == new.layout_hash:
+        return True
+    if old.kind == CLASS and new.kind == CLASS:
+        return True
+    if old.kind == LIST and new.kind == LIST:
+        return _can_migrate(old.element.contents, new.element.contents)
+    if old.kind == DICT and new.kind == DICT:
+        return old.key.contents.layout_hash == new.key.contents.layout_hash and _can_migrate(
+            old.element.contents, new.element.contents
+        )
+    return False
+
+
+def _migrate(from_type: VhType, source: int, to_type: VhType, target: int, allocator: int | None = None) -> None:
+    """`vh_migrate`: containers move, releasing the target's defaults and zeroing the source's records; lists and
+    dicts of Host classes whose layout changed migrate element-by-element into newly allocated target containers."""
 
     if from_type.layout_hash == to_type.layout_hash:
         if to_type.fini:
@@ -336,15 +472,76 @@ def _migrate(from_type: VhType, source: int, to_type: VhType, target: int) -> No
         ctypes.memmove(target, source, to_type.size)
         _forget(from_type, source)
         return
-    sources = {from_type.fields[index].name: from_type.fields[index] for index in range(from_type.field_count)}
-    for index in range(to_type.field_count):
-        field = to_type.fields[index]
-        previous = sources.get(field.name)
-        if previous is None:
-            continue
-        old, new = previous.type.contents, field.type.contents
-        if old.layout_hash == new.layout_hash or (old.kind == CLASS and new.kind == CLASS):
-            _migrate(old, source + previous.offset, new, target + field.offset)
+    if from_type.kind == CLASS and to_type.kind == CLASS:
+        sources = {from_type.fields[index].name: from_type.fields[index] for index in range(from_type.field_count)}
+        for index in range(to_type.field_count):
+            field = to_type.fields[index]
+            previous = sources.get(field.name)
+            if previous is None:
+                continue
+            old, new = previous.type.contents, field.type.contents
+            if _can_migrate(old, new):
+                _migrate(old, source + previous.offset, new, target + field.offset, allocator)
+        return
+    if from_type.kind == LIST and to_type.kind == LIST:
+        old_elem, new_elem = from_type.element.contents, to_type.element.contents
+        if to_type.fini:
+            _FINI(to_type.fini)(target)
+        src_rec = VhListRecord.from_address(source)
+        dst_rec = VhListRecord.from_address(target)
+        count = int(src_rec.size)
+        if count == 0:
+            return
+        reserve_record(dst_rec, count, new_elem.size, new_elem.alignment, allocator)
+        ctypes.memset(dst_rec.data, 0, count * new_elem.size)
+        dst_rec.size = count
+        init_fn = _INIT(new_elem.init) if new_elem.init else None
+        for index in range(count):
+            src_item = src_rec.data + index * old_elem.size
+            dst_item = dst_rec.data + index * new_elem.size
+            if init_fn is not None:
+                status = int(init_fn(dst_item))
+                if status != 0:
+                    raise HostError(
+                        status, f"element initializer failed during migration of '{new_elem.name.decode()}'"
+                    )
+            _migrate(old_elem, src_item, new_elem, dst_item, allocator)
+        return
+    if from_type.kind == DICT and to_type.kind == DICT:
+        old_key, new_key = from_type.key.contents, to_type.key.contents
+        old_val, new_val = from_type.element.contents, to_type.element.contents
+        if old_key.layout_hash != new_key.layout_hash:
+            return
+        if to_type.fini:
+            _FINI(to_type.fini)(target)
+        src_rec = VhDictRecord.from_address(source)
+        dst_rec = VhDictRecord.from_address(target)
+        if src_rec.size == 0:
+            return
+        old_layout = dict_layout(
+            (old_key.size, old_key.alignment), (old_val.size, old_val.alignment), old_key.kind == STR
+        )
+        new_layout = dict_layout(
+            (new_key.size, new_key.alignment), (new_val.size, new_val.alignment), new_key.kind == STR
+        )
+        init_fn = _INIT(new_val.init) if new_val.init else None
+        for index in range(int(src_rec.used)):
+            src_entry = src_rec.entries + index * old_layout.entry_size
+            if ctypes.c_uint64.from_address(src_entry).value == _DICT_REMOVED:
+                continue
+            src_key = src_entry + old_layout.key_offset
+            src_val = src_entry + old_layout.value_offset
+            # For str keys, VhListRecord starts with {data, size}, matching VhStrArg.
+            dst_entry = insert_dict_entry(dst_rec, src_key, new_layout, allocator)
+            dst_val = dst_entry + new_layout.value_offset
+            ctypes.memset(dst_val, 0, new_val.size)
+            if init_fn is not None:
+                status = int(init_fn(dst_val))
+                if status != 0:
+                    raise HostError(
+                        status, f"dict value initializer failed during migration of '{new_val.name.decode()}'"
+                    )
+            _migrate(old_val, src_val, new_val, dst_val, allocator)
 
 
 __all__ = ["HostModule", "address_of"]

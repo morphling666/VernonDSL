@@ -24,11 +24,11 @@ _FOUND: dict[str, tuple[str, str | None]] = {
     "expression class decorator": ("@2(c_type='Entity')\nclass Entity:\n    pass\n", "DSL classes must use @struct"),
     "host identity comparison": (
         _HOST + "def same(value: i32) -> bool:\n    return value is not 0\n",
-        "identity comparison is not Host syntax",
+        "identity comparison is only supported with None",
     ),
     "host nested function": (
         _HOST + "def outer(value: i32) -> i32:\n    def inner():\n        pass\n    return value\n",
-        "FunctionDef is not Host syntax",
+        "nested function definitions are not supported",
     ),
     "host statements after return": (
         _HOST + "def first(value: i32) -> i32:\n    if value > 0:\n        return 1\n        value + 1\n"

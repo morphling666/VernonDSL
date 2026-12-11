@@ -196,7 +196,7 @@ def spilled_matrix_vertex(
     return vd.matmul(projection, vd.matmul(view, vd.matmul(model, vd.Vector([position, 0.0, 1.0]))))
 
 
-@vd.struct(shared=True)
+@vd.struct
 class Placement:
     scale: vd.f32
     transform: vd.Matrix[vd.f32, 4, 4]
@@ -533,7 +533,7 @@ def array_uniform_fragment(
     return vd.Vector([grid[0, 1] * scale, grid[4, 5], ramp[6], ramp[7]])
 
 
-@vd.struct(shared=True)
+@vd.struct
 class CascadeTable:
     # Starts on a 16-byte boundary, so runtime reads index the uniform block.
     matrices: vd.Tensor[vd.f32, (2, 4, 4)]

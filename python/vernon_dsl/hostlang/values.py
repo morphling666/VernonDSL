@@ -20,12 +20,23 @@ _INTEGER_RANGES = {
 _FLOATS = {"f32": np.float32, "f64": np.float64}
 
 
-class HostExecutionError(RuntimeError):
+class HostError(RuntimeError):
+    """Structured Host error layered on the C `int32_t` status ABI (`VH_STATUS_*`)."""
+
+    def __init__(self, status: int = -8, message: str | None = None):
+        code = int(status)
+        if code == 0:
+            code = -8
+        self.status = code
+        text = message if message is not None else f"HostError (status {code})"
+        super().__init__(text)
+
+
+class HostExecutionError(HostError):
     """A Host function returned a nonzero status: an extern's status, or a negative HostStatus of its own."""
 
     def __init__(self, status: int, message: str):
-        super().__init__(f"{message} (status {status})")
-        self.status = status
+        super().__init__(status, f"{message} (status {status})")
 
 
 def scalar_value(raw: Any, name: str) -> Any:
@@ -59,9 +70,9 @@ def literal_value(value: bool | int | float, name: str) -> Any:
 
 
 def element_of(value_type: ConcreteType) -> ConcreteType:
-    """The element of a Tensor, list or TensorStorage, the value type of a dict, or a scalar itself."""
+    """The element of a Tensor, list, optional or TensorStorage, the value type of a dict, or a scalar itself."""
 
-    if value_type.kind in {"tensor", "list", "dict", "storage"}:
+    if value_type.kind in {"tensor", "list", "dict", "storage", "optional"}:
         element = value_type.arguments[-1 if value_type.kind == "dict" else 0]
         assert isinstance(element, ConcreteType)
         return element
@@ -80,6 +91,15 @@ def from_python(value: Any, value_type: ConcreteType, fields: StructFields) -> A
     enum is its int32_t value: an IntEnum member is an int, and values are not checked against the members, as in
     C."""
 
+    if value_type.kind == "optional":
+        if value is None:
+            return None
+        inner = element_of(value_type)
+        if inner.kind == "str":
+            if not isinstance(value, str):
+                raise TypeError(f"{value_type.spelling} expects str or None, got {type(value).__name__}")
+            return value
+        return from_python(value, inner, fields)
     if value_type.kind == "enum":
         if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
             raise TypeError(f"{value_type.spelling} expects an IntEnum member or int, got {type(value).__name__}")
@@ -101,7 +121,11 @@ def from_python(value: Any, value_type: ConcreteType, fields: StructFields) -> A
         return integer
     if value_type.kind == "tensor":
         element = element_of(value_type)
-        flat = np.asarray(value).reshape(-1).tolist()
+        shape = tuple(int(extent) for extent in value_type.arguments[1:])  # type: ignore[arg-type]
+        if element.kind == "scalar":
+            flat = np.asarray(value).reshape(-1).tolist()
+        else:
+            flat = _flatten_ndim(value, len(shape))
         if len(flat) != tensor_count(value_type):
             raise ValueError(f"{value_type.spelling} requires {tensor_count(value_type)} elements")
         return tuple(from_python(item, element, fields) for item in flat)
@@ -127,11 +151,17 @@ def to_python(value: Any, value_type: ConcreteType, fields: StructFields) -> Any
     """Structs become dicts in field order, Vectors tuples, Matrices tuples of rows; f32 keeps numpy.float32 so its
     rounding stays visible."""
 
+    if value_type.kind == "optional":
+        if value is None:
+            return None
+        inner = element_of(value_type)
+        return value if inner.kind == "str" else to_python(value, inner, fields)
     if value_type.kind in {"scalar", "handle", "enum"}:
         return value
     if value_type.kind == "tensor":
+        element = element_of(value_type)
         shape = tuple(int(extent) for extent in value_type.arguments[1:])  # type: ignore[arg-type]
-        return _nested(tuple(value), shape)
+        return _nested(tuple(to_python(item, element, fields) for item in value), shape)
     if value_type.kind == "struct":
         return {
             name: to_python(item, member, fields)
@@ -142,6 +172,15 @@ def to_python(value: Any, value_type: ConcreteType, fields: StructFields) -> Any
             to_python(item, member, fields) for item, member in zip(value, members(value_type, fields), strict=True)
         )
     raise TypeError(f"{value_type.spelling} cannot cross the Python boundary")
+
+
+def _flatten_ndim(value: Any, ndim: int) -> list[Any]:
+    if ndim <= 1:
+        return list(value)
+    result: list[Any] = []
+    for item in value:
+        result.extend(_flatten_ndim(item, ndim - 1))
+    return result
 
 
 def _nested(flat: tuple[Any, ...], shape: tuple[int, ...]) -> tuple[Any, ...]:
