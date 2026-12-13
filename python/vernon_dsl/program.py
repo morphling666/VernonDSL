@@ -801,7 +801,7 @@ def _join_storage_access(left: str, right: str) -> str:
 
 def _module_storage_constraint(annotation: Any) -> Any:
     from .frontend.runtime_types import StorageParameterConstraint, storage_parameter_constraint
-    from .types import Specialization, TypeExpr, dyn, f32
+    from .types import Specialization, TypeExpr, dyn, f32, is_specialization_key
 
     if annotation is TensorStorage:
         return StorageParameterConstraint(None, None, None, False)
@@ -814,11 +814,11 @@ def _module_storage_constraint(annotation: Any) -> Any:
     ):
         dtype, shape, access = annotation.arguments
         extents = shape if isinstance(shape, tuple) else (shape,)
-        if isinstance(dtype, Specialization) or any(isinstance(extent, Specialization) for extent in extents):
+        if is_specialization_key(dtype) or any(isinstance(extent, Specialization) for extent in extents):
             loose_shape = tuple(dyn if isinstance(extent, Specialization) else extent for extent in extents)
             parsed = storage_parameter_constraint(TypeExpr(annotation.name, (f32, loose_shape, access)))
             return StorageParameterConstraint(
-                None if isinstance(dtype, Specialization) else dtype, parsed.shape, parsed.access, False
+                None if is_specialization_key(dtype) else dtype, parsed.shape, parsed.access, False
             )
     return storage_parameter_constraint(annotation)
 
@@ -978,7 +978,7 @@ def _reflect_module_parameter_types(module: Any) -> dict[str, Any]:
     def call_specializations(call: ast.Call, owner: Any, scope: Mapping[str, Any]) -> tuple[Any, ...] | None:
         """The specializations a call passes, or None when they are not known before `forward` runs. The types are
         reflected to capture `forward`, so they cannot come from the captured calls."""
-        from .types import Specialization, specialization_key
+        from .types import is_specialization_key, specialization_key
 
         keyword = next((keyword for keyword in call.keywords if keyword.arg == "specializations"), None)
         if keyword is None:
@@ -996,7 +996,7 @@ def _reflect_module_parameter_types(module: Any) -> dict[str, Any]:
         else:
             values = resolve(keyword.value, owner, scope)
         if not isinstance(values, Mapping) or any(
-            not isinstance(parameter, Specialization) or value is None for parameter, value in values.items()
+            not is_specialization_key(parameter) or value is None for parameter, value in values.items()
         ):
             return None
         return specialization_key(values)

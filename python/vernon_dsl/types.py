@@ -2,19 +2,23 @@ from __future__ import annotations
 
 import builtins
 import math
+import sys
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, NoReturn, Self, TypeAlias
+from typing import TYPE_CHECKING, Any, NoReturn, Self, TypeAlias, TypeVar, overload
 
 import numpy as np
 
 from ._dtypes import NUMPY_DTYPE_BY_SCALAR
-from ._markers import declaration_source, is_params, is_struct_class
+from ._markers import declaration_source, is_declared_type
 from ._texture_format import TextureFormat
 from .language.slicing import runtime_key
 from .source_identity import module_identity
+
+_ConstT = TypeVar("_ConstT")
+_NO_DEFAULT: Any = object()
 
 
 def _host_dtype(values: tuple[Any, ...]) -> np.dtype[Any]:
@@ -55,10 +59,59 @@ def _host_tensor(name: str, values: tuple[Any, ...], shape: tuple[int, ...]) -> 
     return result
 
 
+def _flatten_type_expr_union(item: Any) -> tuple[Any, ...]:
+    from types import UnionType
+    from typing import Annotated, Union, get_args, get_origin
+
+    origin = get_origin(item)
+    if origin is Annotated:
+        item = get_args(item)[0]
+        origin = get_origin(item)
+    if origin in {Union, UnionType}:
+        result: list[Any] = []
+        for sub in get_args(item):
+            result.extend(_flatten_type_expr_union(sub))
+        return tuple(result)
+    if isinstance(item, TypeExpr) and item.name == "Union":
+        result = []
+        for sub in item.arguments:
+            result.extend(_flatten_type_expr_union(sub))
+        return tuple(result)
+    return (item,)
+
+
 @dataclass(frozen=True)
 class TypeExpr:
     name: str
     arguments: tuple[Any, ...] = ()
+
+    def __or__(self, other: Any) -> TypeExpr:
+        return TypeExpr("Union", (*_flatten_type_expr_union(self), *_flatten_type_expr_union(other)))
+
+    def __ror__(self, other: Any) -> TypeExpr:
+        return TypeExpr("Union", (*_flatten_type_expr_union(other), *_flatten_type_expr_union(self)))
+
+    def __instancecheck__(self, instance: Any) -> builtins.bool:
+        if self.name == "Union":
+            return any(isinstance(instance, member) for member in self.arguments)
+        if self.name in {"Vector", "Matrix", "Tensor"} and self.arguments:
+            element = self.arguments[0]
+            dtype = NUMPY_DTYPE_BY_SCALAR.get(getattr(element, "name", ""))
+            if dtype is None or not isinstance(instance, np.ndarray):
+                return False
+            if self.name == "Vector":
+                shape = (int(self.arguments[1]),)
+            elif self.name == "Matrix":
+                shape = (int(self.arguments[1]), int(self.arguments[2]))
+            else:
+                raw = (
+                    self.arguments[1]
+                    if len(self.arguments) == 2 and isinstance(self.arguments[1], tuple)
+                    else self.arguments[1:]
+                )
+                shape = tuple(int(dim) for dim in raw)
+            return instance.dtype == dtype and instance.shape == shape
+        return False
 
 
 class _TypeConstructor:
@@ -298,6 +351,20 @@ class _Scalar(type):
         dtype = NUMPY_DTYPE_BY_SCALAR.get(cls.name)
         return (dtype.type if dtype is not None else cls.__mro__[1])(value)
 
+    def __instancecheck__(cls, instance: Any) -> builtins.bool:
+        if super().__instancecheck__(instance):
+            return True
+        dtype = NUMPY_DTYPE_BY_SCALAR.get(cls.name)
+        if dtype is not None and isinstance(instance, dtype.type):
+            return True
+        if cls.name == "bool":
+            return isinstance(instance, builtins.bool)
+        if cls.name == "i32":
+            return type(instance) is builtins.int
+        if cls.name == "f32":
+            return type(instance) is builtins.float
+        return False
+
 
 class bool(np.bool_, metaclass=_Scalar):
     name = "bool"
@@ -367,12 +434,18 @@ format_kind = _FormatKind()
 class Specialization:
     name: str
     type: _Scalar | _TypeKind | _FormatKind
+    default: Any = field(default=_NO_DEFAULT, compare=False)
+    explicit_key: builtins.bool = field(default=False, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name:
             raise ValueError("specialization name must be a non-empty string")
         if self.type not in {bool, i32, u32, f32, f64, type_kind, format_kind}:
             raise TypeError("specialization type must be bool, i32, u32, f32, f64, vd.type, or vd.format")
+
+    @property
+    def has_default(self) -> builtins.bool:
+        return self.default is not _NO_DEFAULT
 
     def _compile_time_only(self, *_: object) -> NoReturn:
         raise TypeError(
@@ -386,7 +459,9 @@ class Specialization:
     __floordiv__ = __rfloordiv__ = __mod__ = __rmod__ = __neg__ = __pos__ = _compile_time_only
 
 
+ConstSpec = Specialization
 Feature = Specialization
+SpecializationKey: TypeAlias = Specialization | TypeVar
 SpecializationValue: TypeAlias = builtins.bool | int | float | str
 
 
@@ -454,12 +529,84 @@ def check_type_identity_sources(keys: Iterable[tuple[SpecializationAssignment, .
                 )
 
 
+def _canonical_module_id_for_file(file: str | Path | None, fallback: str | None = None) -> str:
+    if file:
+        path = Path(file).resolve()
+        mod_id = module_identity(path)
+        if mod_id is not None:
+            return mod_id
+        return path.stem
+    return fallback or "__main__"
+
+
+def typevar_key(parameter: TypeVar) -> str:
+    """The canonical `<module>:<Name>` specialization key of a `typing.TypeVar`."""
+
+    module = sys.modules.get(parameter.__module__)
+    file = getattr(module, "__file__", None) if module is not None else None
+    mod_id = _canonical_module_id_for_file(file, parameter.__module__)
+    return f"{mod_id}:{parameter.__name__}"
+
+
+def is_specialization_key(value: object) -> builtins.bool:
+    return isinstance(value, (Specialization, TypeVar))
+
+
 def specialization(name: str, type: _Scalar | _TypeKind | _FormatKind) -> Specialization:
     return Specialization(name, type)
 
 
 def feature(name: str) -> Feature:
-    return Specialization(name, bool)
+    return Specialization(name, bool, default=False)
+
+
+if TYPE_CHECKING:
+
+    @overload
+    def const(name: str, type: type[_ConstT], default: _ConstT = ..., *, key: str | None = None) -> _ConstT: ...
+
+    @overload
+    def const(name: str, type: Any, default: Any = ..., *, key: str | None = None) -> Any: ...
+
+
+def const(
+    name: str,
+    type: Any,
+    default: Any = _NO_DEFAULT,
+    *,
+    key: str | None = None,
+) -> Any:
+    """Declare a compile-time specialization constant with canonical `<module>:<Name>` identity.
+
+    Supports `bool`, `vd.i32`, `vd.u32`, `vd.f32`, `vd.f64`, and `vd.format`. Type parameters use `typing.TypeVar`.
+    """
+
+    if not isinstance(name, str) or not name:
+        raise ValueError("const name must be a non-empty string")
+    if type is type_kind:
+        raise TypeError("type parameters use typing.TypeVar, not vd.const")
+    kind = bool if type is builtins.bool else type
+    if kind not in {bool, i32, u32, f32, f64, format_kind}:
+        raise TypeError("const type must be bool, i32, u32, f32, f64, or vd.format")
+    if key is not None:
+        if not isinstance(key, str) or not key:
+            raise ValueError("const key must be a non-empty string")
+        spec_name = key
+        explicit = True
+    else:
+        frame = sys._getframe(1)
+        mod_id = _canonical_module_id_for_file(
+            frame.f_globals.get("__file__"),
+            frame.f_globals.get("__name__"),
+        )
+        spec_name = f"{mod_id}:{name}"
+        explicit = False
+    spec = Specialization(spec_name, kind, default=default, explicit_key=explicit)
+    if default is not _NO_DEFAULT:
+        # Validate default value eagerly using the exact same coercion/range checks as variant assignment.
+        canonical = specialization_assignment(spec, default).value
+        return Specialization(spec_name, kind, default=canonical, explicit_key=explicit)
+    return spec
 
 
 def type_identity(value: object) -> str:
@@ -471,7 +618,11 @@ def type_identity(value: object) -> str:
 
     if isinstance(value, _Scalar):
         return value.name
-    if not is_struct_class(value) and not is_params(value):
+    if value is builtins.bool:
+        return "bool"
+    if value is str:
+        return "str"
+    if not is_declared_type(value):
         raise TypeError(f"type specialization requires a declared type or scalar type, not {value!r}")
     assert isinstance(value, builtins.type)
     source = declaration_source(value)
@@ -484,9 +635,12 @@ def type_identity(value: object) -> str:
     return f"{module}:{value.__name__}"
 
 
-def specialization_assignment(parameter: Specialization, value: object) -> SpecializationAssignment:
+def specialization_assignment(parameter: Specialization | TypeVar, value: object) -> SpecializationAssignment:
+    if isinstance(parameter, TypeVar):
+        source = declaration_source(value) if is_declared_type(value) else None
+        return SpecializationAssignment(typevar_key(parameter), "type", type_identity(value), value, source)
     if parameter.type is type_kind:
-        source = declaration_source(value) if is_struct_class(value) or is_params(value) else None
+        source = declaration_source(value) if is_declared_type(value) else None
         return SpecializationAssignment(parameter.name, "type", type_identity(value), value, source)
     if parameter.type is format_kind:
         if not isinstance(value, TextureFormat) or "color" not in value.aspects:
@@ -523,11 +677,13 @@ def specialization_assignment(parameter: Specialization, value: object) -> Speci
 
 
 def specialization_key(
-    supplied: Mapping[Specialization, object] | None,
+    supplied: Mapping[Specialization | TypeVar, object] | None,
 ) -> tuple[SpecializationAssignment, ...]:
     values = {} if supplied is None else supplied
-    if not isinstance(values, Mapping) or any(not isinstance(parameter, Specialization) for parameter in values):
-        raise TypeError("specializations must map vd.specialization(...) declarations to values")
+    if not isinstance(values, Mapping) or any(not is_specialization_key(parameter) for parameter in values):
+        raise TypeError(
+            "specializations must map vd.const(...), TypeVar, or vd.specialization(...) declarations to values"
+        )
     assignments = tuple(sorted(specialization_assignment(parameter, value) for parameter, value in values.items()))
     if len({assignment.name for assignment in assignments}) != len(assignments):
         raise ValueError("specializations contain duplicate names")

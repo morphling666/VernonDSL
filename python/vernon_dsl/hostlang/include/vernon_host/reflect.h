@@ -59,7 +59,11 @@ typedef enum VhKind {
     /* An IntEnum, an int32_t; `element` is the i32 type and `enumerators` lists its members. */
     VH_KIND_ENUM = 17,
     /* `Optional[element]`: a nullable handle (uint64_t, 0 = None) or `{bool has_value; element value;}`. */
-    VH_KIND_OPTIONAL = 18
+    VH_KIND_OPTIONAL = 18,
+    /* A tagged union (`@vd.variant`): `{int32_t tag; union { ... } payload;}`. `enumerators` lists `(arm_name, tag)`
+     * and `fields` lists one entry per arm at `offset = payload_offset` whose `type` is a `VH_KIND_STRUCT` describing
+     * that arm's fields. */
+    VH_KIND_VARIANT = 19
 } VhKind;
 
 /* The memory of a `list[T]` or `str` class field: `capacity` elements at the address `data`, the first `size` of
@@ -600,6 +604,21 @@ static inline void vh_json_value(VhJsonWriter *writer, const VhType *type, const
             vh_json_value(writer, type->element, entry + value_offset);
         }
         vh_json_text(writer, "}");
+        return;
+    }
+    case VH_KIND_VARIANT: {
+        int32_t tag = 0;
+        memcpy(&tag, bytes, sizeof tag);
+        if (tag >= 0 && (uint32_t)tag < type->field_count) {
+            const VhField *arm = vh_field_at(type, (uint32_t)tag);
+            vh_json_text(writer, "{\"");
+            vh_json_text(writer, arm->name);
+            vh_json_text(writer, "\":");
+            vh_json_value(writer, arm->type, bytes + arm->offset);
+            vh_json_text(writer, "}");
+        } else {
+            vh_json_text(writer, "null");
+        }
         return;
     }
     default: {

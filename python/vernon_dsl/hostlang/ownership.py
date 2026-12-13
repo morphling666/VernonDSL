@@ -77,6 +77,8 @@ class FunctionOwnership:
     calls: list[_Call] = field(default_factory=list)
     # The container path each loop over a list or dict of classes iterates.
     loops: list[tuple[Path, ast.For]] = field(default_factory=list)
+    # Match arms borrowing a Host class payload from a union scrutinee: (subject_path, case, bound_names).
+    match_borrows: list[tuple[Path, ast.match_case, tuple[str, ...]]] = field(default_factory=list)
     borrowed: dict[str, tuple[Path, ast.AST]] = field(default_factory=dict)
 
 
@@ -147,15 +149,26 @@ class OwnershipChecker:
                     for target in targets:
                         if isinstance(target, ast.Name) and self.is_class(info.local_types.get(target.id, _VOID)):
                             kinds[target.id] = ELEMENT_LOCAL
+            elif isinstance(node, ast.Match):
+                for case in node.cases:
+                    _, bindings = getattr(case, "_vernon_variant_match", ((), ()))
+                    for var_name, _, var_type in bindings:
+                        if self.is_class(var_type):
+                            kinds[var_name] = ELEMENT_LOCAL
         for node in self.body:
             if not isinstance(node, (ast.Assign, ast.AnnAssign)) or node.value is None:
                 continue
             for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
-                if not isinstance(target, ast.Name) or not self.is_class(info.local_types.get(target.id, _VOID)):
+                target_type = info.local_types.get(target.id, _VOID) if isinstance(target, ast.Name) else _VOID
+                if not isinstance(target, ast.Name) or not self.is_class(target_type):
                     continue
                 if target.id in self.params:
                     raise self.error(node, f"'{target.id}' is a parameter, a borrowed instance; it cannot be rebound")
-                kind = OWNED if self.creates(node.value) or self.owned_name(node.value) else BORROWED
+                val_type = info.expression_type(node.value) if id(node.value) in info.expressions else _VOID
+                if target_type.kind == "variant" and val_type != target_type:
+                    kind = OWNED
+                else:
+                    kind = OWNED if self.creates(node.value) or self.owned_name(node.value) else BORROWED
                 previous = kinds.setdefault(target.id, kind)
                 if previous == ELEMENT_LOCAL:
                     raise self.error(node, f"'{target.id}' is a loop's element; bind the instance to another name")
@@ -180,6 +193,22 @@ class OwnershipChecker:
                 gen = node.generators[0]
                 pairs = _iterated_pairs_raw(gen.iter, gen.target)
                 search_roots = [node.elt, *gen.ifs]
+            elif isinstance(node, ast.Match) and id(node.subject) in self.info.expressions:
+                subj_type = self.info.expression_type(node.subject)
+                if subj_type.kind == "variant" and self.is_class(subj_type):
+                    subj_path = self.path(node.subject)
+                    for case in node.cases:
+                        _, bindings = getattr(case, "_vernon_variant_match", ((), ()))
+                        bound_places = tuple(vn for vn, _, vt in bindings if self.is_class(vt))
+                        if not bound_places:
+                            continue
+                        if subj_path is not None:
+                            self.record.match_borrows.append((subj_path, case, bound_places))
+                            for stmt in case.body:
+                                for use in ast.walk(stmt):
+                                    if isinstance(use, ast.Name) and use.id in bound_places:
+                                        self.name_paths[id(use)] = (*subj_path, ELEMENT)
+                continue
             else:
                 continue
             for iterated, target in pairs:
@@ -232,6 +261,8 @@ class OwnershipChecker:
         """Whether `node` evaluates to a new instance: a constructor, a call returning an instance, a pop, or a
         deepcopy."""
 
+        if isinstance(node, ast.IfExp) and self.is_class(self.info.expression_type(node)):
+            return True
         if not isinstance(node, ast.Call) or not self.is_class(self.info.expression_type(node)):
             return False
         if isinstance(node.func, ast.Attribute):
@@ -275,6 +306,11 @@ class OwnershipChecker:
             raise self.error(node, "get would copy a class instance; test 'key in d' and index it, or pop it")
         if not created and not moved and self.path(node) is None:
             raise self.error(node, f"'{spelled}' is a Host class instance; name a place or create one")
+        if isinstance(parent, ast.Match) and parent.subject is node:
+            return
+        if isinstance(parent, ast.IfExp) and (parent.body is node or parent.orelse is node):
+            self.require_new(node, "used in a conditional expression")
+            return
         if isinstance(parent, ast.Attribute) and parent.value is node:
             if created:
                 raise self.error(node, f"'{spelled}' creates an instance; bind it to a local before reading it")
@@ -284,13 +320,22 @@ class OwnershipChecker:
                 self.require_new(node, f"appended to {ast.unparse(parent.func.value)}")
             elif self.taken(parent, node):
                 # A specialization `name__Class` is spelled as the extern's name.
-                self.require_new(node, f"moved into {parent.func.id.split('__')[0]}")  # type: ignore[attr-defined]
+                callee_name = (
+                    parent.func.id.split("__")[0] if isinstance(parent.func, ast.Name) else ast.unparse(parent.func)
+                )
+                self.require_new(node, f"moved into {callee_name}")
             return
         if isinstance(parent, (ast.Assign, ast.AnnAssign)) and parent.value is node:
             targets = parent.targets if isinstance(parent, ast.Assign) else [parent.target]
             if all(isinstance(target, ast.Name) for target in targets):
                 if moved and any(target.id == node.id for target in targets):  # type: ignore[attr-defined]
                     raise self.error(parent, f"'{spelled}' is assigned to itself")
+                node_type = self.info.expression_type(node)
+                for target in targets:
+                    assert isinstance(target, ast.Name)
+                    target_type = self.info.local_types.get(target.id, _VOID)
+                    if target_type.kind == "variant" and node_type != target_type:
+                        self.require_new(node, f"stored in {target.id}")
                 return
             self.require_new(node, f"stored in {ast.unparse(targets[0])}")
             return
@@ -318,14 +363,23 @@ class OwnershipChecker:
         )
 
     def taken(self, call: ast.Call, argument: ast.expr) -> bool:
-        """Whether the call is to an extern taking the instance `argument` (an extern type variable bound to
-        `vd.HostClass`), which moves it."""
+        """Whether the call moves `argument`: either an extern taking a `HostClass` instance, or a Host function
+        taking a place-union parameter when `argument` is a member instance being upcasted into a temporary union."""
 
-        if not isinstance(call.func, ast.Name) or call.func.id not in self.program.externs:
+        if not isinstance(call.func, ast.Name):
             return False
-        parameters = self.program.externs[call.func.id].parameters
-        index = next(position for position, item in enumerate(call.args) if item is argument)
-        return index < len(parameters) and self.is_class(parameters[index][1])
+        if call.func.id in self.program.externs:
+            parameters = self.program.externs[call.func.id].parameters
+            index = next(position for position, item in enumerate(call.args) if item is argument)
+            return index < len(parameters) and self.is_class(parameters[index][1])
+        if call.func.id in self.program.functions:
+            parameters = self.program.functions[call.func.id].parameters
+            index = next(position for position, item in enumerate(call.args) if item is argument)
+            if index < len(parameters):
+                param_type = parameters[index][1]
+                arg_type = self.info.expression_type(argument)
+                return param_type.kind == "variant" and self.is_class(param_type) and arg_type != param_type
+        return False
 
     def require_new(self, node: ast.expr, where: str) -> None:
         if self.creates(node) or self.owned_name(node):
@@ -427,6 +481,14 @@ class OwnershipChecker:
                         for node in ast.walk(statement)
                         if isinstance(node, ast.Name) and node.id == name.id
                     }
+        for _, case, bound_places in self.record.match_borrows:
+            for name in bound_places:
+                inside |= {
+                    id(node)
+                    for statement in case.body
+                    for node in ast.walk(statement)
+                    if isinstance(node, ast.Name) and node.id == name
+                }
         for node in self.body:
             if (
                 isinstance(node, ast.Name)
@@ -434,7 +496,7 @@ class OwnershipChecker:
                 and self.local_kind(node.id) == ELEMENT_LOCAL
                 and id(node) not in inside
             ):
-                raise self.error(node, f"'{node.id}' is a loop's element, borrowed only inside the loop body")
+                raise self.error(node, f"'{node.id}' is borrowed only inside the loop or match arm that binds it")
 
     # The whole program.
 
@@ -495,6 +557,15 @@ class OwnershipChecker:
         for container, loop in record.loops:
             region = [node for statement in loop.body for node in ast.walk(statement)]
             self.check_region(record, (*container, ELEMENT), region, changing, f"the loop over {_spell(container)}")
+        for subject_path, case, bound_names in record.match_borrows:
+            region = [node for statement in case.body for node in ast.walk(statement)]
+            self.check_region(
+                record,
+                (*subject_path, ELEMENT),
+                region,
+                changing,
+                f"match arm binding '{', '.join(bound_names)}'",
+            )
         for name, (path, _) in record.borrowed.items():
             self.check_region(record, path, self.body_of(record), changing, f"'{name}', which names {_spell(path)},")
 
@@ -609,7 +680,9 @@ class _MoveFlow:
         elif isinstance(statement, ast.Return) and statement.value is not None:
             values.append(statement.value)
         for node in ast.walk(statement):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "append":
+            if isinstance(node, ast.IfExp):
+                values.extend((node.body, node.orelse))
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "append":
                 values.extend(node.args)
             elif isinstance(node, ast.Call):
                 values.extend(argument for argument in node.args if checker.taken(node, argument))

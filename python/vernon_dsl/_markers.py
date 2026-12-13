@@ -41,6 +41,10 @@ def is_params(value: Any) -> bool:
     return isinstance(value, type) and dsl_kind(value) == "params"
 
 
+def is_declared_type(value: Any) -> bool:
+    return isinstance(value, type) and dsl_kind(value) in {"struct", "params", "host", "enum", "handle"}
+
+
 def record_declaration_source(cls: type[Any]) -> None:
     """Records the file that defines `cls`; must run while the class body's module is still in `sys.modules`.
 
@@ -62,6 +66,7 @@ __all__ = [
     "declaration_source",
     "dsl_kind",
     "dsl_options",
+    "is_declared_type",
     "is_params",
     "is_struct_class",
     "mark",

@@ -44,6 +44,7 @@ def library_identity(path: str | Path, name: str, version: int) -> str:
 def _hash(program: HostProgram, generic_signatures: tuple[str, ...]) -> int:
     fields = _Fields([program])
     lines = [canonical(ConcreteType("struct", name), fields) for name in sorted(program.structs)]
+    lines += [canonical(ConcreteType("variant", name), fields) for name in sorted(program.variants)]
     lines += [f"handle {name}" for name in sorted(program.handles)]
     lines += [canonical(ConcreteType("enum", name), fields) for name in sorted(program.enums)]
     for extern in sorted(program.externs.values(), key=lambda item: item.symbol):

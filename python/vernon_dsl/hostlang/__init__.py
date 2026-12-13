@@ -14,16 +14,16 @@ if TYPE_CHECKING:
     from .module import HostModule
 
 
-def load_host_program(source_path: Any, entry: str) -> HostProgram:
+def load_host_program(source_path: Any, entry: str, *, specializations: Any = None) -> HostProgram:
     from .frontend import load_host_program as load
 
-    return load(source_path, entry)
+    return load(source_path, entry, specializations=specializations)
 
 
-def load_host_module(source_path: Any) -> HostProgram:
+def load_host_module(source_path: Any, *, specializations: Any = None) -> HostProgram:
     from .frontend import load_host_module as load
 
-    return load(source_path)
+    return load(source_path, specializations=specializations)
 
 
 def library_identity(source_path: Any, name: str, version: int) -> str:

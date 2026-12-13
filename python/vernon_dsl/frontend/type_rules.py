@@ -123,6 +123,8 @@ def is_host_value(
         return value_type.name != "f16"
     if value_type.kind in {"handle", "enum"}:
         return True
+    if value_type.kind == "variant":
+        return value_type.name not in place_structs
     if value_type.kind == "tensor":
         element = value_type.arguments[0] if value_type.arguments else None
         return isinstance(element, ConcreteType) and is_pure_ssa_value(
@@ -206,6 +208,10 @@ def classify_type_tier(
     if value_type.kind in HOST_OWNED_KINDS or value_type.kind in {"optional", "none", "host_error"}:
         return TypeTier.HOST_RUNTIME
     if value_type.kind == "handle":
+        return TypeTier.HOST_VALUE
+    if value_type.kind == "variant":
+        if value_type.name in place_structs:
+            return TypeTier.HOST_RUNTIME
         return TypeTier.HOST_VALUE
     if value_type.kind == "struct":
         if value_type.name in place_structs:

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..frontend.model import ConcreteType
-from .layout import layout, members
+from .layout import layout, members, variant_layout
 from .llvm_emitter import type_descriptor
 from .model import HostClass, HostExtern, HostFunctionInfo, HostProgram, Metadata
 from .values import element_of, key_of
@@ -25,7 +25,20 @@ if TYPE_CHECKING:
 
 REFLECT_VERSION = 3
 KIND_CODES = {"bool": 1, "i32": 2, "u32": 3, "i64": 4, "u64": 5, "f32": 6, "f64": 7}
-HANDLE, ARRAY, STRUCT, TUPLE, CLASS, LIST, STR, DICT, STORAGE, ENUM, OPTIONAL = 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
+HANDLE, ARRAY, STRUCT, TUPLE, CLASS, LIST, STR, DICT, STORAGE, ENUM, OPTIONAL, VARIANT = (
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+)
 
 # Records starting with `i32` begin with their `struct_size`.
 _TYPES = {
@@ -65,9 +78,13 @@ class _Fields:
     def __init__(self, programs: list[HostProgram]):
         self.structs = {name: value for program in programs for name, value in program.structs.items()}
         self.enums = {name: value for program in programs for name, value in program.enums.items()}
+        self.variants = {name: value for program in programs for name, value in program.variants.items()}
 
     def __call__(self, name: str) -> tuple[tuple[str, ConcreteType], ...]:
         return self.structs[name].fields
+
+    def variant_arms(self, name: str) -> tuple[tuple[str, ConcreteType], ...]:
+        return tuple((arm.name, arm.type) for arm in self.variants[name].arms)
 
 
 def canonical(value_type: ConcreteType, fields: _Fields, spelling: frozenset[str] = frozenset()) -> str:
@@ -81,6 +98,14 @@ def canonical(value_type: ConcreteType, fields: _Fields, spelling: frozenset[str
     if value_type.kind == "enum":
         enumerators = ",".join(f"{name}={value}" for name, value in fields.enums[value_type.name].members)
         return f"enum {value_type.name}{{{enumerators}}}i32"
+    if value_type.kind == "variant":
+        if value_type.name in spelling:
+            return f"variant {value_type.name}"
+        inner = spelling | {value_type.name}
+        hv = fields.variants[value_type.name]
+        vl = variant_layout(value_type.name, fields)
+        arm_parts = [f"{arm.name}={arm.tag}:{canonical(arm.type, fields, inner)}" for arm in hv.arms]
+        return f"variant {value_type.name}@{vl.payload_offset}{{{';'.join(arm_parts)}}}{vl.size}/{vl.alignment}"
     if value_type.kind == "tensor":
         shape = "x".join(str(extent) for extent in value_type.arguments[1:])
         return f"[{shape}]{canonical(element_of(value_type), fields, spelling)}"
@@ -267,6 +292,16 @@ class _Describer:
             record.key, record.element = key_of(value_type), element_of(value_type)
             self.type(record.key)
             self.type(record.element)
+        elif value_type.kind == "variant":
+            hv = self.fields.variants[value_type.name]
+            vl = variant_layout(value_type.name, self.fields)
+            record.kind, record.name = VARIANT, value_type.name
+            record.doc, record.metadata = hv.doc, hv.metadata
+            record.enumerators = tuple((arm.name, arm.tag) for arm in hv.arms)
+            for arm in hv.arms:
+                self.type(arm.type)
+                record.fields.append(FieldRecord(arm.name, arm.type, vl.payload_offset, None, ()))
+                record.owns |= self.records[arm.type].owns
         elif value_type.kind == "storage":
             record.kind, record.name, record.owns = STORAGE, value_type.spelling, True
             record.element = element_of(value_type)
@@ -312,6 +347,8 @@ class _Describer:
         for program in self.programs:
             for name in program.structs:
                 self.type(ConcreteType("struct", name))
+            for name in program.variants:
+                self.type(ConcreteType("variant", name))
             for name in program.handles:
                 self.type(ConcreteType("handle", name))
             for name in program.enums:
@@ -332,7 +369,7 @@ class _Describer:
         listed = [
             record.value_type
             for record in self.ordered
-            if record.value_type.kind in {"struct", "tuple", "handle", "enum"}
+            if record.value_type.kind in {"struct", "variant", "tuple", "handle", "enum"}
         ]
         signature = "|".join(canonical(value, self.fields) for value in listed)
         signature += "|" + "|".join(

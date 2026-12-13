@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from ..frontend.model import ConcreteType
-from .layout import OWNED_KINDS, layout, members, storage_rank, tensor_count
+from .layout import OWNED_KINDS, layout, members, storage_rank, tensor_count, variant_layout
 from .llvm_emitter import TargetAbi, emit_llvm
 from .model import HostProgram, HostStatus, check_combinable
 from .reflect import layout_hash
@@ -57,7 +57,12 @@ def source_paths(sources: HostSources) -> list[Path]:
     return list(dict.fromkeys(Path(item).resolve() for item in items))
 
 
-def load_programs(sources: HostSources, entries: Iterable[str] | None = None) -> list[HostProgram]:
+def load_programs(
+    sources: HostSources,
+    entries: Iterable[str] | None = None,
+    *,
+    specializations: Any = None,
+) -> list[HostProgram]:
     """The programs of `entries` of one source file, or of every listed source file's whole module when `entries`
     is None; several modules share one object and table, so they must pass `check_combinable`."""
 
@@ -65,12 +70,12 @@ def load_programs(sources: HostSources, entries: Iterable[str] | None = None) ->
 
     paths = source_paths(sources)
     if entries is None:
-        programs = [load_host_module(path) for path in paths]
+        programs = [load_host_module(path, specializations=specializations) for path in paths]
         check_combinable(programs)
         return programs
     if len(paths) != 1:
         raise ValueError("entries select from one source file")
-    return [load_host_program(paths[0], entry) for entry in entries]
+    return [load_host_program(paths[0], entry, specializations=specializations) for entry in entries]
 
 
 @dataclass(frozen=True)
@@ -117,6 +122,7 @@ def compile_host(
     cpu: str = "",
     features: str = "",
     asset_id: str | None = None,
+    specializations: Any = None,
 ) -> HostArtifacts:
     """Compiles the `@host` `entries` of one source file and everything they reach into one object; without
     `entries`, every `@host` function and class each listed source file defines, all in one object and table.
@@ -128,7 +134,7 @@ def compile_host(
     cooked Program asset does, and names the table by it; such an object links against VernonRuntime.
     """
 
-    programs = load_programs(sources, entries)
+    programs = load_programs(sources, entries, specializations=specializations)
     return compile_programs(
         programs,
         target=target,
@@ -175,23 +181,35 @@ def camel(prefix: str) -> str:
     return "".join(part[:1].upper() + part[1:] for part in prefix.split("_") if part)
 
 
+class _CNamesFields:
+    def __init__(self, structs: dict[str, Any], variants: dict[str, Any]):
+        self._structs = structs
+        self._variants = variants
+
+    def __call__(self, name: str) -> tuple[tuple[str, ConcreteType], ...]:
+        return self._structs[name].fields
+
+    def variant_arms(self, name: str) -> tuple[tuple[str, ConcreteType], ...]:
+        return tuple((arm.name, arm.type) for arm in self._variants[name].arms)
+
+
 class CNames:
     """C spellings of Host types: `c_type` names where declared, prefixed generated names otherwise."""
 
     def __init__(self, programs: list[HostProgram], type_prefix: str):
         self.type_prefix = type_prefix
         self.structs: dict[str, Any] = {}
+        self.variants: dict[str, Any] = {}
         self.handles: dict[str, Any] = {}
         self.enums: dict[str, Any] = {}
         self.tuples: dict[ConcreteType, str] = {}
         self.optionals: dict[ConcreteType, str] = {}
         for program in programs:
             self.structs.update(program.structs)
+            self.variants.update(program.variants)
             self.handles.update(program.handles)
             self.enums.update(program.enums)
-
-    def fields(self, name: str) -> tuple[tuple[str, ConcreteType], ...]:
-        return self.structs[name].fields
+        self.fields = _CNamesFields(self.structs, self.variants)
 
     def name(self, value_type: ConcreteType) -> str:
         if value_type.kind == "scalar":
@@ -202,6 +220,8 @@ class CNames:
             return self.enums[value_type.name].c_type or f"{self.type_prefix}{value_type.name}"
         if value_type.kind == "struct":
             return self.structs[value_type.name].c_type or f"{self.type_prefix}{value_type.name}"
+        if value_type.kind == "variant":
+            return self.variants[value_type.name].c_type or f"{self.type_prefix}{value_type.name}"
         if value_type.kind == "tuple":
             if value_type not in self.tuples:
                 self.tuples[value_type] = f"{self.type_prefix}Tuple{len(self.tuples)}"
@@ -246,25 +266,33 @@ class CNames:
             return self.enums[value_type.name].c_type is not None
         if value_type.kind == "struct":
             return self.structs[value_type.name].c_type is not None
+        if value_type.kind == "variant":
+            return self.variants[value_type.name].c_type is not None
         return False
 
 
 def _program_struct_fields(programs: list[HostProgram]) -> Any:
-    def fields(name: str) -> tuple[tuple[str, ConcreteType], ...]:
-        return next(program.structs[name].fields for program in programs if name in program.structs)
+    class _Lookup:
+        def __call__(self, name: str) -> tuple[tuple[str, ConcreteType], ...]:
+            return next(program.structs[name].fields for program in programs if name in program.structs)
 
-    return fields
+        def variant_arms(self, name: str) -> tuple[tuple[str, ConcreteType], ...]:
+            hv = next(program.variants[name] for program in programs if name in program.variants)
+            return tuple((arm.name, arm.type) for arm in hv.arms)
+
+    return _Lookup()
 
 
 def boundary_types(
     programs: list[HostProgram], roots: Iterable[ConcreteType] = ()
 ) -> tuple[list[ConcreteType], set[ConcreteType]]:
-    """Struct, handle, and Tuple types entries and `roots` exchange, dependencies first, and the classes a list or
-    dict of them is declared before they are: a recursive type, which is declared ahead by name."""
+    """Struct, variant, handle, and Tuple types entries and `roots` exchange, dependencies first, and the classes a
+    list or dict of them is declared before they are: a recursive type, which is declared ahead by name."""
 
     ordered: list[ConcreteType] = []
     visiting: list[ConcreteType] = []
     forward: set[ConcreteType] = set()
+    fields = _program_struct_fields(programs)
 
     def visit(value_type: ConcreteType) -> None:
         if value_type.kind == "tensor":
@@ -282,14 +310,18 @@ def boundary_types(
             if inner.kind != "handle" and value_type not in ordered:
                 ordered.append(value_type)
             return
-        if value_type.kind not in {"struct", "handle", "enum", "tuple"} or value_type in ordered:
+        if value_type.kind not in {"struct", "variant", "handle", "enum", "tuple"} or value_type in ordered:
             return
         if value_type in visiting:
             # Only a container reaches a type being declared: the frontend rejects classes holding themselves inline.
             forward.add(value_type)
             return
-        if value_type.kind not in {"handle", "enum"}:
-            fields = _program_struct_fields(programs)
+        if value_type.kind == "variant":
+            visiting.append(value_type)
+            for _, member in fields.variant_arms(value_type.name):
+                visit(member)
+            visiting.pop()
+        elif value_type.kind not in {"handle", "enum"}:
             visiting.append(value_type)
             for member in members(value_type, fields):
                 visit(member)
@@ -301,6 +333,8 @@ def boundary_types(
             visit(ConcreteType("enum", host_enum.name))
         for host_struct in program.structs.values():
             visit(ConcreteType("struct", host_struct.name))
+        for host_variant in program.variants.values():
+            visit(ConcreteType("variant", host_variant.name))
         for handle in program.handles.values():
             visit(ConcreteType("handle", handle.name))
         for _, info in program.exported():
@@ -330,15 +364,24 @@ def _header(programs: list[HostProgram], names: CNames, prefix: str, types_heade
     if types_header:
         lines.append(f'#include "{types_header}"')
     boundary, forward = boundary_types(programs)
-    if any(
-        member.kind in OWNED_KINDS
-        for value_type in boundary
-        if value_type.kind not in {"handle", "enum"}
-        for member in members(value_type, names.fields)
-    ) or any(
-        info.result is not None and info.result.kind in OWNED_KINDS
-        for program in programs
-        for _, info in program.exported()
+    if (
+        any(
+            member.kind in OWNED_KINDS
+            for value_type in boundary
+            if value_type.kind not in {"handle", "enum", "variant"}
+            for member in members(value_type, names.fields)
+        )
+        or any(
+            member.kind in OWNED_KINDS
+            for value_type in boundary
+            if value_type.kind == "variant"
+            for _, member in names.fields.variant_arms(value_type.name)
+        )
+        or any(
+            info.result is not None and info.result.kind in OWNED_KINDS
+            for program in programs
+            for _, info in program.exported()
+        )
     ):
         lines += ["#ifdef __cplusplus", '#include "vernon_host/containers.hpp"', "#endif"]
     lines += [
@@ -416,6 +459,33 @@ def type_declarations(
                 lines.append(f"enum {{ {members_text} }};")
             lines.append(f'VERNON_HOST_STATIC_ASSERT(sizeof({c_name}) == 4, "{c_name} is an int32_t");')
             continue
+        if value_type.kind == "variant":
+            hv = names.variants[value_type.name]
+            vl = variant_layout(value_type.name, names.fields)
+            if not external:
+                tags_text = ", ".join(
+                    f"{c_name}_{re.sub(r'[^A-Za-z0-9_]', '_', arm.name)} = {arm.tag}" for arm in hv.arms
+                )
+                lines.append(f"enum {{ {tags_text} }};")
+                if vl.payload_size == 0:
+                    lines.append(f"typedef struct {c_name} {{ int32_t tag; }} {c_name};")
+                else:
+                    arm_decls = []
+                    for arm, arm_lay in zip(hv.arms, vl.arm_layouts, strict=True):
+                        if arm_lay.size > 0:
+                            c_field = "as_" + re.sub(r"[^A-Za-z0-9_]", "_", arm.name)
+                            arm_decls.append(f"{names.declarator(arm.type, c_field)};")
+                    union_body = " ".join(arm_decls)
+                    lines.append(
+                        f"typedef struct {c_name} {{ int32_t tag; union {{ {union_body} }} payload; }} {c_name};"
+                    )
+            lines.append(f'VERNON_HOST_STATIC_ASSERT(sizeof({c_name}) == {vl.size}, "{c_name} size");')
+            if vl.payload_size > 0:
+                lines.append(
+                    f"VERNON_HOST_STATIC_ASSERT(offsetof({c_name}, payload) == {vl.payload_offset}, "
+                    f'"{c_name}.payload offset");'
+                )
+            continue
         value_layout = layout(value_type, names.fields)
         if value_type.kind == "struct":
             field_names = [name for name, _ in names.fields(value_type.name)]
@@ -446,6 +516,7 @@ def _type_record(value_type: ConcreteType) -> str:
 
 def _reflection(programs: list[HostProgram], names: CNames, prefix: str, triple: str) -> dict[str, Any]:
     structs = {}
+    variants = {}
     handles = {}
     enums = {}
     externs = {}
@@ -463,6 +534,25 @@ def _reflection(programs: list[HostProgram], names: CNames, prefix: str, triple:
                 "fields": [
                     {"name": name, "type": _type_record(member), "offset": offset}
                     for (name, member), offset in zip(host_struct.fields, value_layout.offsets, strict=True)
+                ],
+            }
+        for host_variant in program.variants.values():
+            value_type = ConcreteType("variant", host_variant.name)
+            vl = variant_layout(host_variant.name, names.fields)
+            variants[host_variant.name] = {
+                "c_type": names.name(value_type),
+                "size": vl.size,
+                "alignment": vl.alignment,
+                "payload_offset": vl.payload_offset,
+                "doc": host_variant.doc,
+                "meta": {key: json.loads(value) for key, value in host_variant.metadata},
+                "arms": [
+                    {
+                        "name": arm.name,
+                        "tag": arm.tag,
+                        "type": _type_record(arm.type),
+                    }
+                    for arm in host_variant.arms
                 ],
             }
         for handle in program.handles.values():
@@ -529,6 +619,7 @@ def _reflection(programs: list[HostProgram], names: CNames, prefix: str, triple:
         "entries": entries,
         "externs": externs,
         "structs": structs,
+        "variants": variants,
         "classes": classes,
         "handles": handles,
         "enums": enums,

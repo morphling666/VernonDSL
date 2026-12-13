@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TypeAlias
 
 from ..language.scalar_types import can_implicitly_convert, common_scalar
@@ -7,6 +8,33 @@ from .model import ConcreteType, LiteralType
 from .tensor_shapes import broadcast_shape
 
 InferenceType: TypeAlias = ConcreteType | LiteralType
+VariantMemberLookup: TypeAlias = Callable[[str], tuple[ConcreteType, ...]]
+
+
+def resolve_variant_member(
+    value_type: InferenceType,
+    target_variant: str,
+    variant_members: VariantMemberLookup | None,
+) -> ConcreteType | None:
+    """Returns the unique member type of `target_variant` that `value_type` upcasts into, or `None`."""
+    if variant_members is None:
+        return None
+    members = variant_members(target_variant)
+    if isinstance(value_type, ConcreteType):
+        return value_type if value_type in members else None
+    default = default_type(value_type)
+    if default in members:
+        return default
+    matches = [
+        member
+        for member in members
+        if member.kind == "scalar"
+        and (
+            (value_type.category == "integer" and member.is_integer)
+            or (value_type.category == "floating" and member.is_floating)
+        )
+    ]
+    return matches[0] if len(matches) == 1 else None
 
 
 def scalar(name: str) -> ConcreteType:
@@ -56,6 +84,7 @@ def common_type(
     right: InferenceType,
     *,
     division: bool = False,
+    variant_members: VariantMemberLookup | None = None,
 ) -> InferenceType | None:
     if isinstance(left, ConcreteType) and left.kind == "none":
         if isinstance(right, ConcreteType) and right.kind == "none":
@@ -81,17 +110,29 @@ def common_type(
             if isinstance(right, ConcreteType) and right.kind == "optional"
             else right
         )
-        merged = common_type(left_inner, right_inner, division=division)
+        merged = common_type(left_inner, right_inner, division=division, variant_members=variant_members)
         if merged is None:
             return None
         return ConcreteType("optional", "Optional", (default_type(merged),))
     if isinstance(right, ConcreteType) and right.kind == "optional":
         right_inner2 = right.arguments[0]
         assert isinstance(right_inner2, ConcreteType)
-        merged = common_type(left, right_inner2, division=division)
+        merged = common_type(left, right_inner2, division=division, variant_members=variant_members)
         if merged is None:
             return None
         return ConcreteType("optional", "Optional", (default_type(merged),))
+    if (
+        isinstance(left, ConcreteType)
+        and left.kind == "variant"
+        and can_convert(right, left, variant_members=variant_members)
+    ):
+        return left
+    if (
+        isinstance(right, ConcreteType)
+        and right.kind == "variant"
+        and can_convert(left, right, variant_members=variant_members)
+    ):
+        return right
 
     if isinstance(left, LiteralType) and isinstance(right, LiteralType):
         if division or "floating" in {left.category, right.category}:
@@ -134,7 +175,12 @@ def common_type(
     return ConcreteType("tensor", "Tensor", (element, *shape)) if shape else element
 
 
-def can_convert(value_type: InferenceType, target: ConcreteType) -> bool:
+def can_convert(
+    value_type: InferenceType,
+    target: ConcreteType,
+    *,
+    variant_members: VariantMemberLookup | None = None,
+) -> bool:
     if target.kind == "optional":
         inner = target.arguments[0]
         assert isinstance(inner, ConcreteType)
@@ -143,8 +189,16 @@ def can_convert(value_type: InferenceType, target: ConcreteType) -> bool:
         if isinstance(value_type, ConcreteType) and value_type.kind == "optional":
             src_inner = value_type.arguments[0]
             assert isinstance(src_inner, ConcreteType)
-            return can_convert(src_inner, inner)
-        return can_convert(value_type, inner)
+            return can_convert(src_inner, inner, variant_members=variant_members)
+        return can_convert(value_type, inner, variant_members=variant_members)
+    if target.kind == "variant" and variant_members is not None:
+        if value_type == target:
+            return True
+        if isinstance(value_type, ConcreteType) and value_type.kind == "variant":
+            sub = variant_members(value_type.name)
+            sup = variant_members(target.name)
+            return bool(sub) and all(member in sup for member in sub)
+        return resolve_variant_member(value_type, target.name, variant_members) is not None
     source = contextualize(value_type, target)
     if source == target:
         return True
@@ -163,7 +217,7 @@ def can_convert(value_type: InferenceType, target: ConcreteType) -> bool:
         return len(source.arguments) == len(target.arguments) and all(
             isinstance(source_element, ConcreteType)
             and isinstance(target_element, ConcreteType)
-            and can_convert(source_element, target_element)
+            and can_convert(source_element, target_element, variant_members=variant_members)
             for source_element, target_element in zip(source.arguments, target.arguments, strict=True)
         )
     if source.kind == "tensor" and source.arguments[1:] != target.arguments[1:]:

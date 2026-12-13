@@ -117,7 +117,7 @@ class Kernel:
         extent = []
         for dimension in self._workgroup_size:
             if isinstance(dimension, Specialization):
-                value = values.get(dimension.name)
+                value = values.get(dimension.name, dimension.default if dimension.has_default else None)
                 if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                     raise ValueError(
                         f"kernel {self._entry!r} takes its workgroup size from specialization {dimension.name!r}, "

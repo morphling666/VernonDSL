@@ -265,13 +265,24 @@ class GraphicsTargetFormats:
             raise ValueError(
                 "requested format specialization(s) the pipeline's color targets do not name: " + ", ".join(unknown)
             )
-        missing = sorted(self.format_specializations - set(formats))
+        defaults = {
+            format.name: format.default
+            for _, format in self.colors
+            if isinstance(format, Specialization) and format.has_default
+        }
+        resolved_formats = {**defaults, **formats}
+        missing = sorted(self.format_specializations - set(resolved_formats))
         if missing:
             raise ValueError("missing format specialization(s): " + ", ".join(missing))
-        if not formats:
+        if not resolved_formats:
             return self
         colors = tuple(
-            (location, TEXTURE_FORMATS_BY_NAME[formats[format.name]] if isinstance(format, Specialization) else format)
+            (
+                location,
+                TEXTURE_FORMATS_BY_NAME[resolved_formats[format.name]]
+                if isinstance(format, Specialization)
+                else format,
+            )
             for location, format in self.colors
         )
         return GraphicsTargetFormats(colors, self.depth, self.samples)

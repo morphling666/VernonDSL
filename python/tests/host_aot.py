@@ -300,7 +300,7 @@ class LinkedHost:
 
         info = self._info(name)
         program = self.programs[name]
-        fields = program.struct_fields
+        fields = program.type_lookup()
         if len(args) != len(info.parameters):
             raise TypeError(f"'{name}' takes {len(info.parameters)} arguments, got {len(args)}")
         native: list[Any] = []

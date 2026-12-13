@@ -30,7 +30,7 @@ from .native import (
     replace_storage,
     reserve_record,
 )
-from .reflect import ARRAY, CLASS, DICT, ENUM, HANDLE, KIND_CODES, LIST, STORAGE, STR, STRUCT, TUPLE, VhType
+from .reflect import ARRAY, CLASS, DICT, ENUM, HANDLE, KIND_CODES, LIST, STORAGE, STR, STRUCT, TUPLE, VARIANT, VhType
 
 _SCALARS = {
     KIND_CODES["bool"]: ctypes.c_bool,
@@ -124,6 +124,13 @@ def to_json(descriptor: VhType, address: int) -> Any:
                 name = text if isinstance(text, str) and key.kind in {STR, ENUM} else json.dumps(text)
                 result[name] = to_json(element, at + entry.value_offset)
         return result
+    if kind == VARIANT:
+        tag = ctypes.c_int32.from_address(address).value
+        arms = _fields(descriptor)
+        if not (0 <= tag < len(arms)):
+            raise ValueJsonError(f"invalid variant tag {tag} for {descriptor.name.decode('utf-8')}")
+        arm = arms[tag]
+        return {arm.name.decode("utf-8"): to_json(arm.type.contents, address + arm.offset)}
     if kind in {STRUCT, CLASS}:
         return {
             field.name.decode("utf-8"): to_json(field.type.contents, address + field.offset)
@@ -353,6 +360,38 @@ def _plan(
             raise ValueJsonError(f"{path}: {name} is a list of {len(fields)} items")
         for index, (field, item) in enumerate(zip(fields, value, strict=True)):
             _plan(field.type.contents, item, address + field.offset, f"{path}[{index}]", writes, allocator)
+    elif kind == VARIANT:
+        if not isinstance(value, dict) or len(value) != 1:
+            raise ValueJsonError(f"{path}: {name} is a single-key object naming its active arm")
+        ((arm_name, payload),) = value.items()
+        arms = {field.name.decode("utf-8"): (tag, field) for tag, field in enumerate(_fields(descriptor))}
+        found = arms.get(arm_name)
+        if found is None:
+            raise ValueJsonError(f"{path}: {name} has no arm '{arm_name}'; its arms are {', '.join(arms)}")
+        tag, arm_field = found
+        arm_desc = arm_field.type.contents
+        if arm_desc.kind == STRUCT:
+            arm_fields = {f.name.decode("utf-8"): f for f in _fields(arm_desc)}
+            if not isinstance(payload, dict):
+                raise ValueJsonError(f"{path}.{arm_name}: arm payload must be an object")
+            missing = [fname for fname in arm_fields if fname not in payload]
+            if missing:
+                raise ValueJsonError(f"{path}.{arm_name}: missing arm field(s) {', '.join(missing)}")
+        scratch = ctypes.create_string_buffer(max(descriptor.size, 1))
+        scratch_addr = ctypes.addressof(scratch)
+        staged: list[Callable[[], None]] = []
+        _plan(arm_desc, payload, scratch_addr + arm_field.offset, f"{path}.{arm_name}", staged, allocator)
+
+        def write_variant() -> None:
+            buf = scratch  # keep scratch buffer alive until copied into target
+            ctypes.c_int32.from_address(ctypes.addressof(buf)).value = tag
+            for step in staged:
+                step()
+            if descriptor.fini:
+                _FINI(descriptor.fini)(address)
+            ctypes.memmove(address, ctypes.addressof(buf), descriptor.size)
+
+        writes.append(write_variant)
     elif kind in {STRUCT, CLASS}:
         if not isinstance(value, dict):
             raise ValueJsonError(f"{path}: {name} is an object of its fields")

@@ -34,7 +34,7 @@ from .native import (
     insert_dict_entry,
     reserve_record,
 )
-from .reflect import CLASS, DICT, LIST, OPTIONAL, STORAGE, STR, VhType
+from .reflect import CLASS, DICT, LIST, OPTIONAL, STORAGE, STR, VARIANT, VhType
 from .values import HostError
 
 _HOST_ERROR_CAUGHT = (HostError, ZeroDivisionError, IndexError, KeyError, ValueError, RuntimeError, MemoryError)
@@ -83,11 +83,13 @@ _MODULE_NAMES = itertools.count()
 _ATTACHED: dict[str, HostModule] = {}
 
 
-def _execute(path: Path) -> types.ModuleType:
+def _execute(path: Path, specializations: tuple[Any, ...] = ()) -> types.ModuleType:
     """Runs `path` as a new module. It is registered in `sys.modules` under a unique name, because type annotations
     resolve through the module of the class that declares them; its directory is importable while it runs, as it is
     for a script. A module of a regular package runs in that package, its import root importable, so its relative
     imports and those of its own package import what an ordinary import of it would."""
+
+    from ..module_graph import specialize_module_ast
 
     name = f"_vernon_host_{path.stem}_{next(_MODULE_NAMES)}"
     module = types.ModuleType(name)
@@ -102,9 +104,15 @@ def _execute(path: Path) -> types.ModuleType:
     sys.path[0:0] = added
     try:
         # Compiled from the text, not through the bytecode cache, which keys on whole-second modification times.
-        source_text = path.read_text(encoding="utf-8")
-        tree = _HostTryRewriter().visit(ast.parse(source_text, filename=str(path)))
+        specialized_tree, extra_globals = specialize_module_ast(path, specializations)
+        if specialized_tree is None:
+            source_text = path.read_text(encoding="utf-8")
+            tree = ast.parse(source_text, filename=str(path))
+        else:
+            tree = specialized_tree
+        tree = _HostTryRewriter().visit(tree)
         ast.fix_missing_locations(tree)
+        module.__dict__.update(extra_globals)
         module.__dict__["_vh_host_error_types"] = _HOST_ERROR_CAUGHT
         module.__dict__["_vh_normalize_host_error"] = _normalize_host_error
         exec(compile(tree, str(path), "exec"), module.__dict__)  # noqa: S102
@@ -117,7 +125,7 @@ def _execute(path: Path) -> types.ModuleType:
     return module
 
 
-def _execute_all(paths: list[Path]) -> list[types.ModuleType]:
+def _execute_all(paths: list[Path], specializations: tuple[Any, ...] = ()) -> list[types.ModuleType]:
     """Runs the sources of one Host module in order. While a later source runs, an import of an earlier one by its
     plain name finds the module run here, so a class one source imports from another is the class this Host module
     binds to its runtime, not a second copy."""
@@ -126,7 +134,7 @@ def _execute_all(paths: list[Path]) -> list[types.ModuleType]:
     shadowed: dict[str, types.ModuleType | None] = {}
     try:
         for path in paths:
-            executed.append(_execute(path))
+            executed.append(_execute(path, specializations))
             if len(paths) > 1 and path.stem not in shadowed:
                 shadowed[path.stem] = sys.modules.get(path.stem)
                 sys.modules[path.stem] = executed[-1]
@@ -201,15 +209,19 @@ class HostModule:
         eager: bool = True,
         prefix: str = "vernon_host_",
         name: str | None = None,
+        specializations: Any = None,
     ):
+        from .frontend import _canonical_specializations
+
         paths = source_paths(sources)
         if namespace is not None and len(paths) != 1:
             raise ValueError("a namespace is adopted for a single source file")
         self.asset_id: str | None = None
         self.name = name
+        self.specializations = _canonical_specializations(specializations)
         self.registry = registry or default_registry()
-        programs = load_programs(paths)
-        namespaces = [namespace] if namespace is not None else _execute_all(paths)
+        programs = load_programs(paths, specializations=self.specializations)
+        namespaces = [namespace] if namespace is not None else _execute_all(paths, self.specializations)
         self.sources = [
             _Source(path, program, module) for path, program, module in zip(paths, programs, namespaces, strict=True)
         ]
@@ -250,11 +262,16 @@ class HostModule:
 
     @classmethod
     def load(
-        cls, sources: HostSources, registry: ExternRegistry | None = None, *, prefix: str = "vernon_host_"
+        cls,
+        sources: HostSources,
+        registry: ExternRegistry | None = None,
+        *,
+        prefix: str = "vernon_host_",
+        specializations: Any = None,
     ) -> HostModule:
         """`prefix` names the table's symbols as an AOT build with the same `--prefix` exports them."""
 
-        return cls(sources, registry, prefix=prefix)
+        return cls(sources, registry, prefix=prefix, specializations=specializations)
 
     @classmethod
     def from_asset(cls, asset: Any, registry: ExternRegistry | None = None) -> HostModule:
@@ -316,7 +333,11 @@ class HostModule:
 
         _reload_dependencies([source.program for source in self.sources])
         reloaded = HostModule(
-            [source.path for source in self.sources], self.registry, prefix=self.runtime.prefix, name=self.name
+            [source.path for source in self.sources],
+            self.registry,
+            prefix=self.runtime.prefix,
+            name=self.name,
+            specializations=self.specializations,
         )
         reloaded.asset_id = self.asset_id
         reloaded.runtime.allocator.value = self.runtime.allocator.value
@@ -440,7 +461,7 @@ def _forget(value_type: VhType, address: int) -> None:
 
     if value_type.kind in {LIST, STR, DICT, STORAGE}:
         ctypes.memset(address, 0, value_type.size)
-    elif value_type.kind == OPTIONAL and value_type.fini:
+    elif value_type.kind in {OPTIONAL, VARIANT} and value_type.fini:
         ctypes.memset(address, 0, value_type.size)
     elif value_type.kind == CLASS and value_type.fini:
         for index in range(value_type.field_count):

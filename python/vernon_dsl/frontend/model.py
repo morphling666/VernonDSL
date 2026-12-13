@@ -54,7 +54,7 @@ class ConcreteType:
             return "i64"
         if self.kind == "enum":
             return "i32"
-        if self.kind in {"str", "list", "dict"}:
+        if self.kind in {"str", "list", "dict", "variant"}:
             raise ValueError(f"{self.spelling} is a Host type and has no device IR type")
         if self.kind == "index":
             return "index"
@@ -109,7 +109,7 @@ class ConcreteType:
             assert isinstance(value, ConcreteType)
             return value.spelling
 
-        if self.kind in {"scalar", "struct", "handle", "enum"}:
+        if self.kind in {"scalar", "struct", "handle", "enum", "variant"}:
             return self.name
         if self.kind == "str":
             return "str"
@@ -185,6 +185,13 @@ def semantic_category(value_type: ConcreteType) -> SemanticCategory | None:
     return None
 
 
+def variant_member_label(member: ConcreteType) -> str:
+    """Canonical reflection and JSON arm label for one member of a named tagged union."""
+    if member.kind in {"scalar", "str", "struct", "enum", "handle", "variant"}:
+        return member.name
+    return member.spelling
+
+
 def is_abi_stable_value(
     value_type: ConcreteType,
     struct_fields: Callable[[str], tuple[ConcreteType, ...]] | None = None,
@@ -193,6 +200,9 @@ def is_abi_stable_value(
     """Return whether a type has a finite, deterministic Value ABI."""
     if value_type.kind in {"scalar", "handle", "enum"}:
         return True
+    if value_type.kind == "variant":
+        owning = getattr(struct_fields, "owning_variants", frozenset()) if struct_fields is not None else frozenset()
+        return value_type.name not in owning
     if value_type.kind == "tensor":
         element = value_type.arguments[0] if value_type.arguments else None
         return isinstance(element, ConcreteType) and is_abi_stable_value(element, struct_fields, active_structs)

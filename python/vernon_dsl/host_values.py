@@ -658,15 +658,93 @@ def _shape_and_dtype(annotation: TypeExpr) -> tuple[tuple[int, ...], Any] | None
 _SCALAR_ALIASES = {bool: "bool", int: "i32", float: "f32"}
 
 
-def coerce_host_value(annotation: Any, value: Any, field_name: str) -> Any:
-    annotation = _base_annotation(annotation)
-    origin = get_origin(annotation)
+def flatten_runtime_union(annotation: Any) -> tuple[Any, ...] | None:
+    """Flattens a Python runtime union annotation (`A | B`, `Union[A, B]`, `TypeExpr('Union', ...)`).
+    Returns `None` for non-union annotations or single-member `Optional[T]` (`T | None`)."""
+    base = _base_annotation(annotation)
+    origin = get_origin(base)
     if origin in {Union, UnionType}:
-        args = [arg for arg in get_args(annotation) if arg is not type(None)]
-        if len(args) == 1 and type(None) in get_args(annotation):
+        raw = get_args(base)
+    elif isinstance(base, TypeExpr) and base.name == "Union":
+        raw = base.arguments
+    else:
+        return None
+    flat: list[Any] = []
+    has_none = False
+
+    def collect(item: Any) -> None:
+        nonlocal has_none
+        item = _base_annotation(item)
+        if item is type(None) or item is None:
+            has_none = True
+            return
+        sub_origin = get_origin(item)
+        if sub_origin in {Union, UnionType}:
+            for sub in get_args(item):
+                collect(sub)
+        elif isinstance(item, TypeExpr) and item.name == "Union":
+            for sub in item.arguments:
+                collect(sub)
+        else:
+            flat.append(item)
+
+    for entry in raw:
+        collect(entry)
+    if has_none and len(flat) == 1:
+        return None
+    if len(flat) < 2:
+        return None
+    return tuple(flat)
+
+
+def _matches_union_member(member: Any, value: Any) -> bool:
+    member = _base_annotation(member)
+    if member is str:
+        return isinstance(value, str)
+    if isinstance(member, _Scalar):
+        return isinstance(value, member)
+    if member in _SCALAR_ALIASES:
+        if member is bool:
+            return isinstance(value, (bool, np.bool_))
+        if member is int:
+            return type(value) is int or isinstance(value, np.int32)
+        if member is float:
+            return type(value) is float or isinstance(value, np.float32)
+    if isinstance(member, TypeExpr):
+        return isinstance(value, member)
+    if isinstance(member, type):
+        return isinstance(value, member)
+    return False
+
+
+def coerce_host_value(annotation: Any, value: Any, field_name: str) -> Any:
+    from typing import TypeVar
+
+    annotation = _base_annotation(annotation)
+    if isinstance(annotation, TypeVar):
+        return value
+    origin = get_origin(annotation)
+    if origin in {Union, UnionType} or (isinstance(annotation, TypeExpr) and annotation.name == "Union"):
+        raw_args = get_args(annotation) if origin in {Union, UnionType} else annotation.arguments
+        non_none = [arg for arg in raw_args if arg is not type(None) and arg is not None]
+        has_none = len(non_none) < len(raw_args)
+        if has_none and len(non_none) == 1:
             if value is None:
                 return None
-            return coerce_host_value(args[0], value, field_name)
+            return coerce_host_value(non_none[0], value, field_name)
+        flat = flatten_runtime_union(annotation)
+        if flat is not None:
+            if value is None and has_none:
+                return None
+            for member in flat:
+                if _matches_union_member(member, value):
+                    return coerce_host_value(member, value, field_name)
+            for member in flat:
+                try:
+                    return coerce_host_value(member, value, field_name)
+                except TypeError:
+                    continue
+            raise TypeError(f"field '{field_name}' expects a member of {annotation!r}, got {type(value).__name__}")
     scalar = annotation.name if isinstance(annotation, _Scalar) else _SCALAR_ALIASES.get(annotation)
     if scalar is not None:
         try:
@@ -691,7 +769,15 @@ def coerce_host_value(annotation: Any, value: Any, field_name: str) -> Any:
         result = result.view(_TENSOR_CLASSES[annotation.name])
         result.setflags(write=False)
         return result
+    if annotation is str:
+        if not isinstance(value, str):
+            raise TypeError(f"field '{field_name}' requires str")
+        return value
     if is_struct_class(annotation):
+        if not isinstance(value, annotation):
+            raise TypeError(f"field '{field_name}' requires {annotation.__name__}")
+        return value
+    if dsl_kind(annotation) == "host":
         if not isinstance(value, annotation):
             raise TypeError(f"field '{field_name}' requires {annotation.__name__}")
         return value
@@ -741,7 +827,9 @@ def make_handle(cls: type[Any]) -> type[Any]:
 
 
 def make_struct(cls: type[Any]) -> type[Any]:
-    if cls.__bases__ != (object,):
+    from typing import Generic
+
+    if cls.__bases__ not in {(object,), (Generic,)}:
         raise TypeError("@struct classes do not support inheritance")
     annotations = declared_fields(cls)
     field_names = tuple(annotations)
@@ -773,11 +861,32 @@ def make_struct(cls: type[Any]) -> type[Any]:
     def __repr__(self: Any) -> str:
         return f"{cls.__name__}(" + ", ".join(f"{name}={getattr(self, name)!r}" for name in field_names) + ")"
 
+    def __eq__(self: Any, other: object) -> bool:
+        if type(self) is not type(other):
+            return NotImplemented
+        return all(_values_equal(getattr(self, name), getattr(other, name)) for name in field_names)
+
+    cls.__match_args__ = field_names  # type: ignore[attr-defined]
     cls.__init__ = __init__  # type: ignore[method-assign]
     cls.__setattr__ = __setattr__  # type: ignore[method-assign]
     if "__repr__" not in cls.__dict__:
         cls.__repr__ = __repr__  # type: ignore[method-assign]
+    if "__eq__" not in cls.__dict__:
+        cls.__eq__ = __eq__  # type: ignore[method-assign]
     return cls
+
+
+def _values_equal(left: Any, right: Any) -> bool:
+    if isinstance(left, np.ndarray) or isinstance(right, np.ndarray):
+        return (
+            isinstance(left, np.ndarray)
+            and isinstance(right, np.ndarray)
+            and left.shape == right.shape
+            and bool(np.array_equal(left, right))
+        )
+    if isinstance(left, tuple) and isinstance(right, tuple):
+        return len(left) == len(right) and all(_values_equal(a, b) for a, b in zip(left, right, strict=True))
+    return bool(left == right)
 
 
 def replace(value: Any, /, **changes: Any) -> Any:

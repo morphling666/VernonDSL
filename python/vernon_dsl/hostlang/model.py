@@ -129,6 +129,43 @@ class HostEnum:
 
 
 @dataclass(frozen=True)
+class HostVariantArm:
+    """One flattened member of a named tagged union (`Name: TypeAlias = A | B`)."""
+
+    name: str
+    tag: int
+    type: ConcreteType
+
+
+@dataclass(frozen=True)
+class HostVariant:
+    """A named tagged union (`Name: TypeAlias = A | B`) with inline `{ int32_t tag; union { ... } payload; }` layout."""
+
+    name: str
+    arms: tuple[HostVariantArm, ...]
+    c_type: str | None = None
+    doc: str | None = None
+    metadata: Metadata = ()
+
+    def arm(self, arm_name: str) -> HostVariantArm:
+        for item in self.arms:
+            if item.name == arm_name:
+                return item
+        raise KeyError(arm_name)
+
+    def tag_of_type(self, member_type: ConcreteType) -> int:
+        for item in self.arms:
+            if item.type == member_type:
+                return item.tag
+        raise KeyError(member_type)
+
+    def tag_of(self, arm_name: str) -> int:
+        return self.arm(arm_name).tag
+
+    arm_index = tag_of
+
+
+@dataclass(frozen=True)
 class HostExtern:
     """An `@extern` declaration. `name` is its name in the combined module, which prefixes imported names; `symbol`
     is the C symbol the interpreter binds and the object imports."""
@@ -226,6 +263,7 @@ class HostProgram:
     # The module name the reflection table records; empty for single-entry programs.
     module_name: str = ""
     enums: dict[str, HostEnum] = field(default_factory=dict)
+    variants: dict[str, HostVariant] = field(default_factory=dict)
     const_tables: dict[str, HostConstTable] = field(default_factory=dict)
 
     @property
@@ -236,10 +274,20 @@ class HostProgram:
         return tuple((name, self.functions[symbol]) for name, symbol in self.exports)
 
     def is_place(self, value_type: ConcreteType) -> bool:
-        return value_type.kind == "struct" and self.structs[value_type.name].place
+        if value_type.kind == "struct":
+            return self.structs[value_type.name].place
+        if value_type.kind == "variant":
+            return any(self.is_place(arm.type) for arm in self.variants[value_type.name].arms)
+        return False
 
     def struct_fields(self, name: str) -> tuple[tuple[str, ConcreteType], ...]:
         return self.structs[name].fields
+
+    def variant_arms(self, name: str) -> tuple[tuple[str, ConcreteType], ...]:
+        return tuple((arm.name, arm.type) for arm in self.variants[name].arms)
+
+    def type_lookup(self) -> "_ProgramTypeLookup":
+        return _ProgramTypeLookup(self)
 
     def public_symbols(self) -> frozenset[str]:
         """Function symbols callers reach by name (exports, class initializers and methods); the emitter keeps
@@ -265,6 +313,19 @@ class HostProgram:
                     if closer is not None:
                         called.add(closer)
         return tuple(self.externs[name] for name in sorted(called))
+
+
+class _ProgramTypeLookup:
+    """Callable Struct field lookup that also exposes `@vd.variant` arm fields for `layout()`."""
+
+    def __init__(self, program: HostProgram):
+        self.program = program
+
+    def __call__(self, name: str) -> tuple[tuple[str, ConcreteType], ...]:
+        return self.program.struct_fields(name)
+
+    def variant_arms(self, name: str) -> tuple[tuple[str, ConcreteType], ...]:
+        return self.program.variant_arms(name)
 
 
 def reached_nodes(statements: list[ast.stmt]) -> Iterator[ast.AST]:
@@ -304,6 +365,7 @@ def check_combinable(programs: list[HostProgram]) -> None:
 
     exporters: dict[str, Path] = {}
     structs: dict[str, tuple[tuple[str, ConcreteType], ...]] = {}
+    variants: dict[str, tuple[tuple[str, ConcreteType], ...]] = {}
     for program in programs:
         # `classes` also holds the classes a module imports; those whose initializer it exports are its own.
         exported = {symbol for _, symbol in program.exports}
@@ -319,3 +381,8 @@ def check_combinable(programs: list[HostProgram]) -> None:
             known = structs.setdefault(name, host_struct.fields)
             if known != host_struct.fields:
                 raise ValueError(f"Host modules disagree on the fields of Struct '{name}'")
+        for name, host_variant in program.variants.items():
+            arm_spec = tuple((arm.name, arm.type) for arm in host_variant.arms)
+            known_v = variants.setdefault(name, arm_spec)
+            if known_v != arm_spec:
+                raise ValueError(f"Host modules disagree on the members of Union '{name}'")

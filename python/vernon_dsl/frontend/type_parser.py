@@ -18,6 +18,66 @@ from .model import (
 from .texture_dimensions import STORAGE_TEXTURE_DIMENSIONS, TEXTURE_DIMENSIONS, dimension_list
 
 
+def _unwrap_annotated_expr(node: ast.expr) -> ast.expr:
+    if isinstance(node, ast.Subscript) and (dotted_name(node.value) or "").split(".")[-1] == "Annotated":
+        if isinstance(node.slice, ast.Tuple) and node.slice.elts:
+            return node.slice.elts[0]
+        return node.slice
+    return node
+
+
+def split_union_operands(node: ast.expr) -> list[ast.expr] | None:
+    """Returns the top-level member expressions of `A | B` or `Union[A, B]` (unwrapping `Annotated`), or `None`."""
+    inner = _unwrap_annotated_expr(node)
+    if isinstance(inner, ast.BinOp) and isinstance(inner.op, ast.BitOr):
+        parts: list[ast.expr] = []
+
+        def collect_bitor(expr: ast.expr) -> None:
+            if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
+                collect_bitor(expr.left)
+                collect_bitor(expr.right)
+            else:
+                parts.append(expr)
+
+        collect_bitor(inner)
+        return parts
+    if isinstance(inner, ast.Subscript) and (dotted_name(inner.value) or "").split(".")[-1] == "Union":
+        if isinstance(inner.slice, ast.Tuple):
+            return list(inner.slice.elts)
+        return [inner.slice]
+    return None
+
+
+def extract_union_alias(node: ast.stmt) -> tuple[str, ast.expr] | None:
+    """Recognizes a top-level named tagged union alias (`Name = A | B`, `Name: TypeAlias = A | B`,
+    `Union[A, B]`, or `Annotated[A | B, ...]`), excluding `Optional[T]` / `T | None`."""
+
+    def is_none(expr: ast.expr) -> bool:
+        return (isinstance(expr, ast.Constant) and expr.value is None) or (
+            isinstance(expr, ast.Name) and expr.id == "None"
+        )
+
+    if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+        if (dotted_name(node.annotation) or "").split(".")[-1] != "TypeAlias":
+            return None
+        operands = split_union_operands(node.value)
+        if operands is None:
+            return None
+        non_none = [item for item in operands if not is_none(item)]
+        return (node.target.id, node.value) if len(non_none) >= 2 else None
+    if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+        operands = split_union_operands(node.value)
+        if operands is None:
+            return None
+        non_none = [item for item in operands if not is_none(item)]
+        if len(non_none) < 2:
+            return None
+        if not all(isinstance(item, (ast.Name, ast.Attribute, ast.Subscript)) for item in non_none):
+            return None
+        return node.targets[0].id, node.value
+    return None
+
+
 class TypeContext(Protocol):
     structs: dict[str, object]
 
@@ -56,7 +116,11 @@ class TypeParser:
             left_none = isinstance(node.left, ast.Constant) and node.left.value is None
             right_none = isinstance(node.right, ast.Constant) and node.right.value is None
             if left_none == right_none:
-                raise self.context.error(node, "union types are supported only as T | None (Optional[T])")
+                raise self.context.error(
+                    node,
+                    "anonymous union types require a named top-level alias (e.g. Name: TypeAlias = A | B); "
+                    "inline '|' is supported only for T | None (Optional[T])",
+                )
             inner = self.parse_type(node.right if left_none else node.left)
             if inner.kind == "optional":
                 raise self.context.error(node, "nested Optional is not supported")
@@ -77,6 +141,12 @@ class TypeParser:
             if not self.host:
                 raise self.context.error(node, f"enum '{type_name}' is a Host-only type; device code cannot use it")
             return ConcreteType("enum", type_name)
+        if type_name in getattr(self.context, "variants", ()):
+            if not self.host:
+                raise self.context.error(
+                    node, f"variant '{type_name}' is currently Host-only; device code cannot use it"
+                )
+            return ConcreteType("variant", type_name)
         if type_name in self.context.structs:
             return ConcreteType("struct", type_name)
         if type_name == "Sampler":
@@ -95,6 +165,20 @@ class TypeParser:
             if inner.kind == "optional":
                 raise self.context.error(node, "nested Optional is not supported")
             return ConcreteType("optional", "Optional", (inner,))
+        if constructor == "Union":
+            if not self.host:
+                raise self.context.error(node, "union types are Host-only; device code cannot use them")
+            non_none = [item for item in items if not (isinstance(item, ast.Constant) and item.value is None)]
+            if len(items) == 2 and len(non_none) == 1:
+                inner = self.parse_type(non_none[0])
+                if inner.kind == "optional":
+                    raise self.context.error(node, "nested Optional is not supported")
+                return ConcreteType("optional", "Optional", (inner,))
+            raise self.context.error(
+                node,
+                "anonymous union types require a named top-level alias (e.g. Name: TypeAlias = A | B); "
+                "inline Union is supported only for Optional[T]",
+            )
         if constructor == "list" and dotted_name(node.value) == "list":
             if not self.host:
                 raise self.context.error(node, "'list' is a Host-only type; device code cannot use it")

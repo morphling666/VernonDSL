@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock, RLock
-from typing import TYPE_CHECKING, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from .diagnostics import (
     CompileError,
@@ -98,6 +98,68 @@ _SPECIALIZATION_KINDS = frozenset({"bool", "i32", "u32", "f32", "f64", "type", "
 _STAGE_DECORATORS = ENTRY_DECORATORS
 _FUNCTION_DECORATORS = FUNCTION_DECORATORS
 _CLASS_DECORATORS = frozenset({"struct", "params", "handle", "host", "enum"})
+
+
+def _unwrap_annotated_expr(node: ast.expr) -> ast.expr:
+    if isinstance(node, ast.Subscript) and (_dotted_name(node.value) or "").split(".")[-1] == "Annotated":
+        if isinstance(node.slice, ast.Tuple) and node.slice.elts:
+            return node.slice.elts[0]
+        return node.slice
+    return node
+
+
+def _split_union_operands(node: ast.expr) -> list[ast.expr] | None:
+    """Returns the top-level member expressions of `A | B` or `Union[A, B]` (unwrapping `Annotated`), or `None`."""
+    inner = _unwrap_annotated_expr(node)
+    if isinstance(inner, ast.BinOp) and isinstance(inner.op, ast.BitOr):
+        parts: list[ast.expr] = []
+
+        def collect_bitor(expr: ast.expr) -> None:
+            if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
+                collect_bitor(expr.left)
+                collect_bitor(expr.right)
+            else:
+                parts.append(expr)
+
+        collect_bitor(inner)
+        return parts
+    if isinstance(inner, ast.Subscript) and (_dotted_name(inner.value) or "").split(".")[-1] == "Union":
+        if isinstance(inner.slice, ast.Tuple):
+            return list(inner.slice.elts)
+        return [inner.slice]
+    return None
+
+
+def _is_none_expr(node: ast.expr) -> bool:
+    return (isinstance(node, ast.Constant) and node.value is None) or (isinstance(node, ast.Name) and node.id == "None")
+
+
+def _extract_union_alias(node: ast.stmt) -> tuple[str, ast.expr] | None:
+    """Recognizes a module-level named tagged union alias (`Name = A | B`, `Name: TypeAlias = A | B`,
+    `Union[A, B]`, or `Annotated[A | B, ...]`), excluding `Optional[T]` / `T | None` and integer bitwise OR."""
+    if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+        if (_dotted_name(node.annotation) or "").split(".")[-1] != "TypeAlias":
+            return None
+        operands = _split_union_operands(node.value)
+        if operands is None:
+            return None
+        non_none = [item for item in operands if not _is_none_expr(item)]
+        if len(non_none) < 2:
+            return None
+        return node.target.id, node.value
+    if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+        operands = _split_union_operands(node.value)
+        if operands is None:
+            return None
+        non_none = [item for item in operands if not _is_none_expr(item)]
+        if len(non_none) < 2:
+            return None
+        # Distinguish `Event = Idle | MoveData` from integer bitwise OR `FLAGS = 1 | 2`: every non-None operand
+        # of a union type expression is a type reference (`Name`, `Attribute`, `Subscript`).
+        if not all(isinstance(item, (ast.Name, ast.Attribute, ast.Subscript)) for item in non_none):
+            return None
+        return node.targets[0].id, node.value
+    return None
 
 
 def _is_host_function(node: ast.AST | None) -> bool:
@@ -222,6 +284,38 @@ def _is_params(node: ast.AST | None) -> bool:
     return isinstance(node, ast.ClassDef) and any(_decorator_name(item) == "params" for item in node.decorator_list)
 
 
+def _is_protocol_class(node: ast.AST | None) -> bool:
+    return (
+        isinstance(node, ast.ClassDef)
+        and not any(_decorator_name(item) in _CLASS_DECORATORS for item in node.decorator_list)
+        and any((_dotted_name(base) or "").split(".")[-1] == "Protocol" for base in node.bases)
+    )
+
+
+def _generic_class_params(node: ast.ClassDef) -> tuple[str, ...]:
+    """The `TypeVar` names listed in `class Foo(Generic[T, U]):`, or `()` if non-generic."""
+
+    params: list[str] = []
+    for base in node.bases:
+        if isinstance(base, ast.Subscript) and (_dotted_name(base.value) or "").split(".")[-1] == "Generic":
+            items = list(base.slice.elts) if isinstance(base.slice, ast.Tuple) else [base.slice]
+            for item in items:
+                if isinstance(item, ast.Name):
+                    params.append(item.id)
+    return tuple(params)
+
+
+@dataclass(frozen=True)
+class _SpecializationDecl:
+    name: str
+    kind: str
+    has_default: bool = False
+    default: bool | int | float | str | None = None
+    explicit_key: bool = False
+    bound: ast.expr | None = None
+    is_typevar: bool = False
+
+
 @dataclass(frozen=True)
 class _ImportSpec:
     node: ast.AST
@@ -239,13 +333,17 @@ class _Module:
     tree: ast.Module
     definitions: dict[str, ast.FunctionDef | ast.ClassDef] = field(default_factory=dict)
     host_functions: set[str] = field(default_factory=set)
-    # Local name -> (specialization name, kind), where kind is a scalar name or "type".
-    specializations: dict[str, tuple[str, str]] = field(default_factory=dict)
+    # Local name -> specialization declaration (`vd.const`, `vd.feature`, `vd.specialization`, or `TypeVar`).
+    specializations: dict[str, _SpecializationDecl] = field(default_factory=dict)
+    # Local names bound to `TypeVar(...)` (including those also in `specializations` and `HostClass`-bound ones).
+    typevar_assignments: dict[str, ast.Call] = field(default_factory=dict)
     # Module-level `NAME = expression` other than specialization declarations. The ones that fold at compile time
     # are module constants; folding needs the import graph, so `ModuleGraph._constant_value` does it.
     assignments: dict[str, ast.expr] = field(default_factory=dict)
     # Module-level `NAME: Final[T] = ...` read-only Host constants/tables lowered to `.rodata`.
     const_tables: dict[str, ast.AnnAssign] = field(default_factory=dict)
+    # Module-level named tagged union aliases (`Name = A | B`, `Name: TypeAlias = A | B`, `Annotated[...]`).
+    union_aliases: dict[str, ast.Assign | ast.AnnAssign] = field(default_factory=dict)
     import_specs: dict[str, _ImportSpec] = field(default_factory=dict)
     symbol_imports: dict[str, tuple["_Module", str]] = field(default_factory=dict)
     module_imports: dict[str, "_Module"] = field(default_factory=dict)
@@ -266,18 +364,13 @@ class _Module:
             or name in self.specializations
             or name in self.assignments
             or name in self.const_tables
+            or name in self.union_aliases
         )
 
     def type_variables(self) -> tuple[str, ...]:
         """The names this module binds to `TypeVar(...)`, which its generic externs' annotations use."""
 
-        return tuple(
-            sorted(
-                name
-                for name, value in self.assignments.items()
-                if isinstance(value, ast.Call) and (_dotted_name(value.func) or "").split(".")[-1] == "TypeVar"
-            )
-        )
+        return tuple(sorted(self.typevar_assignments))
 
     def instance_type_variables(self) -> tuple[str, ...]:
         """Its type variables bound to `vd.HostClass`, `TypeVar("S", bound=vd.HostClass)`: an extern value of one
@@ -288,7 +381,7 @@ class _Module:
             for name in self.type_variables()
             if any(
                 keyword.arg == "bound" and (_dotted_name(keyword.value) or "").split(".")[-1] == "HostClass"
-                for keyword in self.assignments[name].keywords  # type: ignore[attr-defined]
+                for keyword in self.typevar_assignments[name].keywords
             )
         )
 
@@ -575,45 +668,118 @@ class _Specializer(ast.NodeTransformer):
     resources, or diagnostics; that only holds because this runs before every later frontend stage.
     """
 
-    def __init__(self, graph: "ModuleGraph", module: _Module, emitted_names: dict[tuple[Path, str], str]):
+    def __init__(
+        self,
+        graph: "ModuleGraph",
+        module: _Module,
+        emitted_names: dict[tuple[Path, str], str],
+        *,
+        local_type_bindings: Mapping[str, tuple[str, ast.expr]] | None = None,
+    ):
         self.graph = graph
         self.module = module
         self.emitted_names = emitted_names
+        self.local_type_bindings = dict(local_type_bindings or {})
         self._expanded_statements = 0
+        self._allow_unbound_typevars = False
+        self._unbound_typevars: dict[str, tuple[_Module, _SpecializationDecl]] = {}
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> ast.AST:
+        if _is_params(node):
+            return self.generic_visit(node)
+        is_generic_template = bool(_generic_class_params(node)) and not self.local_type_bindings
+        previous_allow = self._allow_unbound_typevars
+        if is_generic_template:
+            self._allow_unbound_typevars = True
+        try:
+            new_body: list[ast.stmt] = []
+            for stmt in node.body:
+                if isinstance(stmt, ast.AnnAssign):
+                    conditional = self._conditional_type(stmt.annotation)
+                    if conditional is not None:
+                        condition, wrapped_type = conditional
+                        if is_generic_template and self._references_unbound_typevar(condition):
+                            new_body.append(self.generic_visit(stmt))  # type: ignore[arg-type]
+                            continue
+                        if self._static_condition(condition, "When condition must be a compile-time expression"):
+                            stmt.annotation = self.visit(wrapped_type)
+                            if stmt.value is not None:
+                                stmt.value = self.visit(stmt.value)
+                            new_body.append(stmt)
+                        continue
+                    stmt.annotation = self.visit(stmt.annotation)
+                    if stmt.value is not None:
+                        stmt.value = self.visit(stmt.value)
+                    new_body.append(stmt)
+                elif isinstance(stmt, ast.ClassDef):
+                    new_body.append(self.visit_ClassDef(stmt))  # type: ignore[arg-type]
+                elif isinstance(stmt, ast.FunctionDef):
+                    new_body.append(self.visit_FunctionDef(stmt))  # type: ignore[arg-type]
+                else:
+                    new_body.extend(self._specialize_statements([stmt]))
+            node.body = new_body or [copy_location(ast.Pass(), node)]
+            return node
+        finally:
+            self._allow_unbound_typevars = previous_allow
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
-        self._infer_interface_locations(node)
-        kept_arguments: list[ast.arg] = []
-        disabled: set[str] = set()
-        for argument in node.args.args:
-            conditional = self._conditional_type(argument.annotation)
-            if conditional is None:
-                kept_arguments.append(argument)
-                continue
-            condition, wrapped_type = conditional
-            if self._static_condition(condition, "When condition must be a compile-time expression"):
-                argument.annotation = wrapped_type
-                kept_arguments.append(argument)
-            else:
-                disabled.add(argument.arg)
-        for argument in kept_arguments:
-            if argument.annotation is not None:
-                argument.annotation = self.visit(argument.annotation)
-        if node.returns is not None:
-            node.returns = self.visit(node.returns)
-        for decorator in node.decorator_list:
-            if isinstance(decorator, ast.Call) and _decorator_name(decorator) == "kernel":
-                for keyword in decorator.keywords:
-                    if keyword.arg == "workgroup_size":
-                        keyword.value = self.visit(keyword.value)
-        node.args.args = kept_arguments
-        node.body = self._specialize_statements(node.body)
-        for value in ast.walk(ast.Module(body=node.body, type_ignores=[])):
-            if isinstance(value, ast.Name) and value.id in disabled:
-                self.graph._error(
-                    self.module, value, f"disabled value '{value.id}' is used outside its specialization guard"
-                )
-        return node
+        decorators = {_decorator_name(decorator) for decorator in node.decorator_list}
+        is_extern = "extern" in decorators
+        is_func = "func" in decorators and not (decorators & (_STAGE_DECORATORS | {"host"}))
+        is_host = "host" in decorators and not (decorators & _STAGE_DECORATORS)
+        allow_generic_host = is_host and self.graph.entry != node.name
+        previous_allow = self._allow_unbound_typevars
+        previous_unbound = self._unbound_typevars
+        self._unbound_typevars = {}
+        if is_extern or is_func or allow_generic_host:
+            self._allow_unbound_typevars = True
+        try:
+            self._infer_interface_locations(node)
+            kept_arguments: list[ast.arg] = []
+            disabled: set[str] = set()
+            for argument in node.args.args:
+                conditional = self._conditional_type(argument.annotation)
+                if conditional is None:
+                    kept_arguments.append(argument)
+                    continue
+                condition, wrapped_type = conditional
+                if self._allow_unbound_typevars and self._references_unbound_typevar(condition):
+                    kept_arguments.append(argument)
+                    continue
+                if self._static_condition(condition, "When condition must be a compile-time expression"):
+                    argument.annotation = wrapped_type
+                    kept_arguments.append(argument)
+                else:
+                    disabled.add(argument.arg)
+            for argument in kept_arguments:
+                if argument.annotation is not None:
+                    argument.annotation = self.visit(argument.annotation)
+            if node.returns is not None:
+                node.returns = self.visit(node.returns)
+            for decorator in node.decorator_list:
+                if isinstance(decorator, ast.Call) and _decorator_name(decorator) == "kernel":
+                    for keyword in decorator.keywords:
+                        if keyword.arg == "workgroup_size":
+                            keyword.value = self.visit(keyword.value)
+            node.args.args = kept_arguments
+            node.body = self._specialize_statements(node.body)
+            for value in ast.walk(ast.Module(body=node.body, type_ignores=[])):
+                if isinstance(value, ast.Name) and value.id in disabled:
+                    self.graph._error(
+                        self.module, value, f"disabled value '{value.id}' is used outside its specialization guard"
+                    )
+            if (is_func or allow_generic_host) and self._unbound_typevars:
+                node._vernon_generic_typevars = tuple(sorted(self._unbound_typevars))  # type: ignore[attr-defined]
+                bounds: dict[str, tuple[_Module, ast.expr]] = {}
+                for local_tv, (tv_owner, tv_decl) in self._unbound_typevars.items():
+                    if tv_decl.bound is not None:
+                        bounds[local_tv] = (tv_owner, tv_decl.bound)
+                if bounds:
+                    node._vernon_typevar_bound_nodes = bounds  # type: ignore[attr-defined]
+            return node
+        finally:
+            self._allow_unbound_typevars = previous_allow
+            self._unbound_typevars = previous_unbound
 
     def _infer_interface_locations(self, node: ast.FunctionDef) -> None:
         stages = {_decorator_name(decorator) for decorator in node.decorator_list} & _STAGE_DECORATORS
@@ -846,13 +1012,22 @@ class _Specializer(ast.NodeTransformer):
         return selected
 
     def visit_Name(self, node: ast.Name) -> ast.expr:
-        declaration = self.graph._resolve_specialization(self.module, node)
+        if isinstance(node.ctx, ast.Load) and node.id in self.local_type_bindings:
+            _, replacement = self.local_type_bindings[node.id]
+            substituted = clone_tree(replacement)
+            copy_location(substituted, node)
+            return substituted
+        declaration = (
+            self.graph._resolve_specialization_decl(self.module, node) if isinstance(node.ctx, ast.Load) else None
+        )
         if declaration is not None:
             return self._substituted(node, *declaration)
         return self._inlined_constant(node)
 
     def visit_Attribute(self, node: ast.Attribute) -> ast.expr:
-        declaration = self.graph._resolve_specialization(self.module, node)
+        declaration = (
+            self.graph._resolve_specialization_decl(self.module, node) if isinstance(node.ctx, ast.Load) else None
+        )
         if declaration is not None:
             return self._substituted(node, *declaration)
         inlined = self._inlined_constant(node)
@@ -864,10 +1039,16 @@ class _Specializer(ast.NodeTransformer):
         value = self.graph._resolve_constant(self.module, node)
         return node if value is None else copy_location(ast.Constant(value=value), node)
 
-    def _substituted(self, node: ast.expr, name: str, kind: str) -> ast.expr:
-        if kind != "type":
-            return copy_location(ast.Constant(value=self.graph._scalar_value(self.module, node, name, kind)), node)
-        bound = self.graph._type_value(self.module, node, name)
+    def _substituted(self, node: ast.expr, owner: _Module, decl: _SpecializationDecl) -> ast.expr:
+        if decl.kind != "type":
+            return copy_location(ast.Constant(value=self.graph._scalar_value(self.module, node, decl)), node)
+        if decl.is_typevar and decl.name not in self.graph.type_assignments and self._allow_unbound_typevars:
+            local_tv = node.id if isinstance(node, ast.Name) else (_dotted_name(node) or decl.name).split(".")[-1]
+            self._unbound_typevars.setdefault(local_tv, (owner, decl))
+            return node
+        bound = self.graph._type_value(self.module, node, decl.name)
+        if decl.bound is not None:
+            self.graph._record_bound_typevar_check(self.module, node, owner, decl, bound)
         symbol = (
             bound.identity
             if bound.declaration is None
@@ -878,17 +1059,38 @@ class _Specializer(ast.NodeTransformer):
         substituted._vernon_emitted = True  # type: ignore[attr-defined]
         return substituted
 
-    def _specialization_value(self, node: ast.expr, name: str, kind: str) -> object:
-        if kind == "type":
-            return _TypeReference(self.graph._type_value(self.module, node, name).identity)
-        return self.graph._scalar_value(self.module, node, name, kind)
+    def _specialization_value(self, node: ast.expr, owner: _Module, decl: _SpecializationDecl) -> object:
+        if decl.kind == "type":
+            bound = self.graph._type_value(self.module, node, decl.name)
+            if decl.bound is not None:
+                self.graph._record_bound_typevar_check(self.module, node, owner, decl, bound)
+            return _TypeReference(bound.identity)
+        return self.graph._scalar_value(self.module, node, decl)
+
+    def _references_unbound_typevar(self, expression: ast.expr) -> bool:
+        for value in ast.walk(expression):
+            if isinstance(value, ast.Name) and value.id in self.local_type_bindings:
+                continue
+            if isinstance(value, (ast.Name, ast.Attribute)):
+                resolved = self.graph._resolve_specialization_decl(self.module, value)
+                if resolved is not None:
+                    _, decl = resolved
+                    if decl.is_typevar and decl.name not in self.graph.type_assignments:
+                        return True
+        return False
 
     def _references_specialization(self, expression: ast.expr) -> bool:
-        return any(
-            isinstance(value, (ast.Name, ast.Attribute))
-            and self.graph._resolve_specialization(self.module, value) is not None
-            for value in ast.walk(expression)
-        )
+        if self._allow_unbound_typevars and self._references_unbound_typevar(expression):
+            return False
+        for value in ast.walk(expression):
+            if isinstance(value, ast.Name) and value.id in self.local_type_bindings:
+                return True
+            if (
+                isinstance(value, (ast.Name, ast.Attribute))
+                and self.graph._resolve_specialization_decl(self.module, value) is not None
+            ):
+                return True
+        return False
 
     def _static_condition(
         self, expression: ast.expr, message: str = "specialization condition mixes runtime values"
@@ -901,7 +1103,10 @@ class _Specializer(ast.NodeTransformer):
         return bool(value)
 
     def _static_leaf(self, node: ast.Name | ast.Attribute) -> object:
-        declaration = self.graph._resolve_specialization(self.module, node)
+        if isinstance(node, ast.Name) and node.id in self.local_type_bindings:
+            identity, _ = self.local_type_bindings[node.id]
+            return _TypeReference(identity)
+        declaration = self.graph._resolve_specialization_decl(self.module, node)
         if declaration is not None:
             return self._specialization_value(node, *declaration)
         constant = self.graph._resolve_constant(self.module, node)
@@ -962,7 +1167,10 @@ class _ReferenceRewriter(ast.NodeTransformer):
                     ),
                     node,
                 )
-            if node.id in self.module.const_tables and (self.module.path, node.id) in self.emitted_names:
+            if (node.id in self.module.const_tables or node.id in self.module.union_aliases) and (
+                self.module.path,
+                node.id,
+            ) in self.emitted_names:
                 return copy_location(
                     ast.Name(id=self.emitted_names[(self.module.path, node.id)], ctx=node.ctx),
                     node,
@@ -977,7 +1185,10 @@ class _ReferenceRewriter(ast.NodeTransformer):
                 symbol = dotted.removeprefix(prefix)
                 if "." in symbol:
                     continue
-                if symbol in target.const_tables and (target.path, symbol) in self.emitted_names:
+                if (symbol in target.const_tables or symbol in target.union_aliases) and (
+                    target.path,
+                    symbol,
+                ) in self.emitted_names:
                     return copy_location(ast.Name(id=self.emitted_names[(target.path, symbol)], ctx=node.ctx), node)
                 if symbol not in target.definitions:
                     self._error(node, f"module '{target.name}' has no symbol '{symbol}'")
@@ -1038,6 +1249,12 @@ class _ReferenceRewriter(ast.NodeTransformer):
         node.func = static if static is not None else self._resolve(node.func)
         return node
 
+    def visit_MatchClass(self, node: ast.MatchClass) -> ast.AST:
+        node = self.generic_visit(node)
+        assert isinstance(node, ast.MatchClass)
+        node.cls = self._resolve(node.cls)
+        return node
+
     def _handle_static(self, func: ast.expr) -> ast.expr | None:
         """`World.create`, a static extern of a handle class, as the extern's emitted name."""
 
@@ -1064,6 +1281,8 @@ class _ReferenceRewriter(ast.NodeTransformer):
         for sub in ast.walk(node):
             if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
                 self._locals.add(sub.id)
+            elif isinstance(sub, ast.MatchAs) and sub.name is not None:
+                self._locals.add(sub.name)
         try:
             node.args = self.visit(node.args)
             node.returns = self._rewrite_annotation(node.returns)
@@ -1079,7 +1298,11 @@ class _ReferenceRewriter(ast.NodeTransformer):
 
     def visit_ClassDef(self, node: ast.ClassDef) -> ast.AST:
         original_name = node.name
-        node.name = self.emitted_names[(self.module.path, original_name)]
+        is_top_level = (self.module.path, original_name) in self.emitted_names and any(
+            _decorator_name(item) in _CLASS_DECORATORS for item in node.decorator_list
+        )
+        if is_top_level:
+            node.name = self.emitted_names[(self.module.path, original_name)]
         rewritten: list[ast.stmt] = []
         for statement in node.body:
             if isinstance(statement, ast.FunctionDef):
@@ -1088,6 +1311,8 @@ class _ReferenceRewriter(ast.NodeTransformer):
                 for sub in ast.walk(statement):
                     if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
                         self._locals.add(sub.id)
+                    elif isinstance(sub, ast.MatchAs) and sub.name is not None:
+                        self._locals.add(sub.name)
                 try:
                     statement.args = self.visit(statement.args)
                     statement.returns = self._rewrite_annotation(statement.returns)
@@ -1144,6 +1369,13 @@ class ModuleGraph:
         self._constant_values: dict[tuple[Path, str], int | float | bool | str | None] = {}
         self._folding_constants: set[tuple[Path, str]] = set()
         self.absent_files = _AbsentFiles()
+        # Program-level TypeVar(..., bound=Protocol) bindings to check once all reachable classes are collected.
+        self._bound_typevar_checks: list[tuple[_Module, ast.AST, _Module, _SpecializationDecl, _TypeValue]] = []
+
+    def _canonical_module_id(self, module: _Module) -> str:
+        """Canonical module prefix for `vd.const` and `TypeVar`, matching runtime `types._canonical_module_id_for_file`."""
+
+        return self._project_module_name(module.path) or module.path.stem
 
     def _is_file(self, path: Path) -> bool:
         """Probes a candidate source; a miss is recorded because creating that file would change the resolution."""
@@ -1175,14 +1407,17 @@ class ModuleGraph:
         if self.entry is not None:
             seeds = (self.entry,)
         else:
-            seeds = tuple(
-                name
-                for name, definition in root.definitions.items()
-                if (
-                    isinstance(definition, ast.FunctionDef)
-                    and any(_decorator_name(item) in _FUNCTION_DECORATORS for item in definition.decorator_list)
-                )
-                or _is_dsl_class(definition)
+            seeds = (
+                *tuple(
+                    name
+                    for name, definition in root.definitions.items()
+                    if (
+                        isinstance(definition, ast.FunctionDef)
+                        and any(_decorator_name(item) in _FUNCTION_DECORATORS for item in definition.decorator_list)
+                    )
+                    or _is_dsl_class(definition)
+                ),
+                *root.union_aliases,
             )
         for seed in (*seeds, *root.specializations):
             self._touch_symbol(root, seed)
@@ -1196,13 +1431,32 @@ class ModuleGraph:
     def declared_specializations(self) -> dict[str, str]:
         """Maps every reachable specialization name to its kind; requires `discover`."""
         declared: dict[str, str] = {}
+        owners: dict[str, tuple[Path, str, _SpecializationDecl]] = {}
         for module in self.modules.values():
-            for local, (name, kind) in module.specializations.items():
+            for local, decl in module.specializations.items():
                 if (module.path, local) not in self.reachable_symbols:
                     continue
-                previous = declared.setdefault(name, kind)
-                if previous != kind:
-                    self._error(module, module.tree, f"specialization '{name}' is declared as {previous} and {kind}")
+                previous_owner = owners.get(decl.name)
+                if previous_owner is not None:
+                    prev_path, prev_local, prev_decl = previous_owner
+                    if prev_decl.kind != decl.kind:
+                        self._error(
+                            module,
+                            module.tree,
+                            f"specialization '{decl.name}' is declared as {prev_decl.kind} and {decl.kind}",
+                        )
+                    if (prev_path, prev_local) != (module.path, local) and (
+                        prev_decl.explicit_key or decl.explicit_key
+                    ):
+                        self._error(
+                            module,
+                            module.tree,
+                            f"duplicate explicit specialization key '{decl.name}' declared in "
+                            f"{self._display_path(prev_path)} and {self._display_path(module.path)}",
+                        )
+                else:
+                    owners[decl.name] = (module.path, local, decl)
+                    declared[decl.name] = decl.kind
         return declared
 
     def _selected_entry_symbol(self, root: _Module) -> tuple[_Module, str] | None:
@@ -1252,6 +1506,8 @@ class ModuleGraph:
         entry_names: set[str] = set()
         host_function_names: set[str] = set()
         library_externs: dict[str, tuple[Path, str, int, str | None]] = {}
+        protocol_defs: dict[str, tuple[_Module, str, ast.ClassDef]] = {}
+        generic_templates: dict[str, tuple[_Module, ast.ClassDef, tuple[str, ...]]] = {}
         for module in self.order:
             rewriter = _ReferenceRewriter(module, emitted_names)
             for original_name, const_node in module.const_tables.items():
@@ -1268,6 +1524,28 @@ class ModuleGraph:
                     transformed_const.target,
                 )
                 body.append(transformed_const)
+            for original_name, union_node in module.union_aliases.items():
+                if (module.path, original_name) not in self.reachable_symbols:
+                    continue
+                rhs = clone_tree(union_node.value)
+                assert rhs is not None
+                rhs = _Specializer(self, module, emitted_names).visit(rhs)
+                assert isinstance(rhs, ast.expr)
+                rhs = rewriter._rewrite_annotation(rhs)
+                assert rhs is not None
+                emitted_alias = copy_location(
+                    ast.AnnAssign(
+                        target=copy_location(
+                            ast.Name(id=emitted_names[(module.path, original_name)], ctx=ast.Store()),
+                            union_node,
+                        ),
+                        annotation=copy_location(ast.Name(id="TypeAlias", ctx=ast.Load()), union_node),
+                        value=rhs,
+                        simple=1,
+                    ),
+                    union_node,
+                )
+                body.append(emitted_alias)
             for original_name, definition in module.definitions.items():
                 if (module.path, original_name) not in self.reachable_symbols:
                     continue
@@ -1276,7 +1554,20 @@ class ModuleGraph:
                     function_sources[emitted_name] = (module, definition)
                     host_function_names.add(emitted_name)
                     continue
+                if isinstance(definition, ast.ClassDef) and _is_protocol_class(definition):
+                    emitted_name = emitted_names[(module.path, original_name)]
+                    transformed_proto = clone_tree(definition)
+                    transformed_proto = _Specializer(self, module, emitted_names).visit(transformed_proto)
+                    transformed_proto = rewriter.visit(transformed_proto)
+                    assert isinstance(transformed_proto, ast.ClassDef)
+                    transformed_proto.name = emitted_name
+                    protocol_defs[emitted_name] = (module, original_name, transformed_proto)
+                    continue
                 if isinstance(definition, ast.ClassDef) and not _is_dsl_class(definition):
+                    continue
+                if isinstance(definition, ast.ClassDef) and _generic_class_params(definition):
+                    emitted_name = emitted_names[(module.path, original_name)]
+                    generic_templates[emitted_name] = (module, definition, _generic_class_params(definition))
                     continue
                 transformed = clone_tree(definition)
                 transformed = _Specializer(self, module, emitted_names).visit(transformed)
@@ -1321,16 +1612,16 @@ class ModuleGraph:
                         # module binds to TypeVar: a parameter annotated with one makes the extern generic.
                         transformed._vernon_type_variables = module.type_variables()  # type: ignore[attr-defined]
                         transformed._vernon_instance_variables = module.instance_type_variables()  # type: ignore[attr-defined]
+                    bound_nodes = getattr(transformed, "_vernon_typevar_bound_nodes", None)
+                    if bound_nodes:
+                        resolved_bounds: dict[str, str] = {}
+                        for tv_local, (tv_owner, bound_expr) in bound_nodes.items():
+                            proto_mod, proto_cls = self._resolve_protocol(tv_owner, bound_expr)
+                            resolved_bounds[tv_local] = emitted_names[(proto_mod.path, proto_cls.name)]
+                        transformed._vernon_typevar_bounds = resolved_bounds  # type: ignore[attr-defined]
                 body.append(transformed)
 
-        # Analysis runs on hoisted methods so pruning and call-graph checks see calls hidden behind receiver syntax.
-        # The emitted source keeps methods inside their classes: the frontend hoists them again and needs the
-        # method tables to resolve calls on receivers whose type is known only after inference.
-        analysis = normalize_struct_methods(ast.Module(body=clone_tree(body), type_ignores=[]), str(root.path))
-        analysis_body = analysis.body
-        for statement in analysis_body:
-            if isinstance(statement, ast.FunctionDef):
-                function_sources.setdefault(statement.name, (root, statement))
+        protocols = self._parse_protocols(protocol_defs)
         handle_methods = {
             emitted_names[(module.path, name)]: {
                 method: emitted_names[(module.path, extern)]
@@ -1340,6 +1631,18 @@ class ModuleGraph:
             for name, definition in module.definitions.items()
             if (module.path, name) in self.reachable_symbols and _handle_method_externs(definition)
         }
+        if generic_templates:
+            body = self._monomorphize_generic_classes(body, generic_templates, emitted_names, protocols, handle_methods)
+        self._validate_bound_typevars(body, emitted_names, protocols, handle_methods)
+
+        # Analysis runs on hoisted methods so pruning and call-graph checks see calls hidden behind receiver syntax.
+        # The emitted source keeps methods inside their classes: the frontend hoists them again and needs the
+        # method tables to resolve calls on receivers whose type is known only after inference.
+        analysis = normalize_struct_methods(ast.Module(body=clone_tree(body), type_ignores=[]), str(root.path))
+        analysis_body = analysis.body
+        for statement in analysis_body:
+            if isinstance(statement, ast.FunctionDef):
+                function_sources.setdefault(statement.name, (root, statement))
         if self.entry is not None:
             reachable = self._reachable_functions(
                 analysis_body, self.entry, root, {**method_tables(analysis), **handle_methods}
@@ -1352,6 +1655,8 @@ class ModuleGraph:
             body = self._prune_emitted(body, reachable)
         self._validate_call_graph(analysis_body, function_sources, entry_names, host_function_names)
         combined = fix_missing_locations(ast.Module(body=body, type_ignores=[]))
+        if protocols:
+            combined._vernon_protocols = protocols  # type: ignore[attr-defined]
         dependency_records = tuple(
             (
                 module.path,
@@ -1393,6 +1698,20 @@ class ModuleGraph:
             prefix = "" if module is root else self._symbol_prefix(module)
             for symbol in module.const_tables:
                 emitted_names[(module.path, symbol)] = symbol if not prefix else f"{prefix}{symbol}"
+            for symbol, union_node in module.union_aliases.items():
+                emitted = symbol
+                emitted_names[(module.path, symbol)] = emitted
+                if (module.path, symbol) not in self.reachable_symbols:
+                    continue
+                owner = owners.setdefault(emitted, module.path)
+                if owner != module.path:
+                    self._error(
+                        module,
+                        union_node,
+                        f"conflicting declarations named '{emitted}' in {self._display_path(owner)} and "
+                        f"{self._display_path(module.path)}; Structs, handles, unions, and Host classes keep their "
+                        "declared names across modules",
+                    )
             for symbol, definition in module.definitions.items():
                 keeps_name = _is_struct_declaration(definition) or (
                     isinstance(definition, ast.ClassDef)
@@ -1467,6 +1786,23 @@ class ModuleGraph:
                 module.const_tables[node.target.id] = node
                 module.assignments[node.target.id] = node.value
                 continue
+            union_alias = _extract_union_alias(node)
+            if union_alias is not None and (
+                isinstance(node, ast.AnnAssign)
+                or not any(
+                    isinstance(op, ast.Name) and (op.id in module.assignments or op.id in module.const_tables)
+                    for op in (_split_union_operands(union_alias[1]) or ())
+                )
+            ):
+                alias_name, _ = union_alias
+                if (
+                    alias_name in module.definitions
+                    or alias_name in module.union_aliases
+                    or module.declares_specialization(alias_name)
+                ):
+                    self._error(module, node, f"duplicate DSL symbol '{alias_name}'")
+                module.union_aliases[alias_name] = node  # type: ignore[assignment]
+                continue
             if isinstance(node, ast.Assign):
                 self._collect_specialization(module, node)
                 if (
@@ -1482,7 +1818,11 @@ class ModuleGraph:
                 continue
             if not isinstance(node, (ast.FunctionDef, ast.ClassDef)):
                 continue
-            if node.name in module.definitions or module.declares_specialization(node.name):
+            if (
+                node.name in module.definitions
+                or node.name in module.union_aliases
+                or module.declares_specialization(node.name)
+            ):
                 self._error(module, node, f"duplicate DSL symbol '{node.name}'")
             if isinstance(node, ast.FunctionDef):
                 decorators = [_decorator_name(decorator) for decorator in node.decorator_list]
@@ -1535,10 +1875,141 @@ class ModuleGraph:
             module.library_binding = binding.value
         module.library = (name.value, version.value)
 
+    def _parse_const_default(self, module: _Module, expr: ast.expr, kind: str) -> bool | int | float | str:
+        if kind == "format":
+            dotted = _dotted_name(expr)
+            if dotted is None:
+                self._error(module, expr, "format const default must name a TextureFormat")
+            return dotted.split(".")[-1]
+        value: object = _NOT_STATIC
+        if isinstance(expr, ast.Constant):
+            value = expr.value
+        elif (
+            isinstance(expr, ast.UnaryOp)
+            and isinstance(expr.op, (ast.UAdd, ast.USub))
+            and isinstance(expr.operand, ast.Constant)
+            and type(expr.operand.value) in {int, float}
+        ):
+            value = -expr.operand.value if isinstance(expr.op, ast.USub) else +expr.operand.value
+        if kind == "bool":
+            if type(value) is not bool:
+                self._error(module, expr, "bool const default must be True or False")
+            return value
+        if kind == "i32":
+            if type(value) is not int or not -(1 << 31) <= value < (1 << 31):
+                self._error(module, expr, "i32 const default must be an i32 integer literal")
+            return value
+        if kind == "u32":
+            if type(value) is not int or not 0 <= value < (1 << 32):
+                self._error(module, expr, "u32 const default must be a u32 integer literal")
+            return value
+        if kind in {"f32", "f64"}:
+            if type(value) not in {int, float}:
+                self._error(module, expr, f"{kind} const default must be a numeric literal")
+            import math
+
+            import numpy as np
+
+            if not math.isfinite(float(value)):
+                self._error(module, expr, f"{kind} const default must be finite")
+            if kind == "f32":
+                with np.errstate(over="ignore"):
+                    canonical = float(np.float32(value))
+                if not math.isfinite(canonical):
+                    self._error(module, expr, "f32 const default is outside finite f32 range")
+                return 0.0 if canonical == 0.0 else canonical
+            canonical = float(value)
+            return 0.0 if canonical == 0.0 else canonical
+        self._error(module, expr, f"unsupported const default for {kind}")
+
     def _collect_specialization(self, module: _Module, node: ast.Assign) -> None:
         if not isinstance(node.value, ast.Call):
             return
         declaration = (_dotted_name(node.value.func) or "").split(".")[-1]
+        if declaration == "TypeVar":
+            if (
+                len(node.targets) != 1
+                or not isinstance(node.targets[0], ast.Name)
+                or not node.value.args
+                or not isinstance(node.value.args[0], ast.Constant)
+                or not isinstance(node.value.args[0].value, str)
+                or not node.value.args[0].value
+            ):
+                return
+            local_name = node.targets[0].id
+            tv_name = node.value.args[0].value
+            module.typevar_assignments[local_name] = node.value
+            bound_expr: ast.expr | None = None
+            for keyword in node.value.keywords:
+                if keyword.arg == "bound":
+                    bound_expr = keyword.value
+            # `TypeVar("S", bound=vd.HostClass)` is an extern instance variable, not a type specialization.
+            if bound_expr is not None and (_dotted_name(bound_expr) or "").split(".")[-1] == "HostClass":
+                return
+            if local_name in module.definitions or module.declares_specialization(local_name):
+                self._error(module, node, f"invalid or duplicate specialization declaration '{local_name}'")
+            spec_name = f"{self._canonical_module_id(module)}:{tv_name}"
+            module.specializations[local_name] = _SpecializationDecl(
+                spec_name,
+                "type",
+                bound=bound_expr,
+                is_typevar=True,
+            )
+            return
+        if declaration == "const":
+            if (
+                len(node.targets) != 1
+                or not isinstance(node.targets[0], ast.Name)
+                or not 2 <= len(node.value.args) <= 3
+                or not isinstance(node.value.args[0], ast.Constant)
+                or not isinstance(node.value.args[0].value, str)
+                or not node.value.args[0].value
+            ):
+                self._error(
+                    module,
+                    node,
+                    'const declaration must be NAME = const("NAME", TYPE [, default=...] [, key=...])',
+                )
+            local_name = node.targets[0].id
+            const_name = node.value.args[0].value
+            kind = (_dotted_name(node.value.args[1]) or "").split(".")[-1]
+            if kind == "type":
+                self._error(module, node, "type parameters use typing.TypeVar, not vd.const")
+            if kind not in _SPECIALIZATION_KINDS - {"type"}:
+                self._error(module, node, "const type must be bool, i32, u32, f32, f64, or vd.format")
+            default_expr: ast.expr | None = node.value.args[2] if len(node.value.args) == 3 else None
+            key_expr: ast.expr | None = None
+            for keyword in node.value.keywords:
+                if keyword.arg == "default":
+                    if default_expr is not None:
+                        self._error(module, keyword, "duplicate 'default' argument to vd.const")
+                    default_expr = keyword.value
+                elif keyword.arg == "key":
+                    if key_expr is not None:
+                        self._error(module, keyword, "duplicate 'key' argument to vd.const")
+                    key_expr = keyword.value
+                else:
+                    self._error(module, keyword, f"vd.const does not take keyword argument '{keyword.arg}'")
+            if key_expr is not None:
+                if not isinstance(key_expr, ast.Constant) or not isinstance(key_expr.value, str) or not key_expr.value:
+                    self._error(module, key_expr, "vd.const key must be a non-empty string literal")
+                spec_name = key_expr.value
+                explicit_key = True
+            else:
+                spec_name = f"{self._canonical_module_id(module)}:{const_name}"
+                explicit_key = False
+            has_default = default_expr is not None
+            default_val = self._parse_const_default(module, default_expr, kind) if default_expr is not None else None
+            if local_name in module.definitions or module.declares_specialization(local_name):
+                self._error(module, node, f"invalid or duplicate specialization declaration '{local_name}'")
+            module.specializations[local_name] = _SpecializationDecl(
+                spec_name,
+                kind,
+                has_default=has_default,
+                default=default_val,
+                explicit_key=explicit_key,
+            )
+            return
         if declaration not in {"feature", "specialization"}:
             return
         expected_arguments = 1 if declaration == "feature" else 2
@@ -1562,7 +2033,12 @@ class ModuleGraph:
         specialization_name = node.value.args[0].value
         if not specialization_name or local_name in module.definitions or module.declares_specialization(local_name):
             self._error(module, node, f"invalid or duplicate specialization declaration '{local_name}'")
-        module.specializations[local_name] = (specialization_name, kind)
+        module.specializations[local_name] = _SpecializationDecl(
+            specialization_name,
+            kind,
+            has_default=(kind == "bool"),
+            default=(False if kind == "bool" else None),
+        )
 
     def _index_imports(self, module: _Module) -> None:
         for node in module.tree.body:
@@ -1628,6 +2104,7 @@ class ModuleGraph:
         if (
             symbol not in target.definitions
             and symbol not in target.const_tables
+            and symbol not in target.union_aliases
             and not target.declares_specialization(symbol)
             and self._constant_value(target, symbol) is None
         ):
@@ -1657,7 +2134,9 @@ class ModuleGraph:
             definition = module.definitions.get(name)
             if definition is not None:
                 if not (isinstance(definition, ast.FunctionDef) and name in module.host_functions) and not (
-                    isinstance(definition, ast.ClassDef) and not _is_dsl_class(definition)
+                    isinstance(definition, ast.ClassDef)
+                    and not _is_dsl_class(definition)
+                    and not _is_protocol_class(definition)
                 ):
                     self._follow_references(module, definition)
                 # A method call names no extern, and its receiver's type is known only after inference.
@@ -1667,6 +2146,15 @@ class ModuleGraph:
             const_table = module.const_tables.get(name)
             if const_table is not None:
                 self._follow_references(module, const_table)
+                return
+            union_alias = module.union_aliases.get(name)
+            if union_alias is not None:
+                self._follow_references(module, union_alias)
+                return
+            spec_decl = module.specializations.get(name)
+            if spec_decl is not None:
+                if spec_decl.bound is not None:
+                    self._follow_references(module, spec_decl.bound)
                 return
             if module.declares_symbol(name):
                 # Folding during discovery loads the modules a constant's value comes from, so they are hashed.
@@ -1783,11 +2271,22 @@ class ModuleGraph:
                     return target, dotted.removeprefix(prefix)
         return None
 
+    def _resolve_specialization_decl(
+        self, module: _Module, node: ast.AST
+    ) -> tuple[_Module, _SpecializationDecl] | None:
+        """Returns `(declaring_module, decl)` of the specialization `node` names, if any."""
+
+        member = self._named_member(module, node)
+        if member is None:
+            return None
+        decl = member[0].specializations.get(member[1])
+        return (member[0], decl) if decl is not None else None
+
     def _resolve_specialization(self, module: _Module, node: ast.AST) -> tuple[str, str] | None:
         """Returns the (name, kind) of the specialization `node` names, if any."""
 
-        member = self._named_member(module, node)
-        return member[0].specializations.get(member[1]) if member is not None else None
+        resolved = self._resolve_specialization_decl(module, node)
+        return (resolved[1].name, resolved[1].kind) if resolved is not None else None
 
     def _resolve_constant(self, module: _Module, node: ast.AST) -> int | float | bool | str | None:
         """Returns the value of the module constant `node` names, if any."""
@@ -1825,21 +2324,42 @@ class ModuleGraph:
         value = self._resolve_constant(module, node)
         return _NOT_STATIC if value is None else value
 
-    def _scalar_value(self, module: _Module, node: ast.AST, name: str, kind: str) -> bool | int | float:
-        if kind == "format":
+    def _scalar_value(self, module: _Module, node: ast.AST, decl: _SpecializationDecl) -> bool | int | float:
+        if decl.kind == "format":
             self._error(
                 module,
                 node,
-                f"format specialization '{name}' selects a pipeline color target format and is not visible to "
+                f"format specialization '{decl.name}' selects a pipeline color target format and is not visible to "
                 "device code",
             )
-        if kind == "bool":
-            return self.specialization_values.get(name, False) is True
-        value = self.specialization_values.get(name)
-        if value is None:
-            self._error(module, node, f"missing specialization '{name}'")
-        assert isinstance(value, (int, float))
-        return value
+        if decl.name in self.specialization_values:
+            value = self.specialization_values[decl.name]
+            if decl.kind == "bool":
+                return value is True
+            assert isinstance(value, (int, float))
+            return value
+        if decl.has_default:
+            assert isinstance(decl.default, (bool, int, float))
+            return decl.default
+        self._error(module, node, f"missing specialization '{decl.name}'")
+
+    def _record_bound_typevar_check(
+        self,
+        use_module: _Module,
+        use_node: ast.AST,
+        decl_module: _Module,
+        decl: _SpecializationDecl,
+        bound: _TypeValue,
+    ) -> None:
+        self._bound_typevar_checks.append((use_module, use_node, decl_module, decl, bound))
+
+    def _resolve_protocol(self, module: _Module, node: ast.expr) -> tuple[_Module, ast.ClassDef]:
+        self._materialize_reference(module, node)
+        resolved = self._resolve_class(module, node)
+        if resolved is None or not _is_protocol_class(resolved[1]):
+            name = _dotted_name(node) or ast.unparse(node)
+            self._error(module, node, f"TypeVar bound '{name}' must be a Protocol class")
+        return resolved
 
     def _type_value(self, module: _Module, node: ast.AST, name: str) -> _TypeValue:
         identity = self.type_assignments.get(name)
@@ -1850,10 +2370,10 @@ class ModuleGraph:
     def _bound_type(self, module: _Module, node: ast.AST) -> _TypeValue | None:
         """The type value bound to the type specialization `node` names, if it names one."""
 
-        declaration = self._resolve_specialization(module, node)
-        if declaration is None or declaration[1] != "type":
+        resolved = self._resolve_specialization_decl(module, node)
+        if resolved is None or resolved[1].kind != "type":
             return None
-        return self._type_value(module, node, declaration[0])
+        return self._type_value(module, node, resolved[1].name)
 
     def _declared_type(
         self, module: _Module, node: ast.AST, identity: str, declared_in: Path | None = None
@@ -1864,7 +2384,7 @@ class ModuleGraph:
         program's project root, which only finds types of the same project.
         """
 
-        if identity in SCALAR_TYPES:
+        if identity in SCALAR_TYPES or identity == "str":
             return _TypeValue(identity)
         module_name, separator, class_name = identity.partition(":")
         if not separator:
@@ -1906,7 +2426,7 @@ class ModuleGraph:
         materializing imports on the way."""
 
         spelling = _dotted_name(node) or ""
-        if spelling.split(".")[-1] in SCALAR_TYPES:
+        if spelling.split(".")[-1] in SCALAR_TYPES or spelling.split(".")[-1] == "str":
             return spelling.split(".")[-1], None
         member = self._materialize_reference(module, node)
         resolved = self._resolve_class(module, node) if "." not in member else None
@@ -2197,6 +2717,199 @@ class ModuleGraph:
             return path.relative_to(package_root).as_posix()
         return path.as_posix()
 
+    def _parse_protocols(self, protocol_defs: Mapping[str, tuple[_Module, str, ast.ClassDef]]) -> dict[str, Any]:
+        from .frontend.protocol_check import parse_protocol
+
+        specs: dict[str, Any] = {}
+        for emitted_name, (module, original_name, node) in protocol_defs.items():
+            specs[emitted_name] = parse_protocol(
+                node,
+                lambda at, msg, mod=module: CompileError(msg, node_location(at, str(mod.path))),
+                display_name=original_name,
+            )
+        return specs
+
+    @staticmethod
+    def _mangle_type_arg(node: ast.expr) -> str:
+        if isinstance(node, ast.Constant):
+            return re.sub(r"[^A-Za-z0-9_]", "_", str(node.value))
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            left = ModuleGraph._mangle_type_arg(node.left)
+            right = ModuleGraph._mangle_type_arg(node.right)
+            if right == "None":
+                return f"Optional_{left}"
+            if left == "None":
+                return f"Optional_{right}"
+            return f"{left}_or_{right}"
+        if isinstance(node, ast.Subscript):
+            head = (_dotted_name(node.value) or "T").split(".")[-1]
+            items = list(node.slice.elts) if isinstance(node.slice, ast.Tuple) else [node.slice]
+            return "_".join([head, *(ModuleGraph._mangle_type_arg(item) for item in items)])
+        if isinstance(node, ast.Tuple):
+            return "_".join(ModuleGraph._mangle_type_arg(elt) for elt in node.elts)
+        dotted = _dotted_name(node)
+        if dotted is not None:
+            tail = dotted.split(".")[-1]
+            return SCALAR_ALIASES.get(tail, tail)
+        return re.sub(r"[^A-Za-z0-9_]", "_", ast.unparse(node))
+
+    @staticmethod
+    def _type_arg_identity(node: ast.expr) -> str:
+        dotted = _dotted_name(node)
+        if dotted is not None:
+            tail = dotted.split(".")[-1]
+            return SCALAR_ALIASES.get(tail, tail)
+        return ast.unparse(node)
+
+    @staticmethod
+    def _strip_generic_bases(bases: list[ast.expr]) -> list[ast.expr]:
+        return [
+            base
+            for base in bases
+            if not (
+                (isinstance(base, ast.Subscript) and (_dotted_name(base.value) or "").split(".")[-1] == "Generic")
+                or (_dotted_name(base) or "").split(".")[-1] == "Generic"
+            )
+        ]
+
+    def _monomorphize_generic_classes(
+        self,
+        body: list[ast.stmt],
+        templates: Mapping[str, tuple[_Module, ast.ClassDef, tuple[str, ...]]],
+        emitted_names: dict[tuple[Path, str], str],
+        protocols: Mapping[str, Any],
+        handle_methods: Mapping[str, Mapping[str, str]],
+    ) -> list[ast.stmt]:
+        from .frontend.protocol_check import check_protocol_ast
+
+        class_defs: dict[str, ast.ClassDef] = {stmt.name: stmt for stmt in body if isinstance(stmt, ast.ClassDef)}
+        func_defs: dict[str, ast.FunctionDef] = {stmt.name: stmt for stmt in body if isinstance(stmt, ast.FunctionDef)}
+        instantiated: dict[str, ast.ClassDef] = {}
+        queue: list[ast.AST] = list(body)
+
+        def check_param_bound(tmpl_mod: _Module, param_name: str, arg_node: ast.expr, at: ast.AST) -> None:
+            resolved_tv = self._resolve_specialization_decl(tmpl_mod, ast.Name(id=param_name, ctx=ast.Load()))
+            if resolved_tv is None or resolved_tv[1].bound is None:
+                return
+            tv_owner, decl = resolved_tv
+            assert decl.bound is not None
+            proto_mod, proto_cls = self._resolve_protocol(tv_owner, decl.bound)
+            proto_emitted = emitted_names[(proto_mod.path, proto_cls.name)]
+            proto_spec = protocols[proto_emitted]
+            arg_id = self._type_arg_identity(arg_node)
+            concrete_cls = class_defs.get(arg_id) or instantiated.get(arg_id)
+            h_methods = (
+                {m: func_defs[ext] for m, ext in handle_methods[arg_id].items() if ext in func_defs}
+                if arg_id in handle_methods
+                else None
+            )
+            check_protocol_ast(
+                proto_spec,
+                arg_id,
+                concrete_cls,
+                at=at,
+                error=lambda err_node, msg: CompileError(msg, node_location(err_node, str(self.input_path))),
+                handle_methods=h_methods,
+            )
+
+        def instantiate(tmpl_name: str, args: list[ast.expr], at: ast.AST) -> str:
+            tmpl_mod, tmpl_def, param_names = templates[tmpl_name]
+            if len(args) != len(param_names):
+                self._error(
+                    tmpl_mod,
+                    at,
+                    f"generic class '{tmpl_name}' expects {len(param_names)} type argument(s), got {len(args)}",
+                )
+            mangled = f"{tmpl_name}__{'_'.join(self._mangle_type_arg(arg) for arg in args)}"
+            if mangled in instantiated:
+                return mangled
+            local_bindings: dict[str, tuple[str, ast.expr]] = {}
+            for param_name, arg_node in zip(param_names, args, strict=True):
+                check_param_bound(tmpl_mod, param_name, arg_node, at)
+                replacement = clone_tree(arg_node)
+                replacement._vernon_emitted = True  # type: ignore[attr-defined]
+                local_bindings[param_name] = (self._type_arg_identity(arg_node), replacement)
+            clone = clone_tree(tmpl_def)
+            clone.bases = self._strip_generic_bases(clone.bases)
+            clone = _Specializer(self, tmpl_mod, emitted_names, local_type_bindings=local_bindings).visit(clone)
+            assert isinstance(clone, ast.ClassDef)
+            clone = _ReferenceRewriter(tmpl_mod, emitted_names).visit(clone)
+            assert isinstance(clone, ast.ClassDef)
+            clone.name = mangled
+            instantiated[mangled] = clone
+            class_defs[mangled] = clone
+            queue.append(clone)
+            return mangled
+
+        class _SubscriptRewriter(ast.NodeTransformer):
+            def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
+                node.slice = self.visit(node.slice)
+                if isinstance(node.value, ast.Name) and node.value.id in templates:
+                    raw_args = list(node.slice.elts) if isinstance(node.slice, ast.Tuple) else [node.slice]
+                    mangled = instantiate(node.value.id, raw_args, node)
+                    return copy_location(ast.Name(id=mangled, ctx=node.ctx), node)
+                node.value = self.visit(node.value)
+                return node
+
+        rewriter = _SubscriptRewriter()
+        cursor = 0
+        while cursor < len(queue):
+            rewriter.visit(queue[cursor])
+            cursor += 1
+
+        if not instantiated:
+            return body
+        # Place instantiated classes alongside other class definitions before functions.
+        classes = [stmt for stmt in body if isinstance(stmt, ast.ClassDef)]
+        consts = [stmt for stmt in body if isinstance(stmt, ast.AnnAssign)]
+        rest = [stmt for stmt in body if not isinstance(stmt, (ast.ClassDef, ast.AnnAssign))]
+        return [*consts, *classes, *instantiated.values(), *rest]
+
+    def _validate_bound_typevars(
+        self,
+        body: list[ast.stmt],
+        emitted_names: dict[tuple[Path, str], str],
+        protocols: Mapping[str, Any],
+        handle_methods: Mapping[str, Mapping[str, str]],
+    ) -> None:
+        if not self._bound_typevar_checks:
+            return
+        from .frontend.protocol_check import check_protocol_ast
+
+        class_defs = {stmt.name: stmt for stmt in body if isinstance(stmt, ast.ClassDef)}
+        func_defs = {stmt.name: stmt for stmt in body if isinstance(stmt, ast.FunctionDef)}
+        checked: set[tuple[str, str]] = set()
+        for use_module, use_node, decl_module, decl, bound in self._bound_typevar_checks:
+            assert decl.bound is not None
+            proto_mod, proto_cls = self._resolve_protocol(decl_module, decl.bound)
+            proto_emitted = emitted_names[(proto_mod.path, proto_cls.name)]
+            key = (bound.identity, proto_emitted)
+            if key in checked:
+                continue
+            checked.add(key)
+            proto_spec = protocols[proto_emitted]
+            if bound.declaration is None:
+                concrete_name = bound.identity
+                concrete_cls = None
+                h_methods = None
+            else:
+                emitted_cls_name = emitted_names[(bound.declaration[0].path, bound.declaration[1].name)]
+                concrete_name = bound.declaration[1].name
+                concrete_cls = class_defs.get(emitted_cls_name)
+                h_methods = (
+                    {m: func_defs[ext] for m, ext in handle_methods[emitted_cls_name].items() if ext in func_defs}
+                    if emitted_cls_name in handle_methods
+                    else None
+                )
+            check_protocol_ast(
+                proto_spec,
+                concrete_name,
+                concrete_cls,
+                at=use_node,
+                error=lambda err_node, msg, mod=use_module: CompileError(msg, node_location(err_node, str(mod.path))),
+                handle_methods=h_methods,
+            )
+
     def _module_name(self, path: Path) -> str:
         """A module of a regular package is named by its import name, wherever it is installed."""
 
@@ -2228,6 +2941,155 @@ def load_project(
 ) -> LoadedProject:
     graph, _ = _load_project_graph(input_path, specializations, entry)
     return graph.load()
+
+
+def specialize_module_ast(
+    input_path: str | Path,
+    specializations: tuple[SpecializationAssignment, ...] = (),
+) -> tuple[ast.Module | None, dict[str, Any]]:
+    """Specializes `input_path`'s Python AST for Host Python mode parity (§4.5).
+
+    Returns `(None, {})` when the module has no active specializations, `vd.const`/`vd.When`/`vd.static`, or
+    `Generic[...]` classes to transform, letting Python mode execute the unmodified AST.
+    Otherwise runs the same `_Specializer` pass (static `if` pruning, `When` field/parameter removal, `vd.static`
+    unrolling, `vd.const`/`TypeVar` substitution) and monomorphizes `Generic[...]` classes into concrete classes.
+    """
+
+    graph = ModuleGraph(input_path, specializations, None)
+    root = graph.discover()
+    has_work = bool(specializations) or any(m.specializations for m in graph.modules.values())
+    if not has_work:
+        for node in ast.walk(root.tree):
+            if isinstance(node, ast.ClassDef) and _generic_class_params(node):
+                has_work = True
+                break
+            if isinstance(node, ast.Subscript) and (_dotted_name(node.value) or "").split(".")[-1] == "When":
+                has_work = True
+                break
+            if isinstance(node, ast.Call) and call_name(node.func) == "static":
+                has_work = True
+                break
+    if not has_work:
+        return None, {}
+
+    # Build emitted names mapping for Python mode: local classes keep their name; bound external type values are
+    # injected into the module's globals under `_vh_spec_type_N` so annotations and calls resolve to the exact class.
+    extra_globals: dict[str, Any] = {}
+    emitted_names: dict[tuple[Path, str], str] = {}
+    for module in graph.order:
+        for sym in module.definitions:
+            emitted_names[(module.path, sym)] = sym
+        for sym in module.const_tables:
+            emitted_names[(module.path, sym)] = sym
+        for sym in module.union_aliases:
+            emitted_names[(module.path, sym)] = sym
+    for idx, assignment in enumerate(specializations):
+        if assignment.type != "type":
+            continue
+        bound = graph._declared_type(root, root.tree, str(assignment.value), graph.type_sources.get(assignment.name))
+        if assignment.type_value is not None:
+            alias = f"_vh_spec_type_{idx}"
+            extra_globals[alias] = assignment.type_value
+            if bound.declaration is not None:
+                emitted_names[(bound.declaration[0].path, bound.declaration[1].name)] = alias
+            else:
+                # For scalar type specializations (e.g. vd.i32), bind scalar name in extra_globals if needed.
+                extra_globals.setdefault(bound.identity, assignment.type_value)
+
+    tree = clone_tree(root.tree)
+    specializer = _Specializer(graph, root, emitted_names)
+    templates: dict[str, tuple[ast.ClassDef, tuple[str, ...]]] = {}
+    new_body: list[ast.stmt] = []
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ClassDef) and _is_dsl_class(stmt) and _generic_class_params(stmt):
+            templates[stmt.name] = (stmt, _generic_class_params(stmt))
+            continue
+        if isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+            if isinstance(stmt, ast.ClassDef) and not _is_dsl_class(stmt):
+                new_body.append(stmt)
+                continue
+            transformed = specializer.visit(stmt)
+            if isinstance(transformed, list):
+                new_body.extend(transformed)
+            elif transformed is not None:
+                assert isinstance(transformed, ast.stmt)
+                new_body.append(transformed)
+        elif isinstance(stmt, ast.AnnAssign) or _extract_union_alias(stmt) is not None:
+            transformed = specializer.visit(stmt)
+            if isinstance(transformed, ast.stmt):
+                new_body.append(transformed)
+        else:
+            new_body.append(stmt)
+
+    if templates:
+        instantiated: dict[str, ast.ClassDef] = {}
+        by_template: dict[str, list[tuple[tuple[str, ...], str]]] = {name: [] for name in templates}
+        queue: list[ast.AST] = list(new_body)
+
+        def instantiate_py(tmpl_name: str, args: list[ast.expr]) -> str:
+            tmpl_def, param_names = templates[tmpl_name]
+            mangled = f"{tmpl_name}__{'_'.join(ModuleGraph._mangle_type_arg(a) for a in args)}"
+            if mangled in instantiated:
+                return mangled
+            local_bindings = {
+                p: (ModuleGraph._type_arg_identity(a), clone_tree(a)) for p, a in zip(param_names, args, strict=True)
+            }
+            clone = clone_tree(tmpl_def)
+            clone.bases = ModuleGraph._strip_generic_bases(clone.bases)
+            clone = _Specializer(graph, root, emitted_names, local_type_bindings=local_bindings).visit(clone)
+            assert isinstance(clone, ast.ClassDef)
+            clone.name = mangled
+            instantiated[mangled] = clone
+            by_template[tmpl_name].append((tuple(ModuleGraph._mangle_type_arg(a) for a in args), mangled))
+            queue.append(clone)
+            return mangled
+
+        class _PyGenericRewriter(ast.NodeTransformer):
+            def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
+                node.slice = self.visit(node.slice)
+                if isinstance(node.value, ast.Name) and node.value.id in templates:
+                    raw_args = list(node.slice.elts) if isinstance(node.slice, ast.Tuple) else [node.slice]
+                    mangled = instantiate_py(node.value.id, raw_args)
+                    return copy_location(ast.Name(id=mangled, ctx=node.ctx), node)
+                node.value = self.visit(node.value)
+                return node
+
+        py_rewriter = _PyGenericRewriter()
+        cursor = 0
+        while cursor < len(queue):
+            py_rewriter.visit(queue[cursor])
+            cursor += 1
+
+        # Insert concrete monomorphized classes right before functions (after existing class declarations).
+        insert_at = len(new_body)
+        for index, stmt in enumerate(new_body):
+            if isinstance(stmt, ast.FunctionDef):
+                insert_at = index
+                break
+        dispatchers: list[ast.stmt] = []
+        for tmpl_name, entries in by_template.items():
+            # Keep a lightweight Python dispatcher `Tmpl[vd.i32] -> Tmpl__i32` for external callers in Python mode.
+            mapping_keys = [ast.Tuple(elts=[ast.Constant(k) for k in key], ctx=ast.Load()) for key, _ in entries]
+            mapping_vals = [ast.Name(id=mangled, ctx=ast.Load()) for _, mangled in entries]
+            dispatch_src = (
+                f"class {tmpl_name}:\n"
+                "    _vernon_instances = {}\n"
+                "    @classmethod\n"
+                "    def __class_getitem__(cls, item):\n"
+                "        items = item if isinstance(item, tuple) else (item,)\n"
+                "        key = tuple(getattr(x, 'name', getattr(x, '__name__', str(x))) for x in items)\n"
+                "        key = tuple({'int': 'i32', 'float': 'f32'}.get(k, k) for k in key)\n"
+                "        return cls._vernon_instances[key]\n"
+            )
+            dispatch_cls = ast.parse(dispatch_src).body[0]
+            assert isinstance(dispatch_cls, ast.ClassDef)
+            assert isinstance(dispatch_cls.body[0], ast.Assign)
+            dispatch_cls.body[0].value = ast.Dict(keys=mapping_keys, values=mapping_vals)
+            dispatchers.append(dispatch_cls)
+        new_body[insert_at:insert_at] = [*instantiated.values(), *dispatchers]
+
+    tree.body = new_body
+    return fix_missing_locations(tree), extra_globals
 
 
 def project_declared_specializations(

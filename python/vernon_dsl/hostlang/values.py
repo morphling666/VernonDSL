@@ -85,12 +85,51 @@ def key_of(value_type: ConcreteType) -> ConcreteType:
     return key
 
 
+def _matches_concrete(value: Any, value_type: ConcreteType) -> bool:
+    if value_type.kind == "str":
+        return isinstance(value, str)
+    if value_type.kind in {"struct", "enum", "handle"}:
+        return type(value).__name__ == value_type.name
+    if value_type.kind == "scalar":
+        if value_type.name == "bool":
+            return isinstance(value, (bool, np.bool_))
+        if value_type.name == "i32":
+            return type(value) is int or isinstance(value, np.int32)
+        if value_type.name == "u32":
+            return isinstance(value, np.uint32)
+        if value_type.name == "i64":
+            return isinstance(value, np.int64)
+        if value_type.name == "u64":
+            return isinstance(value, np.uint64)
+        if value_type.name == "f32":
+            return type(value) is float or isinstance(value, np.float32)
+        if value_type.name == "f64":
+            return isinstance(value, np.float64)
+    if value_type.kind == "tensor" and isinstance(value, np.ndarray):
+        element = element_of(value_type)
+        shape = tuple(int(extent) for extent in value_type.arguments[1:])  # type: ignore[arg-type]
+        return value.shape == shape and str(value.dtype) == {
+            "bool": "bool",
+            "i32": "int32",
+            "u32": "uint32",
+            "i64": "int64",
+            "u64": "uint64",
+            "f32": "float32",
+            "f64": "float64",
+        }.get(element.name, "")
+    return False
+
+
 def from_python(value: Any, value_type: ConcreteType, fields: StructFields) -> Any:
     """Checks and flattens a Python argument: scalars stay scalars, Tensors become flat tuples, and Structs and
     Tuples become member tuples. Structs may be given as mappings, sequences, or objects with the field names. An
     enum is its int32_t value: an IntEnum member is an int, and values are not checked against the members, as in
     C."""
 
+    if value_type.kind == "str":
+        if not isinstance(value, str):
+            raise TypeError(f"str expects str, got {type(value).__name__}")
+        return value
     if value_type.kind == "optional":
         if value is None:
             return None
@@ -140,6 +179,20 @@ def from_python(value: Any, value_type: ConcreteType, fields: StructFields) -> A
         return tuple(
             from_python(item, member, fields) for item, member in zip(items, members(value_type, fields), strict=True)
         )
+    if value_type.kind == "variant":
+        arms = fields.variant_arms(value_type.name)
+        if isinstance(value, Mapping) and len(value) == 1:
+            (arm_name, payload_val) = next(iter(value.items()))
+            for idx, (aname, mtype) in enumerate(arms):
+                if aname == arm_name:
+                    return (idx, from_python(payload_val, mtype, fields))
+            raise ValueError(f"union '{value_type.name}' has no member '{arm_name}'")
+        for idx, (_aname, mtype) in enumerate(arms):
+            if _matches_concrete(value, mtype):
+                return (idx, from_python(value, mtype, fields))
+        raise TypeError(
+            f"{value_type.spelling} expects a member of union '{value_type.name}', got {type(value).__name__}"
+        )
     if value_type.kind == "tuple":
         return tuple(
             from_python(item, member, fields) for item, member in zip(value, members(value_type, fields), strict=True)
@@ -167,6 +220,11 @@ def to_python(value: Any, value_type: ConcreteType, fields: StructFields) -> Any
             name: to_python(item, member, fields)
             for (name, member), item in zip(fields(value_type.name), value, strict=True)
         }
+    if value_type.kind == "variant":
+        tag, payload = value
+        arms = fields.variant_arms(value_type.name)
+        arm_name, mtype = arms[tag]
+        return {arm_name: payload if mtype.kind == "str" else to_python(payload, mtype, fields)}
     if value_type.kind == "tuple":
         return tuple(
             to_python(item, member, fields) for item, member in zip(value, members(value_type, fields), strict=True)

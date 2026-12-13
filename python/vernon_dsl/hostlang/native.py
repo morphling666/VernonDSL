@@ -29,9 +29,10 @@ import numpy as np
 
 from .._markers import dsl_kind, is_struct_class
 from ..frontend.model import ConcreteType
+from ..host_values import _matches_union_member, flatten_runtime_union
 from ..types import Matrix, Tensor, TypeExpr, Vector, _Scalar
 from .externs import ExternRegistry, HostSpan, HostStr
-from .layout import layout, storage_rank
+from .layout import layout, storage_rank, variant_layout
 from .model import ExternAbi, HostProgram, HostStatus
 from .reflect import BuiltTable, VhType, describe
 from .values import HostError, HostExecutionError, element_of, key_of
@@ -447,11 +448,18 @@ class HostDict:
         if isinstance(self._codec.item, _OwnedStrCodec):
             self._codec.item.write_str_at(entry + self._codec.layout.value_offset, value, _allocator(self._owner))
             return
+        if _is_owned_value_codec(self._codec.item):
+            self._codec.item.write_owned_at(entry + self._codec.layout.value_offset, value, _allocator(self._owner))
+            return
         self._codec.item.write_at(entry + self._codec.layout.value_offset, value)
 
     def __delitem__(self, key: Any) -> None:
         instances = _instance_codec(self._codec.item)
-        if instances is not None or isinstance(self._codec.item, _OwnedStrCodec):
+        if (
+            instances is not None
+            or isinstance(self._codec.item, _OwnedStrCodec)
+            or _is_owned_value_codec(self._codec.item)
+        ):
             index = self._find(key)
             if index < 0:
                 raise _missing(key)
@@ -562,8 +570,8 @@ class HostList:
         if isinstance(self._codec, _OwnedStrCodec):
             self._codec.write_str_at(self._address(int(index)), item, _allocator(self._owner))
             return
-        if isinstance(self._codec, _OptionalCodec) and self._codec.owns:
-            self._codec.write_opt_at(self._address(int(index)), item, _allocator(self._owner))
+        if _is_owned_value_codec(self._codec):
+            self._codec.write_owned_at(self._address(int(index)), item, _allocator(self._owner))
             return
         self._write(self._address(int(index)), item)
 
@@ -604,9 +612,9 @@ class HostList:
         elif isinstance(codec, _OwnedStrCodec):
             ctypes.memset(address, 0, ctypes.sizeof(VhListRecord))
             codec.write_str_at(address, value, _allocator(self._owner))
-        elif isinstance(codec, _OptionalCodec) and codec.owns:
+        elif _is_owned_value_codec(codec):
             ctypes.memset(address, 0, ctypes.sizeof(codec.ctype))
-            codec.write_opt_at(address, value, _allocator(self._owner))
+            codec.write_owned_at(address, value, _allocator(self._owner))
         else:
             self._write(address, value)
         self._record.size = size + 1
@@ -625,7 +633,7 @@ class HostList:
         instances = _instance_codec(self._codec)
         if instances is not None:
             value = instances.take(address)
-        elif isinstance(self._codec, _OwnedStrCodec) or (isinstance(self._codec, _OptionalCodec) and self._codec.owns):
+        elif isinstance(self._codec, _OwnedStrCodec) or _is_owned_value_codec(self._codec):
             value = self._read(address)
             self._codec.release(address, _allocator(self._owner))
         else:
@@ -640,7 +648,7 @@ class HostList:
         if instances is not None:
             stride = ctypes.sizeof(instances.ctype)
             instances.release_elements(self._record.data, self._record.size, stride, _allocator(self._owner))
-        elif isinstance(self._codec, _OwnedStrCodec) or (isinstance(self._codec, _OptionalCodec) and self._codec.owns):
+        elif isinstance(self._codec, _OwnedStrCodec) or _is_owned_value_codec(self._codec):
             stride = ctypes.sizeof(self._codec.ctype)
             allocator = _allocator(self._owner)
             for index in range(self._record.size):
@@ -700,9 +708,7 @@ class _ListCodec(Codec):
         if instances is not None:
             record = VhListRecord.from_address(address)
             instances.release_elements(record.data, record.size, ctypes.sizeof(instances.ctype), allocator)
-        elif isinstance(self.element, _OwnedStrCodec) or (
-            isinstance(self.element, _OptionalCodec) and self.element.owns
-        ):
+        elif isinstance(self.element, _OwnedStrCodec) or _is_owned_value_codec(self.element):
             record = VhListRecord.from_address(address)
             stride = ctypes.sizeof(self.element.ctype)
             for index in range(record.size):
@@ -721,7 +727,7 @@ class _ListCodec(Codec):
         instances = _instance_codec(self.element)
         owned_element = (
             isinstance(self.element, _OwnedStrCodec)
-            or (isinstance(self.element, _OptionalCodec) and self.element.owns)
+            or _is_owned_value_codec(self.element)
             or (instances is not None and instances.layout.owned)
         )
         if not owned_element:
@@ -794,7 +800,11 @@ class _DictCodec(Codec):
 
     def release_values(self, address: int, allocator: int | None) -> None:
         instances = _instance_codec(self.item)
-        owned = isinstance(self.item, _OwnedStrCodec) or (instances is not None and instances.layout.owned)
+        owned = (
+            isinstance(self.item, _OwnedStrCodec)
+            or _is_owned_value_codec(self.item)
+            or (instances is not None and instances.layout.owned)
+        )
         if not owned:
             return
         record = VhDictRecord.from_address(address)
@@ -860,7 +870,11 @@ class _DictCodec(Codec):
         entry_layout = self.layout
         copied, record = VhDictRecord.from_address(source), VhDictRecord.from_address(target)
         instances = _instance_codec(self.item)
-        owned = isinstance(self.item, _OwnedStrCodec) or (instances is not None and instances.layout.owned)
+        owned = (
+            isinstance(self.item, _OwnedStrCodec)
+            or _is_owned_value_codec(self.item)
+            or (instances is not None and instances.layout.owned)
+        )
         size = ctypes.sizeof(self.item.ctype)
         for index in range(copied.used):
             entry = copied.entries + index * entry_layout.entry_size
@@ -1091,12 +1105,144 @@ class _HandleOptionalCodec(Codec):
         return 0 if item is None else self.inner.write(self.inner.value(item))
 
 
+def _is_owned_value_codec(codec: Codec) -> bool:
+    return isinstance(codec, (_OptionalCodec, _VariantCodec)) and codec.owns
+
+
+class _VariantCodec(Codec):
+    """A named tagged union (`A | B`): `{ int32_t tag; union { ... } payload; }`."""
+
+    def __init__(self, member_annotations: tuple[Any, ...]):
+        self.member_annotations = member_annotations
+        self.arms: list[tuple[Any, Codec, bool]] = []
+        union_fields: list[tuple[str, Any]] = []
+        owns = False
+        for tag, member_ann in enumerate(member_annotations):
+            mbase = _base(member_ann)
+            mc: Codec = _OwnedStrCodec() if mbase is str else codec_of(mbase)
+            is_empty = isinstance(mc, _StructCodec) and not mc.fields
+            if not is_empty:
+                union_fields.append((f"arm_{tag}", mc.ctype))
+            if isinstance(mc, (_OwnedStrCodec, _PlaceCodec)) or _is_owned_value_codec(mc):
+                owns = True
+            self.arms.append((mbase, mc, is_empty))
+        self.owns = owns
+        if not union_fields:
+            self.ctype = _structure("VhUnion", [("tag", ctypes.c_int32)])
+            self.payload_offset = 0
+        else:
+            payload_union = type("VhUnionPayload", (ctypes.Union,), {"_fields_": union_fields})
+            self.ctype = _structure(
+                "VhUnion",
+                [("tag", ctypes.c_int32), ("payload", payload_union)],
+            )
+            self.payload_offset = self.ctype.payload.offset
+
+    def _match_arm(self, item: Any) -> tuple[int, Codec, bool]:
+        for tag, (member_ann, mc, is_empty) in enumerate(self.arms):
+            if _matches_union_member(member_ann, item):
+                return tag, mc, is_empty
+        for tag, (_, mc, is_empty) in enumerate(self.arms):
+            if isinstance(mc, _PlaceCodec):
+                continue
+            try:
+                mc.value(item)
+                return tag, mc, is_empty
+            except (TypeError, ValueError, OverflowError):
+                continue
+        raise TypeError(f"value of type {type(item).__name__} does not match any union member")
+
+    def value(self, item: Any) -> Any:
+        tag, mc, _ = self._match_arm(item)
+        return item if isinstance(mc, _PlaceCodec) else mc.value(item)
+
+    def read(self, raw: Any) -> Any:
+        return self.read_at(ctypes.addressof(raw))
+
+    def read_at(self, address: int) -> Any:
+        tag = int(ctypes.c_int32.from_address(address).value)
+        if not (0 <= tag < len(self.arms)):
+            raise ValueError(f"invalid union tag {tag}")
+        _, mc, is_empty = self.arms[tag]
+        if is_empty:
+            assert isinstance(mc, _StructCodec)
+            return mc.cls()
+        paddr = address + self.payload_offset
+        if isinstance(mc, (_PlaceCodec, _OwnedStrCodec)) or _is_owned_value_codec(mc):
+            return mc.read_at(paddr)
+        return mc.read(mc.ctype.from_address(paddr))
+
+    def write(self, item: Any) -> Any:
+        tag, mc, is_empty = self._match_arm(item)
+        raw = self.ctype()
+        raw.tag = tag
+        if not is_empty:
+            written = mc.write(mc.value(item))
+            setattr(raw.payload, f"arm_{tag}", written)
+        return raw
+
+    def write_owned_at(self, address: int, item: Any, allocator: int | None) -> None:
+        if not self.owns:
+            raw = self.write(item)
+            ctypes.memmove(address, ctypes.addressof(raw), ctypes.sizeof(self.ctype))
+            return
+        tag, mc, is_empty = self._match_arm(item)
+        if isinstance(mc, _PlaceCodec):
+            mc.require_owner(item)
+        self.release(address, allocator)
+        ctypes.c_int32.from_address(address).value = tag
+        if is_empty:
+            return
+        paddr = address + self.payload_offset
+        if isinstance(mc, _PlaceCodec):
+            mc.move_in(paddr, item)
+        elif isinstance(mc, _OwnedStrCodec):
+            mc.write_str_at(paddr, item, allocator)
+        elif _is_owned_value_codec(mc):
+            mc.write_owned_at(paddr, item, allocator)
+        else:
+            written = mc.write(mc.value(item))
+            held = mc.ctype(written) if mc.simple else written
+            ctypes.memmove(paddr, ctypes.addressof(held), ctypes.sizeof(mc.ctype))
+
+    def get(self, state: Any, name: str, owner: Any) -> Any:
+        return self.read_at(ctypes.addressof(getattr(state, name)))
+
+    def set(self, state: Any, name: str, item: Any, owner: Any = None) -> None:
+        if self.owns:
+            self.write_owned_at(ctypes.addressof(getattr(state, name)), item, _allocator(type(owner)))
+        else:
+            setattr(state, name, self.write(item))
+
+    def release(self, address: int, allocator: int | None) -> None:
+        if self.owns:
+            tag = int(ctypes.c_int32.from_address(address).value)
+            if 0 <= tag < len(self.arms):
+                _, mc, is_empty = self.arms[tag]
+                if not is_empty and (isinstance(mc, (_OwnedStrCodec, _PlaceCodec)) or _is_owned_value_codec(mc)):
+                    mc.release(address + self.payload_offset, allocator)
+        ctypes.memset(address, 0, ctypes.sizeof(self.ctype))
+
+    def copy_at(self, target: int, source: int, allocator: int | None) -> None:
+        ctypes.memmove(target, source, ctypes.sizeof(self.ctype))
+        if not self.owns:
+            return
+        tag = int(ctypes.c_int32.from_address(source).value)
+        if 0 <= tag < len(self.arms):
+            _, mc, is_empty = self.arms[tag]
+            if not is_empty and (isinstance(mc, (_OwnedStrCodec, _PlaceCodec)) or _is_owned_value_codec(mc)):
+                p_target = target + self.payload_offset
+                p_source = source + self.payload_offset
+                ctypes.memset(p_target, 0, ctypes.sizeof(mc.ctype))
+                mc.copy_at(p_target, p_source, allocator)  # type: ignore[attr-defined]
+
+
 class _OptionalCodec(Codec):
-    """`Optional[T]` for value types and `str`: `{ uint8_t has_value; T value; }`."""
+    """`Optional[T]` for value types, `str`, and unions: `{ uint8_t has_value; T value; }`."""
 
     def __init__(self, inner: Codec):
         self.inner = inner
-        self.owns = isinstance(inner, _OwnedStrCodec)
+        self.owns = isinstance(inner, _OwnedStrCodec) or _is_owned_value_codec(inner)
         self.ctype = _structure(
             f"VhOpt_{inner.ctype.__name__}",
             [("has_value", ctypes.c_uint8), ("value", inner.ctype)],
@@ -1107,19 +1253,21 @@ class _OptionalCodec(Codec):
         return None if item is None else self.inner.value(item)
 
     def read(self, raw: Any) -> Any:
-        if raw.has_value == 0:
-            return None
-        return self.inner.read(raw.value)
+        return self.read_at(ctypes.addressof(raw))
 
     def read_at(self, address: int) -> Any:
-        return self.read(self.ctype.from_address(address))
+        if ctypes.c_uint8.from_address(address).value == 0:
+            return None
+        if isinstance(self.inner, (_OwnedStrCodec, _PlaceCodec)) or _is_owned_value_codec(self.inner):
+            return self.inner.read_at(address + self.value_offset)
+        return self.inner.read(self.inner.ctype.from_address(address + self.value_offset))
 
     def write(self, item: Any) -> Any:
         if item is None:
             return self.ctype()
         return self.ctype(1, self.inner.write(self.inner.value(item)))
 
-    def write_opt_at(self, address: int, item: Any, allocator: int | None) -> None:
+    def write_owned_at(self, address: int, item: Any, allocator: int | None) -> None:
         if not self.owns:
             raw = self.write(item)
             ctypes.memmove(address, ctypes.addressof(raw), ctypes.sizeof(self.ctype))
@@ -1127,22 +1275,28 @@ class _OptionalCodec(Codec):
         if item is None:
             self.release(address, allocator)
             return
-        assert isinstance(self.inner, _OwnedStrCodec)
-        self.inner.write_str_at(address + self.value_offset, item, allocator)
+        if isinstance(self.inner, _OwnedStrCodec):
+            self.inner.write_str_at(address + self.value_offset, item, allocator)
+        else:
+            assert isinstance(self.inner, _VariantCodec)
+            self.inner.write_owned_at(address + self.value_offset, item, allocator)
         ctypes.c_uint8.from_address(address).value = 1
 
+    write_opt_at = write_owned_at
+
     def get(self, state: Any, name: str, owner: Any) -> Any:
-        return self.read(getattr(state, name))
+        return self.read_at(ctypes.addressof(getattr(state, name)))
 
     def set(self, state: Any, name: str, item: Any, owner: Any = None) -> None:
         if self.owns:
-            self.write_opt_at(ctypes.addressof(getattr(state, name)), item, _allocator(type(owner)))
+            self.write_owned_at(ctypes.addressof(getattr(state, name)), item, _allocator(type(owner)))
         else:
             setattr(state, name, self.write(item))
 
     def release(self, address: int, allocator: int | None) -> None:
         if self.owns:
-            self.inner.release(address + self.value_offset, allocator)
+            if ctypes.c_uint8.from_address(address).value != 0:
+                self.inner.release(address + self.value_offset, allocator)
         ctypes.c_uint8.from_address(address).value = 0
 
     def copy_at(self, target: int, source: int, allocator: int | None) -> None:
@@ -1159,8 +1313,19 @@ def _optional_inner(annotation: Any) -> Any | None:
     origin = get_origin(annotation)
     if origin in (Union, types.UnionType):
         args = get_args(annotation)
-        if len(args) == 2 and type(None) in args:
-            return args[0] if args[1] is type(None) else args[1]
+        if type(None) in args:
+            non_none = tuple(a for a in args if a is not type(None))
+            if len(non_none) == 1:
+                return non_none[0]
+            if len(non_none) >= 2:
+                return TypeExpr("Union", non_none)
+    if isinstance(annotation, TypeExpr) and annotation.name == "Union":
+        if any(a is type(None) or a is None for a in annotation.arguments):
+            non_none = tuple(a for a in annotation.arguments if a is not type(None) and a is not None)
+            if len(non_none) == 1:
+                return non_none[0]
+            if len(non_none) >= 2:
+                return TypeExpr("Union", non_none)
     return None
 
 
@@ -1311,6 +1476,8 @@ def codec_of(annotation: Any) -> Codec:
 def _make_codec(annotation: Any) -> Codec:
     if (opt_inner := _optional_inner(annotation)) is not None:
         return _optional_codec(opt_inner)
+    if (union_members := flatten_runtime_union(annotation)) is not None:
+        return _VariantCodec(union_members)
     if annotation is str:
         return _StrCodec()
     if annotation in _ALIASES:
@@ -1378,7 +1545,7 @@ class ClassLayout:
             (getattr(self.ctype, name).offset, codec)
             for name, codec in self.fields
             if isinstance(codec, (_ListCodec, _OwnedStrCodec, _DictCodec, _StorageCodec))
-            or (isinstance(codec, _OptionalCodec) and codec.owns)
+            or _is_owned_value_codec(codec)
             or (isinstance(codec, _PlaceCodec) and codec.layout.owned)
         ]
         defaults = cls.__dict__.get("__vernon_defaults__", {})
@@ -1534,6 +1701,7 @@ def make_host_class(cls: type[Any]) -> type[Any]:
         function = member.function if isinstance(member, HostFunction) else member
         if inspect.isfunction(function) and name not in names:
             setattr(cls, name, _method(cls, function))
+    cls.__match_args__ = tuple(names)  # type: ignore[attr-defined]
     cls.__vernon_defaults__ = defaults
     cls.__init__ = _initialize_new  # type: ignore[misc]
     cls.__repr__ = _repr  # type: ignore[method-assign]
@@ -1560,7 +1728,7 @@ def check_layout(cls: type[Any], program: HostProgram) -> None:
     builds read other bytes than development writes."""
 
     built = class_layout(cls)
-    expected = layout(ConcreteType("struct", cls.__name__), program.struct_fields)
+    expected = layout(ConcreteType("struct", cls.__name__), program.type_lookup())
     offsets = tuple(getattr(built.ctype, name).offset for name, _ in built.fields)
     if ctypes.sizeof(built.ctype) != expected.size or offsets != expected.offsets:
         raise RuntimeError(
@@ -1888,23 +2056,67 @@ class HostRuntime:
             )
         return self._table
 
+    def _type_lookup(self) -> Any:
+        runtime = self
+
+        class _Lookup:
+            def __call__(self, name: str) -> tuple[tuple[str, ConcreteType], ...]:
+                return next(program.structs[name].fields for program in runtime.programs if name in program.structs)
+
+            def variant_arms(self, name: str) -> tuple[tuple[str, ConcreteType], ...]:
+                hv = next(program.variants[name] for program in runtime.programs if name in program.variants)
+                return tuple((arm.name, arm.type) for arm in hv.arms)
+
+        return _Lookup()
+
     def _struct_fields(self, name: str) -> tuple[tuple[str, ConcreteType], ...]:
         return next(program.structs[name].fields for program in self.programs if name in program.structs)
 
     def _is_class(self, value_type: ConcreteType) -> bool:
         return value_type.kind == "struct" and any(value_type.name in program.classes for program in self.programs)
 
+    def _owns_memory(self, value_type: ConcreteType) -> bool:
+        if value_type.kind in {"str", "list", "dict", "storage"}:
+            return True
+        if value_type.kind == "optional":
+            return self._owns_memory(element_of(value_type))
+        if value_type.kind == "variant":
+            hv = next(
+                program.variants[value_type.name] for program in self.programs if value_type.name in program.variants
+            )
+            return any(self._owns_memory(arm.type) for arm in hv.arms)
+        return self._is_class(value_type)
+
     def release(self, address: int, value_type: ConcreteType) -> None:
         """What the table's fini of `value_type` does: frees the memory the value at `address` owns."""
 
+        fields = self._type_lookup()
         if value_type.kind == "str":
             release_record(address, 1, 1, self.allocator.value)
+        elif value_type.kind == "optional":
+            inner = element_of(value_type)
+            if self._owns_memory(inner):
+                if ctypes.c_uint8.from_address(address).value != 0:
+                    opt_lay = layout(value_type, fields)
+                    self.release(address + opt_lay.offsets[1], inner)
+                ctypes.c_uint8.from_address(address).value = 0
+        elif value_type.kind == "variant":
+            vl = variant_layout(value_type.name, fields)
+            tag = int(ctypes.c_int32.from_address(address).value)
+            hv = next(
+                program.variants[value_type.name] for program in self.programs if value_type.name in program.variants
+            )
+            if 0 <= tag < len(hv.arms):
+                arm = hv.arms[tag]
+                if self._owns_memory(arm.type):
+                    self.release(address + vl.payload_offset, arm.type)
+            ctypes.memset(address, 0, vl.size)
         elif value_type.kind == "dict":
-            key, item = (layout(part, self._struct_fields) for part in value_type.arguments)  # type: ignore[arg-type]
+            key, item = (layout(part, fields) for part in value_type.arguments)  # type: ignore[arg-type]
             str_key = key_of(value_type).kind == "str"
             entry = dict_layout((key.size, key.alignment), (item.size, item.alignment), str_key)
             element_type = element_of(value_type)
-            if element_type.kind == "str" or self._is_class(element_type):
+            if self._owns_memory(element_type):
                 record = VhDictRecord.from_address(address)
                 for index in range(record.used):
                     at = record.entries + index * entry.entry_size
@@ -1913,19 +2125,19 @@ class HostRuntime:
             release_dict(address, entry, self.allocator.value)
         elif value_type.kind == "list":
             element_type = element_of(value_type)
-            element = layout(element_type, self._struct_fields)
-            if element_type.kind == "str" or self._is_class(element_type):
+            element = layout(element_type, fields)
+            if self._owns_memory(element_type):
                 record = VhListRecord.from_address(address)
                 for index in range(record.size):
                     self.release(record.data + index * element.size, element_type)
             release_record(address, element.size, element.alignment, self.allocator.value)
         elif value_type.kind == "storage":
-            element = layout(element_of(value_type), self._struct_fields)
+            element = layout(element_of(value_type), fields)
             release_storage(address, storage_rank(value_type), element.size, self.allocator.value, element.alignment)
         elif value_type.kind == "struct":
-            fields = self._struct_fields(value_type.name)
-            offsets = layout(value_type, self._struct_fields).offsets
-            for (_, member), offset in zip(fields, offsets, strict=True):
+            sfields = fields(value_type.name)
+            offsets = layout(value_type, fields).offsets
+            for (_, member), offset in zip(sfields, offsets, strict=True):
                 self.release(address + offset, member)
 
     def _fini_address(self, value_type: ConcreteType) -> int:
@@ -2003,8 +2215,8 @@ class HostRuntime:
                         result.move_in(raw[-1], returned)
                     elif isinstance(result, (_ListCodec, _DictCodec)):
                         result.write_into(raw[-1], returned, self.allocator.value)
-                    elif isinstance(result, _OptionalCodec) and result.owns:
-                        result.write_opt_at(raw[-1], returned, self.allocator.value)
+                    elif _is_owned_value_codec(result):
+                        result.write_owned_at(raw[-1], returned, self.allocator.value)
                     elif isinstance(result, _StrCodec):
                         data = str(returned).encode("utf-8")
                         record = VhListRecord.from_address(raw[-1])

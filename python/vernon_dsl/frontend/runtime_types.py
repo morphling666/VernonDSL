@@ -5,13 +5,22 @@ from __future__ import annotations
 import inspect
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeVar
 
 from .._formats import TEXTURE_FORMATS_BY_NAME
 from .._markers import is_struct_class
 from .._params import params_leaf_annotations
 from ..host_values import pack_host_value
-from ..types import Specialization, SpecializationAssignment, TypeExpr, _DynamicExtent, _Scalar, dyn
+from ..types import (
+    Specialization,
+    SpecializationAssignment,
+    TypeExpr,
+    _DynamicExtent,
+    _Scalar,
+    dyn,
+    is_specialization_key,
+    typevar_key,
+)
 from ..types import bool as dsl_bool
 from .model import ConcreteType, SemanticCategory, is_abi_stable_value, semantic_category
 
@@ -314,16 +323,22 @@ def _specialization_binder(specializations: tuple[SpecializationAssignment, ...]
         if assignment.type != "type" or assignment.type_value is not None
     }
 
-    def bound(specialization: Specialization) -> Any:
-        return values.get(specialization.name, False if specialization.type is dsl_bool else _UNASSIGNED)
+    def bound(specialization: Specialization | TypeVar) -> Any:
+        if isinstance(specialization, TypeVar):
+            return values.get(typevar_key(specialization), _UNASSIGNED)
+        if specialization.name in values:
+            return values[specialization.name]
+        if specialization.has_default:
+            return specialization.default
+        return False if specialization.type is dsl_bool else _UNASSIGNED
 
     return bound
 
 
 def _bind_specializations(annotation: Any, bound: Any) -> Any:
-    """`annotation` with each Specialization inside its type arguments replaced by its bound value."""
+    """`annotation` with each Specialization or TypeVar inside its type arguments replaced by its bound value."""
 
-    if isinstance(annotation, Specialization):
+    if is_specialization_key(annotation):
         return bound(annotation)
     if isinstance(annotation, TypeExpr):
         return TypeExpr(annotation.name, tuple(_bind_specializations(item, bound) for item in annotation.arguments))
@@ -350,7 +365,7 @@ def resolved_annotations(
     bound = _specialization_binder(specializations)
     namespace = dict(function.__globals__)
     for local_name, value in function.__globals__.items():
-        if isinstance(value, Specialization):
+        if is_specialization_key(value):
             namespace[local_name] = bound(value)
     namespace.update(extra_globals or {})
     try:
@@ -361,11 +376,9 @@ def resolved_annotations(
     # the Specialization itself, so the namespace substitution above never sees it.
     return {
         name: (
-            annotation.arguments[1]
+            _bind_specializations(annotation.arguments[1], bound)
             if isinstance(annotation, TypeExpr) and annotation.name == "When" and len(annotation.arguments) == 2
-            else bound(annotation)
-            if isinstance(annotation, Specialization)
-            else annotation
+            else _bind_specializations(annotation, bound)
         )
         for name, annotation in annotations.items()
     }

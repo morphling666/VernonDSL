@@ -4,6 +4,7 @@ import re
 import types
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from typing import Any
 
 from .._markers import dsl_kind
 from .._runtime.kernel import Kernel
@@ -59,15 +60,19 @@ def host_prefix(asset_id: str) -> str:
 
 
 def _validated_variants(
-    variants: Iterable[Mapping[Specialization, object]],
+    variants: Iterable[Mapping[Any, object]],
 ) -> tuple[tuple[SpecializationAssignment, ...], ...]:
+    from ..types import is_specialization_key
+
     rows = tuple(variants)
     result: list[tuple[SpecializationAssignment, ...]] = []
     for row in rows:
         if not isinstance(row, Mapping):
             raise TypeError("each Program Asset variant must be a mapping from specializations to values")
-        if any(not isinstance(parameter, Specialization) for parameter in row):
-            raise TypeError("Program Asset variant keys must be vd.specialization(...) or vd.feature(...) values")
+        if any(not is_specialization_key(parameter) for parameter in row):
+            raise TypeError(
+                "Program Asset variant keys must be vd.const(...), TypeVar, vd.specialization(...), or vd.feature(...) values"
+            )
         assignments = tuple(sorted((specialization_assignment(parameter, value) for parameter, value in row.items())))
         if len({assignment.name for assignment in assignments}) != len(assignments):
             raise ValueError("Program Asset variant contains duplicate specialization names")

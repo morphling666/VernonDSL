@@ -38,6 +38,43 @@ class Layout:
     offsets: tuple[int, ...] = ()
 
 
+@dataclass(frozen=True)
+class VariantLayout:
+    size: int
+    alignment: int
+    payload_offset: int
+    payload_size: int
+    payload_alignment: int
+    arm_layouts: tuple[Layout, ...]
+
+
+def member_payload_layout(member_type: ConcreteType, fields: StructFields) -> Layout:
+    """Layout of a union member inside the union's inline payload (empty `@vd.struct` occupies 0 payload bytes)."""
+    if member_type.kind == "struct" and not fields(member_type.name):
+        return Layout(0, 1, ())
+    return layout(member_type, fields)
+
+
+def variant_layout(name: str, fields: StructFields) -> VariantLayout:
+    lookup = getattr(fields, "variant_arms", None)
+    if lookup is None:
+        owner = getattr(fields, "__self__", None)
+        lookup = getattr(owner, "variant_arms", None)
+    if lookup is None:
+        raise ValueError(f"variant '{name}' layout requires a variant-aware type lookup")
+    arms = lookup(name)
+    arm_layouts = tuple(member_payload_layout(member_type, fields) for _, member_type in arms)
+    payload_align = max((item.alignment for item in arm_layouts), default=1)
+    payload_size = max((item.size for item in arm_layouts), default=0)
+    if payload_size == 0:
+        return VariantLayout(4, 4, 0, 0, 1, arm_layouts)
+    payload_size = _align(payload_size, payload_align)
+    payload_offset = _align(4, payload_align)
+    total_align = max(4, payload_align)
+    total_size = _align(payload_offset + payload_size, total_align)
+    return VariantLayout(total_size, total_align, payload_offset, payload_size, payload_align, arm_layouts)
+
+
 def _align(value: int, alignment: int) -> int:
     return (value + alignment - 1) // alignment * alignment
 
@@ -73,6 +110,9 @@ _ENUM_VALUE = ConcreteType("scalar", "i32")
 def layout(value_type: ConcreteType, fields: StructFields) -> Layout:
     if value_type.kind == "enum":
         value_type = _ENUM_VALUE
+    if value_type.kind == "variant":
+        vl = variant_layout(value_type.name, fields)
+        return Layout(vl.size, vl.alignment, (0, vl.payload_offset) if vl.payload_size > 0 else (0,))
     if value_type.kind == "scalar":
         size, _ = _SCALARS[value_type.name]
         return Layout(size, size)
@@ -165,6 +205,16 @@ def _pack_into(buffer: bytearray, offset: int, value: object, value_type: Concre
         stride = layout(element, fields).size
         for index, item in enumerate(value):
             _pack_into(buffer, offset + index * stride, item, element, fields)
+    elif value_type.kind == "variant":
+        assert isinstance(value, tuple) and len(value) == 2
+        tag, payload = value
+        assert isinstance(tag, int)
+        vl = variant_layout(value_type.name, fields)
+        arms = fields.variant_arms(value_type.name)
+        struct.pack_into("<i", buffer, offset, tag)
+        _, member_type = arms[tag]
+        if vl.arm_layouts[tag].size > 0:
+            _pack_into(buffer, offset + vl.payload_offset, payload, member_type, fields)
     else:
         assert isinstance(value, tuple)
         for member_offset, member, item in zip(
@@ -194,6 +244,14 @@ def _unpack_from(data: bytes, offset: int, value_type: ConcreteType, fields: Str
         return tuple(
             _unpack_from(data, offset + index * stride, element, fields) for index in range(tensor_count(value_type))
         )
+    if value_type.kind == "variant":
+        (tag,) = struct.unpack_from("<i", data, offset)
+        vl = variant_layout(value_type.name, fields)
+        arms = fields.variant_arms(value_type.name)
+        _, member_type = arms[tag]
+        if vl.arm_layouts[tag].size == 0:
+            return (tag, ())
+        return (tag, _unpack_from(data, offset + vl.payload_offset, member_type, fields))
     return tuple(
         _unpack_from(data, offset + member_offset, member, fields)
         for member_offset, member in zip(layout(value_type, fields).offsets, members(value_type, fields), strict=True)

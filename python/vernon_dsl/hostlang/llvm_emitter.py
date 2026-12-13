@@ -39,7 +39,7 @@ import struct
 from dataclasses import dataclass
 
 from ..frontend.model import ConcreteType
-from ..frontend.type_solver import common_type
+from ..frontend.type_solver import common_type, resolve_variant_member
 from ..language.ast_utils import call_name, dotted_name, tensor_update_parts
 from ..language.slicing import AxisIndex, AxisRange, AxisSelection, is_slicing, plan_selection
 from .format_spec import FormatSpec, parse_format_spec, spec_text, value_kind
@@ -50,11 +50,22 @@ from .layout import (
     dict_entry,
     layout,
     members,
+    pack,
     storage_rank,
     tensor_count,
     transfer_record,
+    variant_layout,
 )
-from .model import ExternAbi, HostConstTable, HostExtern, HostFunctionInfo, HostProgram, HostStatus, reached_nodes
+from .model import (
+    ExternAbi,
+    HostConstTable,
+    HostExtern,
+    HostFunctionInfo,
+    HostProgram,
+    HostStatus,
+    HostVariant,
+    reached_nodes,
+)
 from .values import element_of, key_of, literal_value
 
 _BINARY = {
@@ -173,6 +184,24 @@ def _copied(node: ast.expr) -> ast.expr | None:
     return None
 
 
+class _ModuleFields:
+    """Struct-field and variant-arm lookup shared by `ModuleEmitter`, `layout`, and `reflect`."""
+
+    def __init__(
+        self,
+        fields_by_struct: dict[str, tuple[tuple[str, ConcreteType], ...]],
+        variant_arms_by_name: dict[str, tuple[tuple[str, ConcreteType], ...]],
+    ):
+        self._fields = fields_by_struct
+        self._variants = variant_arms_by_name
+
+    def __call__(self, name: str) -> tuple[tuple[str, ConcreteType], ...]:
+        return self._fields[name]
+
+    def variant_arms(self, name: str) -> tuple[tuple[str, ConcreteType], ...]:
+        return self._variants[name]
+
+
 class ModuleEmitter:
     def __init__(self, abi: TargetAbi, prefix: str, asset_id: str | None = None, module_name: str | None = None):
         self.abi = abi
@@ -190,12 +219,13 @@ class ModuleEmitter:
         self.exports: dict[str, str] = {}
         self.strings: dict[bytes, str] = {}
         self.fields_by_struct: dict[str, tuple[tuple[str, ConcreteType], ...]] = {}
+        self.variants: dict[str, HostVariant] = {}
+        self.variant_arms_by_name: dict[str, tuple[tuple[str, ConcreteType], ...]] = {}
+        self.place_types: set[str] = set()
+        self.fields = _ModuleFields(self.fields_by_struct, self.variant_arms_by_name)
         self.programs: list[HostProgram] = []
         # By program identity: the index that qualifies its internal function names, and its public symbols.
         self.program_index: dict[int, tuple[int, frozenset[str]]] = {}
-
-    def fields(self, name: str) -> tuple[tuple[str, ConcreteType], ...]:
-        return self.fields_by_struct[name]
 
     # Types.
 
@@ -216,6 +246,8 @@ class ModuleEmitter:
             return f"[{tensor_count(value_type)} x {self.memory_type(element_of(value_type))}]"
         if kind == "struct":
             return f'%"struct.{value_type.name}"'
+        if kind == "variant":
+            return f'%"variant.{value_type.name}"'
         if kind == "tuple":
             return "{ " + ", ".join(self.memory_type(item) for item in members(value_type, self.fields)) + " }"
         if kind == "dict":
@@ -233,7 +265,16 @@ class ModuleEmitter:
             return True
         if value_type.kind == "optional":
             return self.owns_memory(element_of(value_type))
+        if value_type.kind == "variant":
+            return any(self.owns_memory(arm_type) for _, arm_type in self.variant_arms_by_name[value_type.name])
         return value_type.kind == "struct" and any(self.owns_memory(field) for _, field in self.fields(value_type.name))
+
+    def is_owned_value(self, value_type: ConcreteType) -> bool:
+        """Whether a value-semantics type (`Optional[T]` or owning non-place union) transitively owns heap memory."""
+        if value_type.kind == "optional":
+            inner = element_of(value_type)
+            return inner.name not in self.place_types and self.owns_memory(inner)
+        return value_type.kind == "variant" and value_type.name not in self.place_types and self.owns_memory(value_type)
 
     def element_layout(self, value_type: ConcreteType) -> tuple[int, int]:
         """The size and alignment of one element of a list, or of a str's bytes."""
@@ -1094,6 +1135,22 @@ class ModuleEmitter:
             lines.append(f"  %inner = getelementptr {mem}, ptr %self, i32 0, i32 1")
             lines.append(f"  call void {self.fini_function(element_of(value_type))}(ptr %inner)")
             lines.append("  store i8 0, ptr %self")
+        elif value_type.kind == "variant":
+            vl = variant_layout(value_type.name, self.fields)
+            mem = self.memory_type(value_type)
+            arms = self.variant_arms_by_name[value_type.name]
+            owning_arms = [(tag, at) for tag, (_, at) in enumerate(arms) if self.owns_memory(at)]
+            if owning_arms:
+                lines.append("  %tag = load i32, ptr %self")
+                cases = "\n".join(f"    i32 {tag}, label %arm{tag}" for tag, _ in owning_arms)
+                lines.append(f"  switch i32 %tag, label %done [\n{cases}\n  ]")
+                for tag, at in owning_arms:
+                    lines.append(f"arm{tag}:")
+                    lines.append(f"  %p_{tag} = getelementptr inbounds i8, ptr %self, i64 {vl.payload_offset}")
+                    lines.append(f"  call void {self.fini_function(at)}(ptr %p_{tag})")
+                    lines.append("  br label %done")
+                lines.append("done:")
+            lines.append(f"  store {mem} zeroinitializer, ptr %self")
         elif value_type.kind in OWNED_KINDS:
             size, alignment = self.element_layout(value_type)
             release = self.container_runtime("release")
@@ -1195,6 +1252,35 @@ class ModuleEmitter:
                 "done:",
                 "  ret i32 0",
             ]
+        elif value_type.kind == "variant":
+            vl = variant_layout(value_type.name, self.fields)
+            arms = self.variant_arms_by_name[value_type.name]
+            lines = [
+                "entry:",
+                f"  call void @llvm.memcpy.p0.p0.i64(ptr %target, ptr %source, i64 {vl.size}, i1 false)",
+            ]
+            owning_arms = [(tag, at) for tag, (_, at) in enumerate(arms) if self.owns_memory(at)]
+            if owning_arms:
+                lines.append("  %tag = load i32, ptr %source")
+                cases = "\n".join(f"    i32 {tag}, label %arm{tag}" for tag, _ in owning_arms)
+                lines.append(f"  switch i32 %tag, label %done [\n{cases}\n  ]")
+                for tag, at in owning_arms:
+                    fsize = layout(at, self.fields).size
+                    lines += [
+                        f"arm{tag}:",
+                        f"  %t_{tag} = getelementptr inbounds i8, ptr %target, i64 {vl.payload_offset}",
+                        f"  call void @llvm.memset.p0.i64(ptr %t_{tag}, i8 0, i64 {fsize}, i1 false)",
+                        f"  %s_{tag} = getelementptr inbounds i8, ptr %source, i64 {vl.payload_offset}",
+                        f"  %st_{tag} = call i32 {self.copy_function(at)}(ptr %t_{tag}, ptr %s_{tag})",
+                        f"  %bad_{tag} = icmp ne i32 %st_{tag}, 0",
+                        f"  br i1 %bad_{tag}, label %fail_{tag}, label %ok_{tag}",
+                        f"fail_{tag}:",
+                        f"  ret i32 %st_{tag}",
+                        f"ok_{tag}:",
+                        "  br label %done",
+                    ]
+                lines.append("done:")
+            lines.append("  ret i32 0")
         elif value_type.kind == "dict":
             lines = self._copy_dict(value_type)
         elif value_type.kind in OWNED_KINDS:
@@ -1385,9 +1471,27 @@ class ModuleEmitter:
             if existing is not None and existing != host_struct.fields:
                 raise ValueError(f"Host programs disagree on the fields of Struct '{name}'")
             self.fields_by_struct[name] = host_struct.fields
+        self.place_types.update(program.classes)
+        for name, host_variant in program.variants.items():
+            arm_spec = tuple((arm.name, arm.type) for arm in host_variant.arms)
+            existing_v = self.variant_arms_by_name.get(name)
+            if existing_v is not None and existing_v != arm_spec:
+                raise ValueError(f"Host programs disagree on the arms of Union '{name}'")
+            self.variants[name] = host_variant
+            self.variant_arms_by_name[name] = arm_spec
+            if program.is_place(ConcreteType("variant", name)):
+                self.place_types.add(name)
         for name, host_struct in program.structs.items():
             body = ", ".join(self.memory_type(field) for _, field in host_struct.fields) or "i8"
             self.type_lines[name] = f'%"struct.{name}" = type {{ {body} }}'
+        for name in program.variants:
+            vl = variant_layout(name, self.fields)
+            if vl.payload_size == 0:
+                self.type_lines[f"variant.{name}"] = f'%"variant.{name}" = type {{ i32 }}'
+            else:
+                align_ty = {1: "i8", 2: "i16", 4: "i32", 8: "i64"}[vl.payload_alignment]
+                count = vl.payload_size // vl.payload_alignment
+                self.type_lines[f"variant.{name}"] = f'%"variant.{name}" = type {{ i32, [{count} x {align_ty}] }}'
         self.program_index[id(program)] = (len(self.programs), program.public_symbols())
         for symbol, info in program.functions.items():
             name = self.function_name(program, symbol)
@@ -1481,6 +1585,17 @@ class ModuleEmitter:
                 return "zeroinitializer"
             inner = element_of(value_type)
             return f"{{ i8 1, {self._const_ir_type(inner)} {self._const_ir_literal(value, inner)} }}"
+        if value_type.kind == "variant":
+            vl = variant_layout(value_type.name, self.fields)
+            tag = int(value[0])  # type: ignore[index]
+            if vl.payload_size == 0:
+                return f"{{ i32 {tag} }}"
+            raw = pack(value, value_type, self.fields)
+            fmt, align_ty = {1: ("B", "i8"), 2: ("H", "i16"), 4: ("I", "i32"), 8: ("Q", "i64")}[vl.payload_alignment]
+            count = vl.payload_size // vl.payload_alignment
+            chunks = struct.unpack_from(f"<{count}{fmt}", raw, vl.payload_offset)
+            items = ", ".join(f"{align_ty} {c}" for c in chunks)
+            return f"{{ i32 {tag}, [{count} x {align_ty}] [ {items} ] }}"
         if value_type.kind in {"tuple", "struct"}:
             mtypes = members(value_type, self.fields)
             items = ", ".join(
@@ -1855,14 +1970,32 @@ class _FunctionEmitter:
 
         return isinstance(node, ast.Call) and self.program.is_place(self.info.expression_type(node))
 
-    def instance(self, node: ast.expr) -> str:
+    def instance(self, node: ast.expr, expected_type: ConcreteType | None = None) -> str:
         """The address of the new instance `node` evaluates to, which the caller moves or releases: an owned local
-        moved out, or a temporary built by a constructor, a call or a pop."""
+        moved out, a union upcast, or a temporary built by a constructor, a call or a pop."""
 
+        value_type = self.info.expression_type(node)
+        if expected_type is not None and expected_type != value_type and expected_type.kind == "variant":
+            temporary = self.instance_slot(expected_type)
+            self.store_union_upcast(temporary, node, expected_type)
+            return temporary
+        if isinstance(node, ast.IfExp):
+            target_type = expected_type or value_type
+            temporary = self.instance_slot(target_type)
+            then_label, else_label, done = self.label("ifexp"), self.label("ifelse"), self.label("ifend")
+            self.branch_on(self.condition(node.test), then_label, else_label)
+            for label, branch in ((then_label, node.body), (else_label, node.orelse)):
+                self.start(label)
+                if target_type.kind == "variant":
+                    self.store_union_upcast(temporary, branch, target_type)
+                else:
+                    self.move(temporary, self.instance(branch, target_type), target_type)
+                self.jump(done)
+            self.start(done)
+            return temporary
         if isinstance(node, ast.Name):
             return self.slots[node.id]
         assert isinstance(node, ast.Call)
-        value_type = self.info.expression_type(node)
         temporary = self.instance_slot(value_type)
         if (copied := _copied(node)) is not None:
             source = self.instance(copied) if self.creates(copied) else self.place_address(copied)
@@ -1907,10 +2040,10 @@ class _FunctionEmitter:
                 later = [item.value for item in node.keywords[position + 1 :]]
                 data, size = self.stable_str_operand(keyword.value, later)
                 self.copy_str(field, data, size)
-            elif _is_owned_opt(field_type):
-                self.store_optional_str(field, keyword.value)
+            elif self.module.is_owned_value(field_type):
+                self.store_owned_value(field, keyword.value, field_type)
             elif self.program.is_place(field_type):
-                source = self.instance(keyword.value)
+                source = self.instance(keyword.value, field_type)
                 self.release(field, field_type)
                 self.move(field, source, field_type)
             else:
@@ -1925,12 +2058,14 @@ class _FunctionEmitter:
             assert address is not None
             self.instruction(f"store ptr {address}, ptr {self.slots[target.id]}")
             return
-        value_type = self.info.expression_type(value)
-        source = self.instance(value)
+        target_type = self.target_slot_type(target)
+        if target_type.kind == "none":
+            target_type = self.info.expression_type(value)
+        source = self.instance(value, target_type)
         address = self.slots[target.id] if isinstance(target, ast.Name) else self.place_address(target, True)
         assert address is not None
-        self.release(address, value_type)
-        self.move(address, source, value_type)
+        self.release(address, target_type)
+        self.move(address, source, target_type)
 
     # Memory and aggregates.
 
@@ -2018,6 +2153,52 @@ class _FunctionEmitter:
             inner = element_of(source)
             unwrapped = value if _is_niche_opt(source) else self.extract(value, source, 1)
             return self.convert(unwrapped, inner, target)
+        if target.kind == "variant":
+            host_variant = self.program.variants[target.name]
+            vl = variant_layout(target.name, self.module.fields)
+            mem = self.module.memory_type(target)
+            slot = self.alloca(mem)
+            self.instruction(f"store {mem} zeroinitializer, ptr {slot}")
+            if source.kind == "variant":
+                inner_hv = self.program.variants[source.name]
+                inner_vl = variant_layout(source.name, self.module.fields)
+                src_ptr = self.spill(value, source)
+                src_tag = self.value(f"load i32, ptr {src_ptr}")
+                done = self.label("upcast_done")
+                default_lbl = self.label("upcast_unreach")
+                arm_labels = [self.label(f"upcast_{arm.tag}") for arm in inner_hv.arms]
+                cases = "\n".join(
+                    f"    i32 {arm.tag}, label %{lbl}" for arm, lbl in zip(inner_hv.arms, arm_labels, strict=True)
+                )
+                self.terminate(f"switch i32 {src_tag}, label %{default_lbl} [\n{cases}\n  ]")
+                self.start(default_lbl)
+                self.terminate("unreachable")
+                for arm, lbl in zip(inner_hv.arms, arm_labels, strict=True):
+                    self.start(lbl)
+                    dst_tag = host_variant.tag_of_type(arm.type)
+                    assert dst_tag is not None
+                    self.instruction(f"store i32 {dst_tag}, ptr {slot}")
+                    if vl.arm_layouts[dst_tag].size > 0:
+                        dst_p = self.value(f"getelementptr inbounds i8, ptr {slot}, i64 {vl.payload_offset}")
+                        src_p = self.value(f"getelementptr inbounds i8, ptr {src_ptr}, i64 {inner_vl.payload_offset}")
+                        self.memcpy(dst_p, src_p, vl.arm_layouts[dst_tag].size)
+                    self.jump(done)
+                self.start(done)
+                return self.load(target, slot)
+            tag = host_variant.tag_of_type(source)
+            if tag is not None:
+                arm_type = host_variant.arms[tag].type
+            else:
+                resolved = resolve_variant_member(source, tuple((arm.name, arm.type) for arm in host_variant.arms))
+                assert resolved is not None, f"cannot upcast {source.spelling} to {target.spelling}"
+                arm_name, arm_type = resolved
+                tag = host_variant.arm_index(arm_name)
+            converted = self.convert(value, source, arm_type)
+            self.instruction(f"store i32 {tag}, ptr {slot}")
+            if vl.arm_layouts[tag].size > 0:
+                payload_ptr = self.value(f"getelementptr inbounds i8, ptr {slot}, i64 {vl.payload_offset}")
+                self.store(converted, arm_type, payload_ptr)
+            return self.load(target, slot)
         if target.kind == "tensor":
             target_element = element_of(target)
             if source.kind == "scalar":
@@ -2102,7 +2283,7 @@ class _FunctionEmitter:
             elif class_local is not None:
                 # A borrowed name or a loop's element holds the address of the instance it refers to.
                 self.slots[name] = self.alloca("ptr")
-            elif value_type.kind in _OWNED_LOCAL_KINDS or _is_owned_opt(value_type):
+            elif value_type.kind in _OWNED_LOCAL_KINDS or module.is_owned_value(value_type):
                 self.slots[name] = self.owned_record(value_type)
             else:
                 self.slots[name] = self.alloca(module.memory_type(value_type))
@@ -2121,7 +2302,7 @@ class _FunctionEmitter:
                 data = self.value(f"load ptr, ptr %a{index}")
                 size_pointer = self.value(f"getelementptr inbounds {{ ptr, i64 }}, ptr %a{index}, i32 0, i32 1")
                 self.copy_str(self.slots[name], data, self.value(f"load i64, ptr {size_pointer}"))
-            elif _is_owned_opt(value_type):
+            elif module.is_owned_value(value_type):
                 self.copy_into(self.slots[name], f"%a{index}", value_type)
             else:
                 memory = module.memory_type(value_type)
@@ -2171,7 +2352,9 @@ class _FunctionEmitter:
         elif (
             isinstance(statement, (ast.Assign, ast.AnnAssign))
             and statement.value is not None
-            and self.program.is_place(info.expression_type(statement.value))
+            and self.program.is_place(
+                self.target_slot_type(statement.targets[0] if isinstance(statement, ast.Assign) else statement.target)
+            )
         ):
             self.assign_instance(
                 statement.targets[0] if isinstance(statement, ast.Assign) else statement.target, statement.value
@@ -2197,9 +2380,9 @@ class _FunctionEmitter:
         elif (
             isinstance(statement, ast.Expr)
             and isinstance(statement.value, ast.Call)
-            and _is_owned_opt(info.expression_type(statement.value))
+            and self.module.is_owned_value(info.expression_type(statement.value))
         ):
-            self.optional_str_address(statement.value)
+            self.owned_value_address(statement.value, info.expression_type(statement.value))
         elif (
             isinstance(statement, ast.Expr)
             and isinstance(statement.value, ast.Call)
@@ -2208,7 +2391,7 @@ class _FunctionEmitter:
             self.materialize_container(statement.value)
         elif isinstance(statement, ast.Return) and info.result is not None and self.program.is_place(info.result):
             assert statement.value is not None
-            self.move(self.out_pointer, self.instance(statement.value), info.result)
+            self.move(self.out_pointer, self.instance(statement.value, info.result), info.result)
             self.leave(0)
         elif isinstance(statement, ast.Return) and info.result is not None and info.result.kind in {"list", "dict"}:
             assert statement.value is not None
@@ -2222,9 +2405,9 @@ class _FunctionEmitter:
                 built = self.materialize_container(statement.value)
                 self.move(self.out_pointer, built, info.result)
             self.leave(0)
-        elif isinstance(statement, ast.Return) and info.result is not None and _is_owned_opt(info.result):
+        elif isinstance(statement, ast.Return) and info.result is not None and self.module.is_owned_value(info.result):
             assert statement.value is not None
-            self.store_optional_str(self.out_pointer, statement.value)
+            self.store_owned_value(self.out_pointer, statement.value, info.result)
             self.leave(0)
         elif isinstance(statement, ast.Return) and info.result is not None and info.result.kind == "str":
             assert statement.value is not None
@@ -2234,12 +2417,12 @@ class _FunctionEmitter:
         elif (
             isinstance(statement, (ast.Assign, ast.AnnAssign))
             and statement.value is not None
-            and _is_owned_opt(
+            and self.module.is_owned_value(
                 self.target_slot_type(statement.targets[0] if isinstance(statement, ast.Assign) else statement.target)
             )
         ):
             target = statement.targets[0] if isinstance(statement, ast.Assign) else statement.target
-            self.assign_optional_str(target, statement.value)
+            self.assign_owned_value(target, statement.value, self.target_slot_type(target))
         elif isinstance(statement, ast.Assign) and info.expression_type(statement.value).kind == "str":
             self.assign_str(statement.targets[0], statement.value)
         elif (
@@ -2405,6 +2588,9 @@ class _FunctionEmitter:
 
     def match_statement(self, statement: ast.Match) -> None:
         subject_type = self.info.expression_type(statement.subject)
+        if subject_type.kind == "variant":
+            self.match_variant_statement(statement, subject_type)
+            return
         subject = self.typed(statement.subject, subject_type)
         llvm_type = self.module.register_type(subject_type)
         done = self.label("endmatch")
@@ -2638,7 +2824,7 @@ class _FunctionEmitter:
             self.instruction(f"store %vh.list zeroinitializer, ptr {dst_elem}")
             self.instruction(f"store i64 {grown}, ptr {self.list_size_pointer(built)}")
             self.copy_str(dst_elem, self.list_data(src_elem), self.list_size(src_elem))
-        elif _is_owned_opt(element):
+        elif self.module.is_owned_value(element):
             self.instruction(f"store {self.module.memory_type(element)} zeroinitializer, ptr {dst_elem}")
             self.instruction(f"store i64 {grown}, ptr {self.list_size_pointer(built)}")
             self.copy_into(dst_elem, src_elem, element)
@@ -2740,9 +2926,9 @@ class _FunctionEmitter:
                 self.move(slot, tmp, element)
                 self.instruction(f"store i64 {grown}, ptr {self.list_size_pointer(record)}")
                 return "poison"
-            if _is_owned_opt(element):
+            if self.module.is_owned_value(element):
                 tmp = self.owned_record(element)
-                self.store_optional_str(tmp, node.args[0])
+                self.store_owned_value(tmp, node.args[0], element)
                 record = self.container(node.func.value)
                 size = self.list_size(record)
                 grown = self.value(f"add i64 {size}, 1")
@@ -2753,7 +2939,7 @@ class _FunctionEmitter:
                 self.instruction(f"store i64 {grown}, ptr {self.list_size_pointer(record)}")
                 return "poison"
             instance = self.program.is_place(element)
-            value = self.instance(node.args[0]) if instance else self.typed(node.args[0], element)
+            value = self.instance(node.args[0], element) if instance else self.typed(node.args[0], element)
             record = self.container(node.func.value)
             size = self.list_size(record)
             grown = self.value(f"add i64 {size}, 1")
@@ -2874,7 +3060,7 @@ class _FunctionEmitter:
         address = self.list_element(record, list_type, index)
         if element.kind == "str":
             self.copy_str(self.slots[target_name], self.list_data(address), self.list_size(address))
-        elif _is_owned_opt(element):
+        elif self.module.is_owned_value(element):
             self.release(self.slots[target_name], element)
             self.copy_into(self.slots[target_name], address, element)
         elif self.program.is_place(element):
@@ -2980,9 +3166,9 @@ class _FunctionEmitter:
                 self.instruction(f"store %vh.list zeroinitializer, ptr {slot}")
                 self.move(slot, tmp, element)
                 self.instruction(f"store i64 {grown}, ptr {self.list_size_pointer(built)}")
-            elif _is_owned_opt(element):
+            elif self.module.is_owned_value(element):
                 tmp = self.owned_record(element)
-                self.store_optional_str(tmp, comp.elt)
+                self.store_owned_value(tmp, comp.elt, element)
                 size = self.list_size(built)
                 grown = self.value(f"add i64 {size}, 1")
                 self.reserve(built, grown, list_type)
@@ -2991,7 +3177,7 @@ class _FunctionEmitter:
                 self.move(slot, tmp, element)
                 self.instruction(f"store i64 {grown}, ptr {self.list_size_pointer(built)}")
             elif self.program.is_place(element):
-                source = self.instance(comp.elt)
+                source = self.instance(comp.elt, element)
                 size = self.list_size(built)
                 grown = self.value(f"add i64 {size}, 1")
                 self.reserve(built, grown, list_type)
@@ -3126,7 +3312,7 @@ class _FunctionEmitter:
         address = self.list_element(record, list_type, index)
         if element.kind == "str":
             self.copy_str(self.slots[statement.target.id], self.list_data(address), self.list_size(address))
-        elif _is_owned_opt(element):
+        elif self.module.is_owned_value(element):
             self.release(self.slots[statement.target.id], element)
             self.copy_into(self.slots[statement.target.id], address, element)
         elif self.program.is_place(element):
@@ -3331,86 +3517,324 @@ class _FunctionEmitter:
             return self.info.expression_type(target)
         return ConcreteType("none", "None")
 
-    def optional_str_address(self, node: ast.expr, store: bool = False) -> str:
-        """Returns a pointer to `{ i8, %vh.list }` for an Optional[str] (or coerced str/None) expression."""
+    def store_union_upcast(self, dest: str, value: ast.expr, target_type: ConcreteType) -> None:
+        """Initializes zeroed memory `dest` of union type `target_type` from `value` (member, sub-union, or IfExp)."""
 
-        opt_str = ConcreteType("optional", "Optional", (ConcreteType("str", "str"),))
-        if isinstance(node, ast.Name) and node.id in self.slots:
-            return self.slots[node.id]
-        if isinstance(node, ast.Subscript):
-            container_type = self.info.expression_type(node.value)
-            if container_type.kind == "list":
-                return self.list_index(node, self.container(node.value), container_type)
-            if container_type.kind == "dict":
-                return self.dict_value(node, store=store)
-        if store:
-            return self.container(node)
-        node_type = self.info.expression_type(node)
-        if node_type.kind == "none":
-            return self.owned_record(opt_str)
-        if node_type.kind == "str":
-            record = self.owned_record(opt_str)
-            data, size = self.str_operand(node)
-            inner = self.value(f"getelementptr {self.module.memory_type(opt_str)}, ptr {record}, i32 0, i32 1")
-            self.copy_str(inner, data, size)
-            self.instruction(f"store i8 1, ptr {record}")
-            return record
-        if isinstance(node, ast.IfExp):
-            record = self.owned_record(opt_str)
-            then_label, else_label, done = self.label("ifexp"), self.label("ifelse"), self.label("ifend")
-            self.branch_on(self.condition(node.test), then_label, else_label)
-            for label, branch in ((then_label, node.body), (else_label, node.orelse)):
-                self.start(label)
-                self.store_optional_str(record, branch)
-                self.jump(done)
-            self.start(done)
-            return record
-        if isinstance(node, ast.Call):
-            callee = self.program.functions[_call_name(node)]
-            record = self.owned_record(opt_str)
-            self.release(record, opt_str)
-            self.function_call(callee, node, record)
-            return record
-        return self.container(node)
-
-    def store_optional_str(self, dest: str, value: ast.expr) -> None:
-        """Evaluates `value` into a fresh Optional[str], releases `dest`, and moves it in (alias-safe)."""
-
-        opt_str = ConcreteType("optional", "Optional", (ConcreteType("str", "str"),))
-        tmp = self.owned_record(opt_str)
-        self.release(tmp, opt_str)
-        value_type = self.info.expression_type(value)
-        if value_type.kind == "none":
-            pass
-        elif value_type.kind == "str":
-            data, size = self.str_operand(value)
-            inner = self.value(f"getelementptr {self.module.memory_type(opt_str)}, ptr {tmp}, i32 0, i32 1")
-            self.copy_str(inner, data, size)
-            self.instruction(f"store i8 1, ptr {tmp}")
-        elif isinstance(value, ast.IfExp):
+        host_variant = self.program.variants[target_type.name]
+        vl = variant_layout(target_type.name, self.module.fields)
+        mem = self.module.memory_type(target_type)
+        self.instruction(f"store {mem} zeroinitializer, ptr {dest}")
+        if isinstance(value, ast.IfExp):
             then_label, else_label, done = self.label("ifexp"), self.label("ifelse"), self.label("ifend")
             self.branch_on(self.condition(value.test), then_label, else_label)
             for label, branch in ((then_label, value.body), (else_label, value.orelse)):
                 self.start(label)
-                self.store_optional_str(tmp, branch)
+                self.store_union_upcast(dest, branch, target_type)
                 self.jump(done)
             self.start(done)
-        elif isinstance(value, ast.Call):
+            return
+        value_type = self.info.expression_type(value)
+        if value_type == target_type:
+            if self.program.is_place(target_type):
+                self.move(dest, self.instance(value, target_type), target_type)
+            elif self.module.is_owned_value(target_type):
+                self.store_owned_value(dest, value, target_type)
+            else:
+                self.store(self.typed(value, target_type), target_type, dest)
+            return
+        if value_type.kind == "variant":
+            inner_hv = self.program.variants[value_type.name]
+            inner_vl = variant_layout(value_type.name, self.module.fields)
+            is_inner_place = self.program.is_place(value_type)
+            if is_inner_place:
+                src_ptr = self.instance(value, value_type)
+            elif self.module.is_owned_value(value_type):
+                src_ptr = self.owned_value_address(value, value_type)
+            else:
+                src_ptr = self.spill(self.typed(value, value_type), value_type)
+            src_tag = self.value(f"load i32, ptr {src_ptr}")
+            done = self.label("upcast_done")
+            default_lbl = self.label("upcast_unreach")
+            arm_labels = [self.label(f"upcast_{arm.tag}") for arm in inner_hv.arms]
+            cases = "\n".join(
+                f"    i32 {arm.tag}, label %{lbl}" for arm, lbl in zip(inner_hv.arms, arm_labels, strict=True)
+            )
+            self.terminate(f"switch i32 {src_tag}, label %{default_lbl} [\n{cases}\n  ]")
+            self.start(default_lbl)
+            self.terminate("unreachable")
+            for arm, lbl in zip(inner_hv.arms, arm_labels, strict=True):
+                self.start(lbl)
+                dst_tag = host_variant.tag_of_type(arm.type)
+                assert dst_tag is not None
+                self.instruction(f"store i32 {dst_tag}, ptr {dest}")
+                if vl.arm_layouts[dst_tag].size > 0:
+                    dst_p = self.value(f"getelementptr inbounds i8, ptr {dest}, i64 {vl.payload_offset}")
+                    src_p = self.value(f"getelementptr inbounds i8, ptr {src_ptr}, i64 {inner_vl.payload_offset}")
+                    if is_inner_place:
+                        self.move(dst_p, src_p, arm.type)
+                    elif self.module.owns_memory(arm.type):
+                        self.copy_into(dst_p, src_p, arm.type)
+                    else:
+                        self.memcpy(dst_p, src_p, vl.arm_layouts[dst_tag].size)
+                self.jump(done)
+            self.start(done)
+            if is_inner_place:
+                self.module.declare("llvm.memset.p0.i64", "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)")
+                self.instruction(
+                    f"call void @llvm.memset.p0.i64(ptr {src_ptr}, i8 0, i64 {self.size_of(value_type)}, i1 false)"
+                )
+            return
+        tag = host_variant.tag_of_type(value_type)
+        if tag is not None:
+            arm_type = host_variant.arms[tag].type
+        else:
+            resolved = resolve_variant_member(value_type, tuple((arm.name, arm.type) for arm in host_variant.arms))
+            assert resolved is not None, f"cannot upcast {value_type.spelling} to {target_type.spelling}"
+            arm_name, arm_type = resolved
+            tag = host_variant.arm_index(arm_name)
+        self.instruction(f"store i32 {tag}, ptr {dest}")
+        if vl.arm_layouts[tag].size == 0:
+            # Evaluate side-effect-free constructor if needed (empty struct); nothing to store.
+            return
+        payload_ptr = self.value(f"getelementptr inbounds i8, ptr {dest}, i64 {vl.payload_offset}")
+        if arm_type.kind == "str":
+            data, size = self.str_operand(value)
+            self.copy_str(payload_ptr, data, size)
+        elif self.program.is_place(arm_type):
+            src = self.instance(value, arm_type)
+            self.move(payload_ptr, src, arm_type)
+        elif self.module.is_owned_value(arm_type):
+            self.store_owned_value(payload_ptr, value, arm_type)
+        else:
+            self.store(self.typed(value, arm_type), arm_type, payload_ptr)
+
+    def _bind_from_ptr(self, dst_name: str, src_ptr: str, value_type: ConcreteType, zero_size: bool = False) -> None:
+        dst = self.slots[dst_name]
+        if self.program.is_place(value_type):
+            self.instruction(f"store ptr {src_ptr}, ptr {dst}")
+        elif value_type.kind == "str":
+            tmp = self.owned_str()
+            self.copy_str(tmp, self.list_data(src_ptr), self.list_size(src_ptr))
+            self.release(dst, value_type)
+            self.move(dst, tmp, value_type)
+        elif self.module.is_owned_value(value_type):
+            tmp = self.owned_record(value_type)
+            self.copy_into(tmp, src_ptr, value_type)
+            self.release(dst, value_type)
+            self.move(dst, tmp, value_type)
+        elif zero_size:
+            self.instruction(f"store {self.module.memory_type(value_type)} zeroinitializer, ptr {dst}")
+        else:
+            self.store(self.load(value_type, src_ptr), value_type, dst)
+
+    def match_variant_statement(self, statement: ast.Match, subject_type: ConcreteType) -> None:
+        host_variant = self.program.variants[subject_type.name]
+        vl = variant_layout(subject_type.name, self.module.fields)
+        if self.program.is_place(subject_type):
+            if self.creates(statement.subject):
+                subj_ptr = self.instance(statement.subject, subject_type)
+            else:
+                subj_ptr = self.place_address(statement.subject)
+                assert subj_ptr is not None
+        elif self.module.is_owned_value(subject_type):
+            subj_ptr = self.owned_value_address(statement.subject, subject_type)
+        else:
+            subj_val = self.typed(statement.subject, subject_type)
+            subj_ptr = self.alloca(self.module.memory_type(subject_type))
+            self.store(subj_val, subject_type, subj_ptr)
+        tag_val = self.value(f"load i32, ptr {subj_ptr}")
+        done = self.label("endmatch")
+        case_labels: list[str] = []
+        switch_arms: list[str] = []
+        default_label: str | None = None
+        for case in statement.cases:
+            label = self.label("case")
+            case_labels.append(label)
+            tags, _ = getattr(case, "_vernon_variant_match", ((), ()))
+            if not tags:
+                default_label = label
+                continue
+            for arm_tag in tags:
+                switch_arms.append(f"    i32 {arm_tag}, label %{label}")
+        if default_label is None:
+            unreachable_label = self.label("match_unreachable")
+            switch_default = unreachable_label
+        else:
+            unreachable_label = None
+            switch_default = default_label
+        if switch_arms:
+            self.terminate(f"switch i32 {tag_val}, label %{switch_default} [\n" + "\n".join(switch_arms) + "\n  ]")
+        else:
+            self.jump(switch_default)
+        if unreachable_label is not None:
+            self.start(unreachable_label)
+            self.terminate("unreachable")
+        for label, case in zip(case_labels, statement.cases, strict=True):
+            self.start(label)
+            tags, bindings = getattr(case, "_vernon_variant_match", ((), ()))
+            for var_name, fidx, var_type in bindings:
+                if not tags:
+                    self._bind_from_ptr(var_name, subj_ptr, var_type)
+                else:
+                    arm_tag = tags[0]
+                    arm = host_variant.arms[arm_tag]
+                    payload_ptr = self.value(f"getelementptr inbounds i8, ptr {subj_ptr}, i64 {vl.payload_offset}")
+                    if fidx is None:
+                        self._bind_from_ptr(
+                            var_name,
+                            payload_ptr,
+                            var_type,
+                            zero_size=(vl.arm_layouts[arm_tag].size == 0),
+                        )
+                    else:
+                        arm_layout = layout(arm.type, self.module.fields)
+                        fptr = self.value(
+                            f"getelementptr inbounds i8, ptr {payload_ptr}, i64 {arm_layout.offsets[fidx]}"
+                        )
+                        self._bind_from_ptr(var_name, fptr, var_type)
+            self.block(case.body)
+            if not self.terminated:
+                self.jump(done)
+        self.start(done)
+
+    def owned_value_address(self, node: ast.expr, target_type: ConcreteType, store: bool = False) -> str:
+        """Returns a pointer to an owned value (`Optional[T]` or owning non-place union), materializing temporaries."""
+
+        if isinstance(node, ast.Name) and node.id in self.slots:
+            slot_type = self.info.local_types[node.id]
+            if store or slot_type == target_type:
+                return self.slots[node.id]
+            if slot_type.kind == "optional" and target_type.kind == "variant" and element_of(slot_type) == target_type:
+                return self.value(
+                    f"getelementptr {self.module.memory_type(slot_type)}, ptr {self.slots[node.id]}, i32 0, i32 1"
+                )
+        if isinstance(node, ast.Subscript):
+            container_type = self.info.expression_type(node.value)
+            if store or element_of(container_type) == target_type:
+                if container_type.kind == "list":
+                    return self.list_index(node, self.container(node.value), container_type)
+                if container_type.kind == "dict":
+                    return self.dict_value(node, store=store)
+        if store:
+            return self.container(node)
+        node_type = self.info.expression_type(node)
+        if isinstance(node, ast.IfExp):
+            record = self.owned_record(target_type)
+            then_label, else_label, done = self.label("ifexp"), self.label("ifelse"), self.label("ifend")
+            self.branch_on(self.condition(node.test), then_label, else_label)
+            for label, branch in ((then_label, node.body), (else_label, node.orelse)):
+                self.start(label)
+                self.store_owned_value(record, branch, target_type)
+                self.jump(done)
+            self.start(done)
+            return record
+        if target_type.kind == "optional":
+            inner = element_of(target_type)
+            if node_type.kind == "none":
+                return self.owned_record(target_type)
+            if node_type != target_type:
+                record = self.owned_record(target_type)
+                inner_ptr = self.value(
+                    f"getelementptr {self.module.memory_type(target_type)}, ptr {record}, i32 0, i32 1"
+                )
+                if inner.kind == "str":
+                    data, size = self.str_operand(node)
+                    self.copy_str(inner_ptr, data, size)
+                else:
+                    self.store_owned_value(inner_ptr, node, inner)
+                self.instruction(f"store i8 1, ptr {record}")
+                return record
+        if target_type.kind == "variant" and node_type != target_type:
+            record = self.owned_record(target_type)
+            self.store_union_upcast(record, node, target_type)
+            return record
+        if isinstance(node, ast.Call):
+            if (
+                isinstance(node.func, ast.Attribute)
+                and id(node.func.value) in self.info.expressions
+                and self.info.expression_type(node.func.value).kind == "dict"
+                and node.func.attr in {"get", "pop"}
+            ):
+                container = node.func.value
+                method = node.func.attr
+                dict_type = self.info.expression_type(container)
+                key = self.dict_key(node.args[0], dict_type)
+                index = self.dict_call("Find", container, key)
+                record = self.owned_record(target_type)
+                self.release(record, target_type)
+                if len(node.args) == 1:
+                    self.fail_if(self.value(f"icmp slt i64 {index}, 0"), HostStatus.KEY_NOT_FOUND)
+                    self.copy_into(record, self.dict_member(container, index, 2), target_type)
+                    if method == "pop":
+                        self.release(self.dict_member(container, index, 2), target_type)
+                        self.dict_call("Remove", container, key, self.allocator())
+                    return record
+                hit, miss, done = self.label("dicthit"), self.label("dictmiss"), self.label("dictend")
+                self.branch_on(self.value(f"icmp sge i64 {index}, 0"), hit, miss)
+                self.start(hit)
+                self.copy_into(record, self.dict_member(container, index, 2), target_type)
+                if method == "pop":
+                    self.release(self.dict_member(container, index, 2), target_type)
+                    self.dict_call("Remove", container, key, self.allocator())
+                self.jump(done)
+                self.start(miss)
+                self.store_owned_value(record, node.args[1], target_type)
+                self.jump(done)
+                self.start(done)
+                return record
+            callee = self.program.functions[_call_name(node)]
+            record = self.owned_record(target_type)
+            self.release(record, target_type)
+            self.function_call(callee, node, record)
+            return record
+        return self.container(node)
+
+    def store_owned_value(self, dest: str, value: ast.expr, target_type: ConcreteType) -> None:
+        """Evaluates `value` into a fresh owned record, releases `dest`, and moves it in (alias-safe)."""
+
+        tmp = self.owned_record(target_type)
+        self.release(tmp, target_type)
+        value_type = self.info.expression_type(value)
+        if isinstance(value, ast.IfExp):
+            then_label, else_label, done = self.label("ifexp"), self.label("ifelse"), self.label("ifend")
+            self.branch_on(self.condition(value.test), then_label, else_label)
+            for label, branch in ((then_label, value.body), (else_label, value.orelse)):
+                self.start(label)
+                self.store_owned_value(tmp, branch, target_type)
+                self.jump(done)
+            self.start(done)
+        elif target_type.kind == "optional" and value_type.kind == "none":
+            pass
+        elif target_type.kind == "optional" and value_type != target_type:
+            inner = element_of(target_type)
+            inner_ptr = self.value(f"getelementptr {self.module.memory_type(target_type)}, ptr {tmp}, i32 0, i32 1")
+            if inner.kind == "str":
+                data, size = self.str_operand(value)
+                self.copy_str(inner_ptr, data, size)
+            else:
+                self.store_owned_value(inner_ptr, value, inner)
+            self.instruction(f"store i8 1, ptr {tmp}")
+        elif target_type.kind == "variant" and value_type != target_type:
+            self.store_union_upcast(tmp, value, target_type)
+        elif (
+            isinstance(value, ast.Call)
+            and _call_name(value) in self.program.functions
+            and self.info.expression_type(value) == target_type
+        ):
             callee = self.program.functions[_call_name(value)]
             self.function_call(callee, value, tmp)
         else:
-            source = self.optional_str_address(value)
-            self.copy_into(tmp, source, opt_str)
-        self.release(dest, opt_str)
-        self.move(dest, tmp, opt_str)
+            source = self.owned_value_address(value, target_type)
+            self.copy_into(tmp, source, target_type)
+        self.release(dest, target_type)
+        self.move(dest, tmp, target_type)
 
-    def assign_optional_str(self, target: ast.expr, value: ast.expr) -> None:
-        opt_str = ConcreteType("optional", "Optional", (ConcreteType("str", "str"),))
-        tmp = self.owned_record(opt_str)
-        self.store_optional_str(tmp, value)
-        dest = self.optional_str_address(target, store=True)
-        self.release(dest, opt_str)
-        self.move(dest, tmp, opt_str)
+    def assign_owned_value(self, target: ast.expr, value: ast.expr, target_type: ConcreteType) -> None:
+        tmp = self.owned_record(target_type)
+        self.store_owned_value(tmp, value, target_type)
+        dest = self.owned_value_address(target, target_type, store=True)
+        self.release(dest, target_type)
+        self.move(dest, tmp, target_type)
 
     def optional_has_value(self, node: ast.expr) -> str:
         value_type = self.info.expression_type(node)
@@ -3419,13 +3843,15 @@ class _FunctionEmitter:
         if value_type.kind != "optional":
             if value_type.kind == "str":
                 self.str_operand(node)
+            elif self.module.is_owned_value(value_type):
+                self.owned_value_address(node, value_type)
             else:
                 self.expression(node)
             return "true"
         if _is_niche_opt(value_type):
             return self.value(f"icmp ne i64 {self.expression(node)}, 0")
-        if _is_owned_opt(value_type):
-            ptr = self.optional_str_address(node)
+        if self.module.is_owned_value(value_type):
+            ptr = self.owned_value_address(node, value_type)
             tag = self.value(f"load i8, ptr {ptr}")
             return self.value(f"icmp ne i8 {tag}, 0")
         return self.extract(self.expression(node), value_type, 0)
@@ -3437,9 +3863,9 @@ class _FunctionEmitter:
             right = self.typed(right_node, opt_type)
             return self.value(f"icmp eq i64 {left}, {right}")
         slot = self.alloca("i1")
-        if _is_owned_opt(opt_type):
-            l_ptr = self.optional_str_address(left_node)
-            r_ptr = self.optional_str_address(right_node)
+        if self.module.is_owned_value(opt_type):
+            l_ptr = self.owned_value_address(left_node, opt_type)
+            r_ptr = self.owned_value_address(right_node, opt_type)
             l_has = self.value(f"icmp ne i8 {self.value(f'load i8, ptr {l_ptr}')}, 0")
             r_has = self.value(f"icmp ne i8 {self.value(f'load i8, ptr {r_ptr}')}, 0")
             both = self.value(f"and i1 {l_has}, {r_has}")
@@ -3448,12 +3874,9 @@ class _FunctionEmitter:
             self.branch_on(both, cmp_label, fast_label)
             self.start(cmp_label)
             mem = self.module.memory_type(opt_type)
-            l_str = self.value(f"getelementptr {mem}, ptr {l_ptr}, i32 0, i32 1")
-            r_str = self.value(f"getelementptr {mem}, ptr {r_ptr}, i32 0, i32 1")
-            eq = self.value(
-                f"call i1 {self.module.str_equal_function()}(ptr {self.list_data(l_str)}, i64 {self.list_size(l_str)}, "
-                f"ptr {self.list_data(r_str)}, i64 {self.list_size(r_str)})"
-            )
+            l_in = self.value(f"getelementptr {mem}, ptr {l_ptr}, i32 0, i32 1")
+            r_in = self.value(f"getelementptr {mem}, ptr {r_ptr}, i32 0, i32 1")
+            eq = self._ptrs_equal(l_in, r_in, inner)
             self.instruction(f"store i1 {eq}, ptr {slot}")
             self.jump(done)
             self.start(fast_label)
@@ -3481,11 +3904,100 @@ class _FunctionEmitter:
         self.start(done)
         return self.value(f"load i1, ptr {slot}")
 
+    def _ptrs_equal(self, l_ptr: str, r_ptr: str, value_type: ConcreteType) -> str:
+        """Structural equality on two pointers holding `value_type` (including str, Optional, and Variant)."""
+
+        if value_type.kind == "str":
+            return self.value(
+                f"call i1 {self.module.str_equal_function()}(ptr {self.list_data(l_ptr)}, i64 {self.list_size(l_ptr)}, "
+                f"ptr {self.list_data(r_ptr)}, i64 {self.list_size(r_ptr)})"
+            )
+        if value_type.kind == "variant":
+            return self.variant_ptrs_equal(l_ptr, r_ptr, value_type)
+        if value_type.kind == "optional":
+            inner = element_of(value_type)
+            if _is_niche_opt(value_type):
+                lv = self.value(f"load i64, ptr {l_ptr}")
+                rv = self.value(f"load i64, ptr {r_ptr}")
+                return self.value(f"icmp eq i64 {lv}, {rv}")
+            slot = self.alloca("i1")
+            l_has = self.value(f"icmp ne i8 {self.value(f'load i8, ptr {l_ptr}')}, 0")
+            r_has = self.value(f"icmp ne i8 {self.value(f'load i8, ptr {r_ptr}')}, 0")
+            both = self.value(f"and i1 {l_has}, {r_has}")
+            neither = self.value(f"and i1 {self.value(f'xor i1 {l_has}, true')}, {self.value(f'xor i1 {r_has}, true')}")
+            cmp_label, fast_label, done = self.label("oeq"), self.label("ofast"), self.label("odone")
+            self.branch_on(both, cmp_label, fast_label)
+            self.start(cmp_label)
+            mem = self.module.memory_type(value_type)
+            l_in = self.value(f"getelementptr {mem}, ptr {l_ptr}, i32 0, i32 1")
+            r_in = self.value(f"getelementptr {mem}, ptr {r_ptr}, i32 0, i32 1")
+            self.instruction(f"store i1 {self._ptrs_equal(l_in, r_in, inner)}, ptr {slot}")
+            self.jump(done)
+            self.start(fast_label)
+            self.instruction(f"store i1 {neither}, ptr {slot}")
+            self.jump(done)
+            self.start(done)
+            return self.value(f"load i1, ptr {slot}")
+        return self.value_equal(self.load(value_type, l_ptr), self.load(value_type, r_ptr), value_type)
+
+    def variant_ptrs_equal(self, l_ptr: str, r_ptr: str, variant_type: ConcreteType) -> str:
+        host_variant = self.program.variants[variant_type.name]
+        vl = variant_layout(variant_type.name, self.module.fields)
+        slot = self.alloca("i1")
+        l_tag = self.value(f"load i32, ptr {l_ptr}")
+        r_tag = self.value(f"load i32, ptr {r_ptr}")
+        same_tag = self.value(f"icmp eq i32 {l_tag}, {r_tag}")
+        dispatch, neq, done = self.label("veq_tag"), self.label("veq_neq"), self.label("veq_done")
+        self.branch_on(same_tag, dispatch, neq)
+        self.start(neq)
+        self.instruction(f"store i1 false, ptr {slot}")
+        self.jump(done)
+        self.start(dispatch)
+        arm_labels = [self.label(f"veq_arm{arm.tag}") for arm in host_variant.arms]
+        default_lbl = self.label("veq_default")
+        cases = "\n".join(
+            f"    i32 {arm.tag}, label %{lbl}" for arm, lbl in zip(host_variant.arms, arm_labels, strict=True)
+        )
+        self.terminate(f"switch i32 {l_tag}, label %{default_lbl} [\n{cases}\n  ]")
+        self.start(default_lbl)
+        self.instruction(f"store i1 false, ptr {slot}")
+        self.jump(done)
+        for arm, lbl in zip(host_variant.arms, arm_labels, strict=True):
+            self.start(lbl)
+            if vl.arm_layouts[arm.tag].size == 0:
+                eq = "true"
+            else:
+                lp = self.value(f"getelementptr inbounds i8, ptr {l_ptr}, i64 {vl.payload_offset}")
+                rp = self.value(f"getelementptr inbounds i8, ptr {r_ptr}, i64 {vl.payload_offset}")
+                eq = self._ptrs_equal(lp, rp, arm.type)
+            self.instruction(f"store i1 {eq}, ptr {slot}")
+            self.jump(done)
+        self.start(done)
+        return self.value(f"load i1, ptr {slot}")
+
+    def variant_equal(self, left_node: ast.expr, right_node: ast.expr, variant_type: ConcreteType) -> str:
+        if self.module.is_owned_value(variant_type):
+            l_ptr = self.owned_value_address(left_node, variant_type)
+            r_ptr = self.owned_value_address(right_node, variant_type)
+        else:
+            mem = self.module.memory_type(variant_type)
+            l_ptr = self.alloca(mem)
+            r_ptr = self.alloca(mem)
+            self.store(self.typed(left_node, variant_type), variant_type, l_ptr)
+            self.store(self.typed(right_node, variant_type), variant_type, r_ptr)
+        return self.variant_ptrs_equal(l_ptr, r_ptr, variant_type)
+
     def value_equal(self, left: str, right: str, value_type: ConcreteType) -> str:
         if value_type.kind == "scalar":
             return self.compare_scalar("eq", left, right, value_type.name)
         if value_type.kind in {"handle", "enum"}:
             return self.value(f"icmp eq {self.module.memory_type(value_type)} {left}, {right}")
+        if value_type.kind in {"variant", "optional"}:
+            mem = self.module.memory_type(value_type)
+            lp, rp = self.alloca(mem), self.alloca(mem)
+            self.store(left, value_type, lp)
+            self.store(right, value_type, rp)
+            return self._ptrs_equal(lp, rp, value_type)
         acc = "true"
         for index, member in enumerate(self.member_types(value_type)):
             item_eq = self.value_equal(
@@ -3879,7 +4391,7 @@ class _FunctionEmitter:
         self.instruction(f"store i64 0, ptr {size_pointer}")
         for index, item in enumerate(display.elts):
             if self.program.is_place(element):
-                source = self.instance(item)
+                source = self.instance(item, element)
                 slot = self.list_element(built, list_type, str(index))
                 self.move(slot, source, element)
                 self.instruction(f"store i64 {index + 1}, ptr {size_pointer}")
@@ -3889,11 +4401,11 @@ class _FunctionEmitter:
                 self.instruction(f"store %vh.list zeroinitializer, ptr {slot}")
                 self.instruction(f"store i64 {index + 1}, ptr {size_pointer}")
                 self.copy_str(slot, data, str_size)
-            elif _is_owned_opt(element):
+            elif self.module.is_owned_value(element):
                 slot = self.list_element(built, list_type, str(index))
                 self.instruction(f"store {self.module.memory_type(element)} zeroinitializer, ptr {slot}")
                 self.instruction(f"store i64 {index + 1}, ptr {size_pointer}")
-                self.store_optional_str(slot, item)
+                self.store_owned_value(slot, item, element)
             else:
                 value = self.typed(item, element)
                 slot = self.list_element(built, list_type, str(index))
@@ -3926,14 +4438,14 @@ class _FunctionEmitter:
             else:
                 key_ptr = self.dict_key(key_node, dict_type)
             if self.program.is_place(element):
-                val_source = self.instance(val_node)
+                val_source = self.instance(val_node, element)
             elif element.kind == "str":
                 val_source = self.owned_str()
                 v_data, v_size = self.str_operand(val_node)
                 self.copy_str(val_source, v_data, v_size)
-            elif _is_owned_opt(element):
+            elif self.module.is_owned_value(element):
                 val_source = self.owned_record(element)
-                self.store_optional_str(val_source, val_node)
+                self.store_owned_value(val_source, val_node, element)
             else:
                 val_source = self.typed(val_node, element)
             out = self.alloca("i64")
@@ -3947,7 +4459,7 @@ class _FunctionEmitter:
             dest = self.value(f"getelementptr {entry_type}, ptr {entry}, i32 0, i32 2")
             if self.module.owns_memory(element):
                 self.release(dest, element)
-            if self.program.is_place(element) or element.kind == "str" or _is_owned_opt(element):
+            if self.program.is_place(element) or element.kind == "str" or self.module.is_owned_value(element):
                 self.move(dest, val_source, element)
             else:
                 self.store(val_source, element, dest)
@@ -4095,6 +4607,10 @@ class _FunctionEmitter:
             if member_type.kind == "str":
                 # The key is copied, as Python binds the key object: the body may remove it from the dict.
                 self.copy_str(self.slots[name], self.list_data(pointer), self.list_size(pointer))
+                continue
+            if self.module.is_owned_value(member_type):
+                self.release(self.slots[name], member_type)
+                self.copy_into(self.slots[name], pointer, member_type)
                 continue
             if self.program.is_place(member_type):
                 self.instruction(f"store ptr {pointer}, ptr {self.slots[name]}")
@@ -4651,6 +5167,9 @@ class _FunctionEmitter:
         if common.kind == "optional":
             equal = self.optional_equal(node.left, node.comparators[0], common)
             return equal if operation == "eq" else self.value(f"xor i1 {equal}, true")
+        if common.kind == "variant":
+            equal = self.variant_equal(node.left, node.comparators[0], common)
+            return equal if operation == "eq" else self.value(f"xor i1 {equal}, true")
         if self.info.expression_type(node.left).kind == "str":
             if operation in {"eq", "noteq"}:
                 equal = self.str_equal(node.left, node.comparators[0])
@@ -4941,8 +5460,8 @@ class _FunctionEmitter:
                 arguments.append(f"ptr {view}")
                 continue
             if self.program.is_place(parameter):
-                if self.creates(argument):
-                    address = self.instance(argument)
+                if self.info.expression_type(argument) != parameter or self.creates(argument):
+                    address = self.instance(argument, parameter)
                     temporaries.append((address, parameter))
                 else:
                     address = self.place_address(argument)
@@ -4952,9 +5471,9 @@ class _FunctionEmitter:
             if parameter.kind in {"list", "dict"}:
                 arguments.append(f"ptr {self.container(argument)}")
                 continue
-            if _is_owned_opt(parameter):
+            if self.module.is_owned_value(parameter):
                 tmp = self.owned_record(parameter)
-                self.store_optional_str(tmp, argument)
+                self.store_owned_value(tmp, argument, parameter)
                 arguments.append(f"ptr {tmp}")
                 continue
             value = self.typed(argument, parameter)
@@ -4965,7 +5484,7 @@ class _FunctionEmitter:
         out_result = callee.result is not None and (
             self.program.is_place(callee.result)
             or callee.result.kind in {"str", "list", "dict"}
-            or _is_owned_opt(callee.result)
+            or self.module.is_owned_value(callee.result)
         )
         assert (out is not None) == out_result, "a class or str result is built where the caller says"
         if callee.result is not None:
@@ -4995,7 +5514,7 @@ class _FunctionEmitter:
             zip(node.args, extern.parameters, lowerings, strict=False)
         ):
             if self.program.is_place(parameter):
-                address = self.instance(argument)
+                address = self.instance(argument, parameter)
                 moved.append((address, parameter))
                 arguments.append(f"ptr {address}")
                 continue
@@ -5365,18 +5884,36 @@ def _const_int_slice(node: ast.AST) -> int:
     raise TypeError(f"tuple index must be an integer literal, got {type(node).__name__}")
 
 
+def _program_owns_value(value_type: ConcreteType, program: HostProgram) -> bool:
+    if value_type.kind == "optional":
+        inner = element_of(value_type)
+        return inner.kind in OWNED_KINDS or _program_owns_value(inner, program)
+    if value_type.kind == "variant":
+        hv = program.variants.get(value_type.name)
+        if hv is None:
+            return False
+        return any(arm.type.kind in OWNED_KINDS or _program_owns_value(arm.type, program) for arm in hv.arms)
+    if value_type.kind == "struct":
+        hs = program.structs.get(value_type.name)
+        if hs is None:
+            return False
+        return any(ft.kind in OWNED_KINDS or _program_owns_value(ft, program) for _, ft in hs.fields)
+    return False
+
+
 def _owns_records(info: HostFunctionInfo, program: HostProgram) -> bool:
     """Whether a function needs records of its own: a str, storage, list or dict local, an instance an owned local
     or a temporary holds, or a str expression other than a literal, which an f-string or + builds into, or which a
     field is copied into before a call could change it."""
 
     if any(
-        value_type.kind in _OWNED_LOCAL_KINDS or _is_owned_opt(value_type) for value_type in info.local_types.values()
+        value_type.kind in _OWNED_LOCAL_KINDS or _program_owns_value(value_type, program)
+        for value_type in info.local_types.values()
     ):
         return True
-    if info.result is not None and _is_owned_opt(info.result):
+    if info.result is not None and _program_owns_value(info.result, program):
         return True
-    if any(_is_owned_opt(t) for _, t in info.parameters):
+    if any(_program_owns_value(t, program) for _, t in info.parameters):
         return True
     if "owned" in info.class_locals.values():
         return True
@@ -5390,20 +5927,52 @@ def _owns_records(info: HostFunctionInfo, program: HostProgram) -> bool:
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in program.externs:
             if any(parameter.kind == "dict" for _, parameter in program.externs[node.func.id].parameters):
                 return True
+        if isinstance(node, ast.Call):
+            callee_name = _call_name(node)
+            if callee_name in program.functions and any(
+                _program_owns_value(pt, program) for _, pt in program.functions[callee_name].parameters
+            ):
+                return True
         if (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
             and node.func.attr == "append"
             and id(node.func.value) in info.expressions
             and info.expression_type(node.func.value).kind == "list"
-            and element_of(info.expression_type(node.func.value)).kind == "str"
+            and (
+                element_of(info.expression_type(node.func.value)).kind == "str"
+                or _program_owns_value(element_of(info.expression_type(node.func.value)), program)
+            )
         ):
             return True
         if (
             isinstance(node, ast.Assign)
+            and isinstance(node.targets[0], ast.Attribute)
+            and id(node.targets[0].value) in info.expressions
+        ):
+            base_t = info.expression_type(node.targets[0].value)
+            if base_t.kind == "struct" and base_t.name in program.structs:
+                ft = dict(program.structs[base_t.name].fields).get(node.targets[0].attr)
+                if ft is not None and _program_owns_value(ft, program):
+                    return True
+        if (
+            isinstance(node, ast.Assign)
+            and isinstance(node.targets[0], ast.Subscript)
+            and id(node.targets[0].value) in info.expressions
+        ):
+            base_t = info.expression_type(node.targets[0].value)
+            if base_t.kind in {"list", "dict"} and (
+                element_of(base_t).kind == "str" or _program_owns_value(element_of(base_t), program)
+            ):
+                return True
+        if (
+            isinstance(node, ast.Assign)
             and isinstance(node.targets[0], ast.Subscript)
             and id(node.value) in info.expressions
-            and info.expression_type(node.value).kind == "str"
+            and (
+                info.expression_type(node.value).kind == "str"
+                or _program_owns_value(info.expression_type(node.value), program)
+            )
         ):
             return True
         if id(node) not in info.expressions:
@@ -5411,7 +5980,7 @@ def _owns_records(info: HostFunctionInfo, program: HostProgram) -> bool:
         value_type = info.expression_type(node)  # type: ignore[arg-type]
         if value_type.kind == "str":
             return not isinstance(node, ast.Constant)
-        if _is_owned_opt(value_type):
+        if _program_owns_value(value_type, program):
             return True
         # A container copy and an extern's container result are built in records of the function's own.
         if isinstance(node, ast.Call) and value_type.kind in {"list", "dict"}:

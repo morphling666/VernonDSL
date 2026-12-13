@@ -16,11 +16,11 @@ from pathlib import Path
 from typing import Any
 
 from ..diagnostics import CompileError, node_location
-from ..frontend.model import ConcreteType, LValue, TypedStatement, is_abi_stable_value
+from ..frontend.model import ConcreteType, LValue, TypedStatement, is_abi_stable_value, variant_member_label
 from ..frontend.monomorphize import infer_and_monomorphize_helpers
-from ..frontend.type_parser import TypeParser
+from ..frontend.type_parser import TypeParser, extract_union_alias, split_union_operands
 from ..frontend.type_rules import is_pure_ssa_value, is_struct_field
-from ..frontend.type_solver import common_type
+from ..frontend.type_solver import can_convert, common_type
 from ..language.ast_utils import (
     call_name,
     decorator_name,
@@ -34,7 +34,14 @@ from ..language.syntax import STORAGE_CREATIONS, VALUE_CONSTRUCTORS
 from ..module_graph import load_project
 from ..shader_contracts import DEVICE_ONLY_OPERATION_NAMES
 from ..struct_methods import method_tables, normalize_struct_methods
-from .classes import generic_parameter, is_host_class, lower_host_classes, method_table, parse_metadata
+from .classes import (
+    _split_annotation,
+    generic_parameter,
+    is_host_class,
+    lower_host_classes,
+    method_table,
+    parse_metadata,
+)
 from .format_spec import parse_format_spec, spec_text, value_kind
 from .layout import OWNED_KINDS, TRANSFERRED_KINDS, layout
 from .model import (
@@ -47,6 +54,8 @@ from .model import (
     HostHandle,
     HostProgram,
     HostStruct,
+    HostVariant,
+    HostVariantArm,
     Metadata,
     reached_nodes,
 )
@@ -103,6 +112,7 @@ class _HostContext:
         self.structs: dict[str, tuple] = {}
         self.handles: set[str] = set()
         self.enums: set[str] = set()
+        self.variants: set[str] = set()
 
     def error(self, node: ast.AST, message: str) -> CompileError:
         return CompileError(message, node_location(node, self.filename))
@@ -156,16 +166,26 @@ def _parse_effect(context: _HostContext, node: ast.AST, value: str) -> HostEffec
         raise context.error(node, str(error)) from None
 
 
-def load_host_program(source_path: str | Path, entry: str) -> HostProgram:
+def _canonical_specializations(specializations: Any) -> tuple[Any, ...]:
+    if specializations is None:
+        return ()
+    if isinstance(specializations, tuple):
+        return specializations
+    from ..types import specialization_key
+
+    return specialization_key(specializations)
+
+
+def load_host_program(source_path: str | Path, entry: str, *, specializations: Any = None) -> HostProgram:
     """The `@host` function `entry` of `source_path` with everything it reaches."""
 
-    return _load(Path(source_path).resolve(), entry)
+    return _load(Path(source_path).resolve(), entry, specializations=_canonical_specializations(specializations))
 
 
-def load_host_module(source_path: str | Path) -> HostProgram:
+def load_host_module(source_path: str | Path, *, specializations: Any = None) -> HostProgram:
     """Every `@host` function and class `source_path` defines, exported together with what they reach."""
 
-    return _load(Path(source_path).resolve(), None)
+    return _load(Path(source_path).resolve(), None, specializations=_canonical_specializations(specializations))
 
 
 def load_host_library(source_path: str | Path) -> tuple[HostProgram, tuple[str, ...]]:
@@ -187,8 +207,16 @@ def load_host_library(source_path: str | Path) -> tuple[HostProgram, tuple[str, 
     return replace(program, externs=externs), generic_signatures
 
 
-def _root_exports(path: Path) -> tuple[list[str], list[str]]:
-    """The names of the `@host` functions and classes the file itself defines, in source order."""
+def _is_generic_class(node: ast.ClassDef) -> bool:
+    return any(
+        (isinstance(base, ast.Subscript) and (dotted_name(base.value) or "").split(".")[-1] == "Generic")
+        or (dotted_name(base) or "").split(".")[-1] == "Generic"
+        for base in node.bases
+    )
+
+
+def _root_exports(path: Path) -> tuple[list[str], list[str], list[str]]:
+    """The names of the `@host` functions, concrete classes, and generic class templates the file itself defines."""
 
     tree = ast.parse(path.read_text(encoding="utf-8"), str(path))
     functions = [
@@ -196,8 +224,9 @@ def _root_exports(path: Path) -> tuple[list[str], list[str]]:
         for node in tree.body
         if isinstance(node, ast.FunctionDef) and any(decorator_name(item) == "host" for item in node.decorator_list)
     ]
-    classes = [node.name for node in tree.body if is_host_class(node)]
-    return functions, classes
+    classes = [node.name for node in tree.body if is_host_class(node) and not _is_generic_class(node)]
+    generic_classes = [node.name for node in tree.body if is_host_class(node) and _is_generic_class(node)]
+    return functions, classes, generic_classes
 
 
 def _check_python_imports(module: ast.Module, python_imports: Mapping[str, str], filename: str) -> None:
@@ -234,7 +263,15 @@ def _check_python_imports(module: ast.Module, python_imports: Mapping[str, str],
                     node_location(value, filename),
                 )
             if source is not None and not (
-                value.id in (_INTRINSICS | {"tensor", "storage"}) and source == "vernon_dsl"
+                (
+                    value.id
+                    in (_INTRINSICS | {"tensor", "storage", "const", "static", "When", "feature", "specialization"})
+                    and source == "vernon_dsl"
+                )
+                or (
+                    value.id in {"Generic", "Protocol", "TypeVar", "Self", "Optional", "Annotated", "Final"}
+                    and source == "typing"
+                )
             ):
                 raise CompileError(
                     f"'{value.id}' comes from '{python_imports[value.id]}', which is not a Host source: Host code "
@@ -294,12 +331,17 @@ def load_generic_externs(source_path: str | Path) -> tuple[HostExtern, ...]:
 
 
 def _load(
-    path: Path, entry: str | None, *, library: bool = False, generics: list[HostExtern] | None = None
+    path: Path,
+    entry: str | None,
+    *,
+    library: bool = False,
+    generics: list[HostExtern] | None = None,
+    specializations: tuple[Any, ...] = (),
 ) -> HostProgram:
     """`library` loads a `vd.library` module for its identity: it needs no `@host` exports, and its externs keep
     their declared schemas, since the identity is what their schema would become."""
 
-    project = load_project(path, (), entry)
+    project = load_project(path, specializations, entry)
     _check_python_imports(project.module, project.python_imports, str(path))
     module = copy.deepcopy(project.module) if generics is not None else project.module
     detach_shared_nodes(module)
@@ -309,6 +351,13 @@ def _load(
         for node in module.body
         if isinstance(node, ast.ClassDef) and any(decorator_name(item) == "enum" for item in node.decorator_list)
     }
+    union_alias_entries: list[tuple[str, ast.expr, ast.stmt, Metadata]] = []
+    for node in module.body:
+        extracted = extract_union_alias(node)
+        if extracted is not None:
+            alias_name, rhs = extracted
+            clean_rhs, alias_meta = _split_annotation(str(path), rhs)
+            union_alias_entries.append((alias_name, clean_rhs, node, alias_meta))
     strip_docstrings(module)
     module = normalize_struct_methods(module, str(path))
     module._vernon_methods = {
@@ -323,6 +372,9 @@ def _load(
     structs: dict[str, HostStruct] = {}
     handles: dict[str, HostHandle] = {}
     enums: dict[str, HostEnum] = {}
+    variants: dict[str, HostVariant] = {}
+    for alias_name, _, _, _ in union_alias_entries:
+        context.variants.add(alias_name)
     class_nodes = [node for node in module.body if isinstance(node, ast.ClassDef)]
     for node in class_nodes:
         kinds = {decorator_name(item) for item in node.decorator_list}
@@ -378,23 +430,52 @@ def _load(
             else (),
         )
 
+    variants = _resolve_union_aliases(context, parser, union_alias_entries)
+
     # Value checks see a container field as its record of u64s: only classes hold them, and their fields are
     # checked one by one below.
     def record(value_type: ConcreteType) -> ConcreteType:
         words = layout(value_type, lambda name: ()).size // 8
         return ConcreteType("tensor", "Tensor", (ConcreteType("scalar", "u64"), words))
 
+    type_nodes: dict[str, ast.AST] = {node.name: node for node in class_nodes}
+    for alias_name, _, stmt, _ in union_alias_entries:
+        type_nodes[alias_name] = stmt
+    _reject_containment_cycles(context, structs, variants, type_nodes)
+
+    def _type_owns(value_type: ConcreteType) -> bool:
+        if value_type.kind in OWNED_KINDS:
+            return True
+        if value_type.kind == "optional":
+            return _type_owns(element_of(value_type))
+        if value_type.kind == "struct" and value_type.name in structs:
+            return any(_type_owns(ft) for _, ft in structs[value_type.name].fields)
+        if value_type.kind == "variant":
+            return any(_type_owns(arm.type) for arm in variants[value_type.name].arms)
+        return False
+
+    owning_variants = frozenset(
+        name for name, variant_info in variants.items() if any(_type_owns(arm.type) for arm in variant_info.arms)
+    )
+    place_names = frozenset(name for name, item in structs.items() if item.place)
+    place_variants = frozenset(
+        name
+        for name, variant_info in variants.items()
+        if any(arm.type.kind == "struct" and arm.type.name in place_names for arm in variant_info.arms)
+    )
+    non_value_variants = owning_variants | place_variants
+
     def abi_field(value: ConcreteType) -> ConcreteType:
         if value.kind in OWNED_KINDS:
             return record(value)
+        if value.kind == "variant" and value.name in non_value_variants:
+            return ConcreteType("scalar", "u64")
         if value.kind == "optional":
             inner = element_of(value)
             if inner.kind == "handle":
                 return inner
             return ConcreteType("tuple", "Tuple", (ConcreteType("scalar", "bool"), abi_field(inner)))
         return value
-
-    place_names = frozenset(name for name, item in structs.items() if item.place)
 
     def raw_struct_field_types(name: str) -> tuple[ConcreteType, ...]:
         return tuple(value for _, value in structs[name].fields)
@@ -404,14 +485,38 @@ def _load(
 
     struct_field_types.raw_fields = raw_struct_field_types  # type: ignore[attr-defined]
     struct_field_types.place_names = place_names  # type: ignore[attr-defined]
+    struct_field_types.owning_variants = non_value_variants  # type: ignore[attr-defined]
 
     def contains_place(value_type: ConcreteType) -> bool:
         if value_type.kind == "tensor":
             element = value_type.arguments[0]
             return isinstance(element, ConcreteType) and contains_place(element)
+        if value_type.kind == "variant":
+            return value_type.name in place_variants
         return value_type.kind == "struct" and structs[value_type.name].place
 
-    _reject_containment_cycles(context, structs, class_nodes)
+    for alias_name, _, stmt, _ in union_alias_entries:
+        variant_info = variants[alias_name]
+        for arm in variant_info.arms:
+            mtype = arm.type
+            if mtype.kind in {"str", "enum", "handle"}:
+                continue
+            if mtype.kind == "scalar":
+                if mtype.name == "f16":
+                    raise context.error(stmt, f"union '{alias_name}' member cannot be f16; f16 is device-only")
+                continue
+            if mtype.kind == "struct":
+                continue
+            if mtype.kind == "tensor":
+                elem = element_of(mtype)
+                if is_pure_ssa_value(elem, raw_struct_field_types, host_only_structs=place_names, allow_f16=False):
+                    continue
+            raise context.error(
+                stmt,
+                f"union '{alias_name}' member '{mtype.spelling}' is not a permitted union member type "
+                "(permitted: @vd.struct, @vd.host class, scalar, str, @vd.enum, @vd.handle, fixed-shape Vector/Matrix/Tensor)",
+            )
+
     for node in class_nodes:
         if node.name not in structs:
             continue
@@ -420,13 +525,21 @@ def _load(
         for field_name, field_type in owner.fields:
             annotation = lowered.annotations.get(node.name, {}).get(field_name, node)
             if field_type.kind == "optional":
-                if element_of(field_type).kind == "str" and not owner.place:
+                if (_type_owns(element_of(field_type)) or contains_place(element_of(field_type))) and not owner.place:
                     raise context.error(
                         annotation,
                         f"{kind} field '{node.name}.{field_name}' cannot be {field_type.spelling}: only mutable "
-                        "@vd.host class instances own memory",
+                        "@vd.host class instances own memory or hold @vd.host classes",
                     )
                 _check_optional(context, annotation, field_type, struct_field_types, contains_place)
+                continue
+            if field_type.kind == "variant":
+                if field_type.name in non_value_variants and not owner.place:
+                    raise context.error(
+                        annotation,
+                        f"{kind} field '{node.name}.{field_name}' cannot be owning/place union {field_type.spelling}: "
+                        "only mutable @vd.host class instances own memory or hold @vd.host classes",
+                    )
                 continue
             if field_type.kind in OWNED_KINDS:
                 if not owner.place:
@@ -449,7 +562,9 @@ def _load(
                     _check_container(context, annotation, field_type, struct_field_types, contains_place)
                 continue
             if not owner.place:
-                if not is_struct_field(field_type, raw_struct_field_types, place_structs=place_names):
+                if not is_struct_field(
+                    field_type, raw_struct_field_types, place_structs=place_names | non_value_variants
+                ):
                     if contains_place(field_type):
                         raise context.error(
                             annotation,
@@ -459,7 +574,8 @@ def _load(
                     raise context.error(
                         annotation,
                         f"Struct field '{node.name}.{field_name}' must be an immutable Host Value "
-                        f"(Pure SSA, @handle, @struct, or Optional of them); {field_type.spelling} is not one",
+                        f"(Pure SSA, @handle, @struct, non-owning union, or Optional of them); "
+                        f"{field_type.spelling} is not one",
                     )
                 continue
             if not _host_value(field_type, struct_field_types):
@@ -525,6 +641,8 @@ def _load(
                 )
             effect = HostEffect.PURE
         declared_effects[node.name] = (kind, effect)
+        if getattr(node, "_vernon_generic_typevars", ()):
+            continue
         for argument in node.args.args:
             if argument.annotation is None:
                 if kind == "host":
@@ -535,7 +653,7 @@ def _load(
                 _check_container(context, argument.annotation, annotated.type, struct_field_types, contains_place)
             elif kind == "host" and annotated.type.kind == "optional":
                 _check_optional(context, argument.annotation, annotated.type, struct_field_types, contains_place)
-            elif not (kind == "host" and annotated.type.kind == "str"):
+            elif not (kind == "host" and annotated.type.kind in {"str", "variant"}):
                 _require_host_value(context, argument.annotation, annotated.type, struct_field_types)
             if annotated.metadata:
                 raise context.error(argument.annotation, "Host arguments carry no interface metadata")
@@ -548,7 +666,7 @@ def _load(
                 _check_container(context, node.returns, result_type, struct_field_types, contains_place)
             elif kind == "host" and result_type.kind == "optional":
                 _check_optional(context, node.returns, result_type, struct_field_types, contains_place)
-            elif not (kind == "host" and result_type.kind == "str"):
+            elif not (kind == "host" and result_type.kind in {"str", "variant"}):
                 _require_host_value(context, node.returns, result_type, struct_field_types)
             _require_class_boundary(context, node.returns, result_type, kind, contains_place, "returned")
     for extern in externs.values():
@@ -582,8 +700,10 @@ def _load(
 
     functions: dict[str, HostFunctionInfo] = {}
     for typed in getattr(module, "_vernon_typed_functions", ()):
-        # Monomorphized helper copies have new symbols and are always pure @func helpers.
-        kind, effect = declared_effects.get(typed.symbol, ("func", HostEffect.PURE))
+        # Monomorphized copies inherit their template's kind & effect (pure @func or @host(effects=...)).
+        kind, effect = declared_effects.get(
+            typed.symbol, declared_effects.get(typed.qualified_name, ("func", HostEffect.PURE))
+        )
         info = HostFunctionInfo(typed, kind, effect)
         _index(info, typed.body)
         functions[typed.symbol] = info
@@ -593,8 +713,13 @@ def _load(
         exports: tuple[tuple[str, str], ...] = ((entry, entry),)
         module_name = ""
     else:
-        root_functions, root_classes = _root_exports(path)
-        listed: list[tuple[str, str]] = [(name, name) for name in root_functions]
+        root_functions, root_classes, root_generic_classes = _root_exports(path)
+        for tmpl_name in root_generic_classes:
+            prefix = f"{tmpl_name}__"
+            for class_name in classes:
+                if class_name.startswith(prefix) and class_name not in root_classes:
+                    root_classes.append(class_name)
+        listed: list[tuple[str, str]] = [(name, name) for name in root_functions if name in functions]
         for class_name in root_classes:
             host_class = classes[class_name]
             listed.append((f"{class_name}__init", host_class.init))
@@ -618,7 +743,7 @@ def _load(
         ):
             const_type = parser.parse_type(node.annotation.slice)
             _check_const_table_type(context, node.annotation, const_type, struct_field_types, contains_place)
-            evaluated = _eval_const_value(context, node.value, const_type, structs, enums, const_tables)
+            evaluated = _eval_const_value(context, node.value, const_type, structs, enums, variants, const_tables)
             const_tables[node.target.id] = HostConstTable(node.target.id, const_type, evaluated)
 
     program = HostProgram(
@@ -633,6 +758,7 @@ def _load(
         classes,
         module_name,
         enums,
+        variants,
         const_tables,
     )
     validator = _Validator(context, program, lowered.owners)
@@ -650,7 +776,14 @@ def _is_const_elem_type(
 ) -> bool:
     if value_type.kind == "str":
         return True
+    if value_type.kind == "variant":
+        owning = getattr(struct_fields, "owning_variants", frozenset())
+        return value_type.name not in owning
     if value_type.kind == "optional":
+        inner = element_of(value_type)
+        if inner.kind == "variant":
+            owning = getattr(struct_fields, "owning_variants", frozenset())
+            return inner.name not in owning
         return _is_valid_optional(value_type, struct_fields, contains_place)
     return _host_value(value_type, struct_fields) and not contains_place(value_type)
 
@@ -688,6 +821,7 @@ def _eval_const_value(
     value_type: ConcreteType,
     structs: dict[str, HostStruct],
     enums: dict[str, HostEnum],
+    variants: dict[str, HostVariant],
     const_tables: dict[str, HostConstTable],
 ) -> Any:
     if isinstance(expr, ast.Name) and expr.id in const_tables:
@@ -697,8 +831,16 @@ def _eval_const_value(
     if value_type.kind == "optional":
         if isinstance(expr, ast.Constant) and expr.value is None:
             return None
-        return _eval_const_value(context, expr, element_of(value_type), structs, enums, const_tables)
+        return _eval_const_value(context, expr, element_of(value_type), structs, enums, variants, const_tables)
     if value_type.kind == "scalar":
+        if (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Name)
+            and expr.func.id in _CASTS
+            and len(expr.args) == 1
+            and not expr.keywords
+        ):
+            return _eval_const_value(context, expr.args[0], value_type, structs, enums, variants, const_tables)
         if isinstance(expr, ast.Constant) and isinstance(expr.value, (bool, int, float)):
             try:
                 return literal_value(expr.value, value_type.name)
@@ -732,13 +874,25 @@ def _eval_const_value(
                 if member_name == expr.attr:
                     return member_val
         raise context.error(expr, f"Final {value_type.name} requires an enum member like {value_type.name}.MEMBER")
+    if value_type.kind == "variant":
+        variant_info = variants[value_type.name]
+        matched_arm = _match_const_union_arm(expr, variant_info)
+        if matched_arm is None:
+            raise context.error(
+                expr,
+                f"Final {value_type.name} requires a compile-time literal of one of its member types",
+            )
+        return (
+            matched_arm.tag,
+            _eval_const_value(context, expr, matched_arm.type, structs, enums, variants, const_tables),
+        )
     if value_type.kind == "tuple":
         if not isinstance(expr, ast.Tuple) or len(expr.elts) != len(value_type.arguments):
             raise context.error(
                 expr, f"Final {value_type.spelling} requires a {len(value_type.arguments)}-element tuple literal"
             )
         return tuple(
-            _eval_const_value(context, item, arg, structs, enums, const_tables)  # type: ignore[arg-type]
+            _eval_const_value(context, item, arg, structs, enums, variants, const_tables)  # type: ignore[arg-type]
             for item, arg in zip(expr.elts, value_type.arguments, strict=True)
         )
     if value_type.kind == "struct":
@@ -759,14 +913,16 @@ def _eval_const_value(
             missing = [fname for fname, _ in struct_fields if fname not in by_name]
             raise context.error(expr, f"{value_type.name} literal is missing field(s): {', '.join(missing)}")
         return tuple(
-            _eval_const_value(context, by_name[fname], ftype, structs, enums, const_tables)
+            _eval_const_value(context, by_name[fname], ftype, structs, enums, variants, const_tables)
             for fname, ftype in struct_fields
         )
     if value_type.kind == "list":
         if not isinstance(expr, ast.List):
             raise context.error(expr, f"Final {value_type.spelling} requires a list literal [...]")
         elem = element_of(value_type)
-        return tuple(_eval_const_value(context, item, elem, structs, enums, const_tables) for item in expr.elts)
+        return tuple(
+            _eval_const_value(context, item, elem, structs, enums, variants, const_tables) for item in expr.elts
+        )
     if value_type.kind == "dict":
         if not isinstance(expr, ast.Dict) or any(k is None for k in expr.keys):
             raise context.error(expr, f"Final {value_type.spelling} requires a dict literal {{...}}")
@@ -775,8 +931,8 @@ def _eval_const_value(
         seen: set[Any] = set()
         for k_node, v_node in zip(expr.keys, expr.values, strict=True):
             assert k_node is not None
-            k_val = _eval_const_value(context, k_node, key_type, structs, enums, const_tables)
-            v_val = _eval_const_value(context, v_node, val_type, structs, enums, const_tables)
+            k_val = _eval_const_value(context, k_node, key_type, structs, enums, variants, const_tables)
+            v_val = _eval_const_value(context, v_node, val_type, structs, enums, variants, const_tables)
             if k_val in seen:
                 entries = [(ek, ev) for ek, ev in entries if ek != k_val]
             seen.add(k_val)
@@ -823,26 +979,141 @@ def _enum(
     return HostEnum(node.name, tuple(members), c_type, doc, metadata)
 
 
+def _match_const_union_arm(expr: ast.expr, variant_info: HostVariant) -> HostVariantArm | None:
+    if isinstance(expr, ast.Call):
+        callee = (dotted_name(expr.func) or "").split(".")[-1]
+        for arm in variant_info.arms:
+            if arm.type.kind in {"struct", "handle", "scalar"} and arm.type.name == callee:
+                return arm
+        if callee in {"Vector", "Matrix", "Tensor"}:
+            tensor_arms = [arm for arm in variant_info.arms if arm.type.kind == "tensor"]
+            if len(tensor_arms) == 1:
+                return tensor_arms[0]
+    if isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name):
+        for arm in variant_info.arms:
+            if arm.type.kind == "enum" and arm.type.name == expr.value.id:
+                return arm
+    if isinstance(expr, ast.Constant):
+        if isinstance(expr.value, bool):
+            return next((a for a in variant_info.arms if a.type == ConcreteType("scalar", "bool")), None)
+        if isinstance(expr.value, int):
+            i32_arm = next((a for a in variant_info.arms if a.type == ConcreteType("scalar", "i32")), None)
+            if i32_arm is not None:
+                return i32_arm
+            int_arms = [a for a in variant_info.arms if a.type.kind == "scalar" and a.type.is_integer]
+            return int_arms[0] if len(int_arms) == 1 else None
+        if isinstance(expr.value, float):
+            f32_arm = next((a for a in variant_info.arms if a.type == ConcreteType("scalar", "f32")), None)
+            if f32_arm is not None:
+                return f32_arm
+            flt_arms = [a for a in variant_info.arms if a.type.kind == "scalar" and a.type.is_floating]
+            return flt_arms[0] if len(flt_arms) == 1 else None
+        if isinstance(expr.value, str):
+            return next((a for a in variant_info.arms if a.type.kind == "str"), None)
+    if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, (ast.USub, ast.UAdd)):
+        return _match_const_union_arm(expr.operand, variant_info)
+    return None
+
+
+def _resolve_union_aliases(
+    context: _HostContext,
+    parser: TypeParser,
+    entries: list[tuple[str, ast.expr, ast.stmt, Metadata]],
+) -> dict[str, HostVariant]:
+    raw_map = {name: (rhs, stmt, meta) for name, rhs, stmt, meta in entries}
+    resolved: dict[str, tuple[ConcreteType, ...]] = {}
+    resolving: list[str] = []
+
+    def flatten(name: str) -> tuple[ConcreteType, ...]:
+        if name in resolved:
+            return resolved[name]
+        if name in resolving:
+            _, stmt, _ = raw_map[name]
+            raise context.error(stmt, f"union '{name}' cannot contain itself by value")
+        resolving.append(name)
+        try:
+            rhs, stmt, _ = raw_map[name]
+            operands = split_union_operands(rhs) or []
+            flat: list[ConcreteType] = []
+            seen: set[ConcreteType] = set()
+            for op in operands:
+                if (isinstance(op, ast.Constant) and op.value is None) or (
+                    isinstance(op, ast.Name) and op.id == "None"
+                ):
+                    raise context.error(
+                        op,
+                        f"union '{name}' cannot include None; use '{name} | None' or 'Optional[{name}]' instead",
+                    )
+                nested = split_union_operands(op)
+                sub_types: list[ConcreteType] = []
+                if nested is not None:
+                    for sub in nested:
+                        sub_t = parser.parse_type(sub)
+                        if sub_t.kind == "variant" and sub_t.name in raw_map:
+                            sub_types.extend(flatten(sub_t.name))
+                        else:
+                            sub_types.append(sub_t)
+                else:
+                    member_t = parser.parse_type(op)
+                    if member_t.kind == "variant" and member_t.name in raw_map:
+                        sub_types.extend(flatten(member_t.name))
+                    else:
+                        sub_types.append(member_t)
+                for item in sub_types:
+                    if item in seen:
+                        raise context.error(op, f"union '{name}' contains duplicate member type '{item.spelling}'")
+                    seen.add(item)
+                    flat.append(item)
+            if len(flat) < 2:
+                raise context.error(stmt, f"union '{name}' must declare at least two distinct member types")
+            resolved[name] = tuple(flat)
+            return resolved[name]
+        finally:
+            resolving.pop()
+
+    variants: dict[str, HostVariant] = {}
+    for name, _, _, metadata in entries:
+        members = flatten(name)
+        arms = tuple(HostVariantArm(variant_member_label(m), tag, m) for tag, m in enumerate(members))
+        variants[name] = HostVariant(name, arms, None, None, metadata)
+    return variants
+
+
 def _reject_containment_cycles(
-    context: _HostContext, structs: dict[str, HostStruct], nodes: list[ast.ClassDef]
+    context: _HostContext,
+    structs: dict[str, HostStruct],
+    variants: dict[str, HostVariant],
+    by_name: Mapping[str, ast.AST],
 ) -> None:
     state: dict[str, int] = {}
-    by_name = {node.name: node for node in nodes}
+
+    def visit_type(value_type: ConcreteType) -> None:
+        while value_type.kind in {"tensor", "optional"}:
+            value_type = value_type.arguments[0]  # type: ignore[assignment]
+        if value_type.kind == "tuple":
+            for item in value_type.arguments:
+                if isinstance(item, ConcreteType):
+                    visit_type(item)
+        elif value_type.kind == "struct" and value_type.name in structs:
+            visit(value_type.name)
+        elif value_type.kind == "variant" and value_type.name in variants:
+            visit(value_type.name)
 
     def visit(name: str) -> None:
         if state.get(name) == 2:
             return
         if state.get(name) == 1:
-            raise context.error(by_name[name], f"Host class '{name}' contains itself")
+            raise context.error(by_name[name], f"Host type '{name}' contains itself")
         state[name] = 1
-        for _, field_type in structs[name].fields:
-            while field_type.kind == "tensor":
-                field_type = field_type.arguments[0]  # type: ignore[assignment]
-            if field_type.kind == "struct":
-                visit(field_type.name)
+        if name in structs:
+            for _, field_type in structs[name].fields:
+                visit_type(field_type)
+        elif name in variants:
+            for arm in variants[name].arms:
+                visit_type(arm.type)
         state[name] = 2
 
-    for name in structs:
+    for name in (*structs, *variants):
         visit(name)
 
 
@@ -851,6 +1122,9 @@ def _host_value(value_type: ConcreteType, struct_fields) -> bool:
         return False
     if value_type.kind == "scalar" and value_type.name == "f16":
         return False
+    if value_type.kind == "variant":
+        owning = getattr(struct_fields, "owning_variants", frozenset())
+        return value_type.name not in owning
     if value_type.kind == "tensor":
         element = value_type.arguments[0]
         raw_fields = getattr(struct_fields, "raw_fields", struct_fields)
@@ -876,8 +1150,8 @@ def _require_class_boundary(
         return
     if kind != "host":
         raise context.error(node, f"a @func helper is shared with device code; a Host class is not {how} to one")
-    if value_type.kind != "struct":
-        raise context.error(node, f"Host class instances are {how} one at a time; {value_type.spelling} holds them")
+        if value_type.kind not in {"struct", "variant"}:
+            raise context.error(node, f"Host class instances are {how} one at a time; {value_type.spelling} holds them")
 
 
 def _is_valid_optional(
@@ -888,7 +1162,7 @@ def _is_valid_optional(
     if value_type.kind != "optional":
         return False
     inner = element_of(value_type)
-    if inner.kind == "str":
+    if inner.kind in {"str", "variant"}:
         return True
     return _host_value(inner, struct_fields) and not contains_place(inner)
 
@@ -920,7 +1194,7 @@ def _check_container(
 
     element = value_type.arguments[-1] if value_type.kind in {"list", "dict"} else None
     if isinstance(element, ConcreteType) and not (
-        element.kind == "str"
+        element.kind in {"str", "variant"}
         or _is_valid_optional(element, struct_fields, contains_place)
         or (element.kind == "struct" and contains_place(element))
         or (_host_value(element, struct_fields) and not contains_place(element))
@@ -1185,7 +1459,7 @@ class _Validator:
             elif (
                 isinstance(node, ast.Compare)
                 and not isinstance(node.ops[0], (ast.Eq, ast.NotEq, ast.In, ast.NotIn))
-                and info.expression_type(node.left).kind in {"enum", "handle"}
+                and info.expression_type(node.left).kind in {"enum", "handle", "variant"}
             ):
                 operand = info.expression_type(node.left).spelling
                 raise self.error(node, f"{operand} values compare only with == and !=; convert an enum with int()")
@@ -1199,6 +1473,18 @@ class _Validator:
                 )
             elif isinstance(node, ast.Set):
                 raise self.error(node, "Set is not a Host Value")
+            elif isinstance(node, ast.Match):
+                for case in node.cases:
+                    _, bindings = getattr(case, "_vernon_variant_match", ((), ()))
+                    for var_name, field_idx, var_type in bindings:
+                        if field_idx is not None and (
+                            var_type.kind in {"list", "dict", "storage"} or self.program.is_place(var_type)
+                        ):
+                            raise self.error(
+                                case.pattern,
+                                f"cannot destructure {var_type.spelling} field into '{var_name}' in match; "
+                                "bind the instance with 'case Type() as x:' and access the field on 'x'",
+                            )
             elif isinstance(node, ast.Delete):
                 for target in node.targets:
                     if not isinstance(target, ast.Subscript) or (
@@ -1610,12 +1896,17 @@ class _Validator:
                 op_t = info.expression_type(operand)
                 if op_t.kind in {"none", "optional"}:
                     has_opt = True
+                if op_t.kind == "variant" and any(
+                    arm.type.kind == "str" for arm in self.program.variants[op_t.name].arms
+                ):
+                    has_opt = True
+                    continue
                 if op_t.kind not in {"str", "none"} and not (
                     op_t.kind == "optional" and element_of(op_t).kind == "str"
                 ):
                     raise self.error(parent, "a str compares only with a str")
             if has_opt and not isinstance(parent.ops[0], (ast.Eq, ast.NotEq)):
-                raise self.error(parent, "Optional[str] values compare only with ==, !=, is, and is not")
+                raise self.error(parent, "Optional[str] and union str values compare only with ==, !=, is, and is not")
             return
         if isinstance(parent, ast.Call) and self._extern_parameter(parent, node) is not None:
             return
@@ -1660,7 +1951,17 @@ class _Validator:
         if position is None:
             return False
         param_t = callee.parameters[position][1]
-        return param_t.kind == "str" or (param_t.kind == "optional" and element_of(param_t).kind == "str")
+        if param_t.kind == "str":
+            return True
+        if param_t.kind == "variant":
+            return any(arm.type.kind == "str" for arm in self.program.variants[param_t.name].arms)
+        if param_t.kind == "optional":
+            inner = element_of(param_t)
+            return inner.kind == "str" or (
+                inner.kind == "variant"
+                and any(arm.type.kind == "str" for arm in self.program.variants[inner.name].arms)
+            )
+        return False
 
     def _validate_owned_result(self, info: HostFunctionInfo, node: ast.Call, parents: dict[int, ast.AST]) -> None:
         """An extern's str, list or dict result is received like a copy, into a local or field of its type: Host
@@ -1786,6 +2087,10 @@ class _Validator:
                 node,
                 f"local '{lvalue.name}' assigned None requires an Optional annotation, as in {lvalue.name}: T | None = None",
             )
+        if lvalue.type.kind == "variant" and info.kind != "host":
+            raise self.error(
+                node, f"@func helper '{info.symbol}' cannot hold {lvalue.type.spelling}; variants are Host-only"
+            )
         if lvalue.type.kind == "optional":
             if info.kind != "host":
                 raise self.error(
@@ -1818,6 +2123,17 @@ class _Validator:
                 return
             if lvalue.type.kind == "optional" and element_of(lvalue.type) == previous:
                 info.local_types[lvalue.name] = lvalue.type
+                return
+
+            def vlookup(vname: str) -> tuple[ConcreteType, ...]:
+                return tuple(arm.type for arm in self.program.variants[vname].arms)
+
+            if previous.kind == "variant" and can_convert(lvalue.type, previous, variant_members=vlookup):
+                return
+            if lvalue.type.kind == "variant" and can_convert(previous, lvalue.type, variant_members=vlookup):
+                info.local_types[lvalue.name] = lvalue.type
+                return
+            if previous.kind == "optional" and can_convert(lvalue.type, previous, variant_members=vlookup):
                 return
             raise self.error(
                 node,

@@ -44,44 +44,150 @@ release runtime.
 
 | Need | Mechanism | Runtime Cost |
 |---|---|---|
-| Closed runtime polymorphism (events, states, shapes, ASTs) | `@vd.variant` / tagged `Union` + exhaustive `match` | Fixed-size inline tag + max payload (zero boxing) |
+| Closed runtime polymorphism (events, states, shapes, ASTs) | Named tagged `Union` (`A \| B` / `Union[A, B]`) + exhaustive `match` | Fixed-size inline tag + max payload (zero boxing) |
 | Compile-time type parameterization & interface bounds | `typing.TypeVar` (with optional `bound=Protocol`) + `typing.Generic[T]` | Monomorphized (zero vtable) |
 | Compile-time value parameterization & conditional pruning | `vd.const(...)` + `vd.When` + static `if` + `vd.static` | Partially evaluated & pruned at compile time |
 
 ### Priority Order
 
-1. **Tagged Union (`@vd.variant` / `Union`) + exhaustive `match`** — solves
+1. **Tagged Union (`A | B` / `Union[A, B]`) + exhaustive `match`** — solves
    95% of real ECS, gameplay, protocol, and scripting polymorphism with fixed
-   inline layouts, reflection, JSON serialization, and hot-reload support.
+   inline layouts, reflection, JSON serialization, and hot-reload support,
+   without adding a dedicated `@vd.variant` decorator.
 2. **Unified compile-time specialization (`TypeVar` + `vd.const` + `vd.When`)**
    — unifies Device variants with Host generics and static feature pruning
    under one `module_graph` partial-evaluation pass.
 3. **Static `Protocol` bounds** — adds early compile-time interface checking
    and IDE completion on top of `TypeVar` without runtime vtables.
 
-## 3. Tagged Unions (`@vd.variant`)
+## 3. Tagged Unions (`A | B` / `Union[A, B]`)
 
-`@vd.enum` remains strictly C-style `IntEnum` (`int32_t`). Closed sum types
-with typed payloads are a separate construct (`@vd.variant` or tagged `Union`):
+`@vd.enum` remains strictly C-style `IntEnum` (`int32_t`). `@vd.struct`
+remains strictly non-owning copy-by-value (`str`, `list`, `dict`, and
+`TensorStorage` are never fields of `@vd.struct`). Closed sum types with typed
+payloads use standard Python 3.11 union type aliases — requiring no
+`@vd.variant` decorator:
 
-- **Layout:** fixed-size inline `{ tag, payload }` where `payload` has the
-  maximum size and alignment of all variants (zero heap boxing, zero vtable).
-- **Tier closure (automatic from payload types, matching `@vd.struct`):**
-  1. **Pure SSA Value (copyable, no drop):** all variant payloads are Pure SSA
-     Values — usable on GPU and inside `Tensor` / `TensorView` / `TensorStorage`.
-  2. **Immutable Host Value (copyable, no drop):** payloads include `@vd.handle`,
-     Host-only `@vd.struct`, or `Optional` of them (no heap ownership) — usable
-     in Host code and across C ABI `VH_STRUCT`, rejected in GPU and `Tensor` /
-     `TensorStorage`.
+```python
+from typing import Annotated, TypeAlias
+import vernon_dsl as vd
+
+@vd.struct
+class Idle:
+    pass
+
+@vd.struct
+class MoveData:
+    dx: vd.f32
+    dy: vd.f32
+
+@vd.host
+class Error:
+    code: vd.i32 = 0
+    message: str = ""
+
+Event: TypeAlias = Idle | MoveData | Error
+# Optional reflection metadata uses Annotated, matching field metadata:
+InputEvent: TypeAlias = Annotated[Idle | MoveData, vd.meta(category="input")]
+# Value / scalar / string unions work directly as well:
+ScalarOrText: TypeAlias = vd.i32 | vd.f32 | str
+```
+
+### 3.1 Declaration Rules & Automatic Flattening
+
+- **Named alias for ABI & reflection:** a top-level union alias
+  (`Name = A | B`, `Name: TypeAlias = A | B`, `Union[A, B]`, or
+  `Annotated[A | B, vd.meta(...)]`) defines a named tagged union with a stable
+  C `typedef struct`, reflection name, and declaration-order tags
+  (`0, 1, ...`). Exported `@vd.host` boundaries and `@vd.host` class fields
+  require a named union alias (whereas `T | None` / `Optional[T]` remains
+  `Optional[T]`, and `Event | None` is `Optional[Event]`).
+- **Permitted member types:** `@vd.struct` (including empty marker structs),
+  mutable `@vd.host` classes, scalars (`bool`, `i32`, `u32`, `i64`, `u64`,
+  `f32`, `f64`), `str`, `@vd.enum`, `@vd.handle`, fixed-shape
+  `Vector`/`Matrix`/`Tensor`, and other named unions.
+- **No duplicate member types:** every member type in a union must be
+  distinct. When two cases share the same payload shape with different
+  semantics (e.g. `Ok` vs `Err` both holding `i32`), wrap them in distinct
+  lightweight `@vd.struct` types.
+- **Automatic flattening (Python 3.11 parity):** nesting a union alias
+  directly inside another union flattens it in declaration order, matching
+  Python 3.11's `types.UnionType` and Pyright/mypy:
+  ```python
+  Inner: TypeAlias = Idle | MoveData
+  Outer: TypeAlias = Inner | Error  # flattens to Idle | MoveData | Error (tags 0, 1, 2)
+  ```
+  If a member appears twice across flattened unions (e.g. `A | B` combined
+  with `B | C`), deduplication or rejection follows a single clear rule:
+  duplicate members in the flattened set are rejected at compile time so tag
+  indices remain unambiguous.
+  To preserve an independent inner tag (non-flattened nesting), store `Inner`
+  as a field of a `@vd.struct` or `@vd.host` class and include that wrapper
+  class in `Outer`.
+- **No containment cycles:** a union cannot directly or transitively contain
+  itself by value (through structs, `@vd.host` classes, or other unions).
+
+### 3.2 Layout, Ownership Tiers, and C ABI
+
+- **Layout:** fixed-size inline `{ int32_t tag; union { ... } payload; }`
+  where `payload` has the maximum size and alignment of all member types (zero
+  heap boxing, zero vtable; if all members are zero-sized empty structs, the
+  layout reduces to `{ int32_t tag; }`).
+- **Tier closure (automatic from member types, matching `@vd.struct`):**
+  1. **Pure SSA Value (copyable, no drop):** all member types are Pure SSA
+     Values (scalars, fixed `Vector`/`Matrix`/`Tensor`, Pure SSA `@vd.struct`s,
+     or nested Pure SSA unions) — copyable with no drop glue, valid in `Final`
+     `.rodata` tables and GPU / `Tensor` contexts.
+  2. **Immutable Host Value (copyable, no drop):** members include Host-only
+     non-owning types (`@vd.handle`, `@vd.enum`, Host-only `@vd.struct`, or
+     `Optional` of them) — usable in Host code and `Final` tables, rejected on
+     GPU and in `Tensor`/`TensorStorage`.
   3. **Owned Host Place (single-owner move semantics + tag-dispatched drop glue):**
-     any arm carries a heap-owning type (`str`, `list`, `dict`, `TensorStorage`,
-     or mutable `@vd.host` class), generalizing `Optional[str]` to arbitrary
-     multi-arm sum types. `match` binds arm payloads either as borrow-checked
-     views (forbidding mutation/move of the scrutinee while the arm is active)
-     or by moving out of the scrutinee.
-- **Exhaustiveness:** `match` over a variant checks every arm at compile time.
-- **Parity:** in Python mode each arm is a distinct typed value matched by
-  `match` / `case`, identical to compiled code.
+     any member is heap-owning (`str`, mutable `@vd.host` class, `list`,
+     `dict`, `TensorStorage`, or an owning nested union) — generalizes
+     `Optional[str]` to arbitrary multi-arm sum types with tag-dispatched
+     `fini` and deep-copy helpers.
+- **Reflection & JSON:** exposed as `VH_KIND_VARIANT` in `VhType` with each
+  member recorded in declaration order (tagged `0, 1, ...`) and serialized as
+  externally tagged JSON `{"MoveData": {"dx": 1.0, "dy": 2.0}}` /
+  `{"Idle": {}}` / `{"str": "hello"}`, preserving `vd.meta(...)` from
+  `Annotated[...]`.
+
+### 3.3 Construction, Upcasting, and Exhaustive `match`
+
+- **Direct construction & implicit upcasting:** values are constructed as
+  ordinary member types (`Idle()`, `MoveData(dx=1.0, dy=2.0)`, `Error()`,
+  `"text"`, `vd.i32(7)`). Wherever a union type `Event` is expected (annotated
+  binding `e: Event = MoveData(...)`, function argument, `return`, container
+  element, field assignment), the compiler implicitly wraps the member into
+  `Event` with its tag (moving owned values such as `@vd.host` instances or
+  `str`).
+- **Exhaustive `match`:** `match` over a union checks every flattened member
+  type at compile time:
+  ```python
+  match event:
+      case Idle():
+          ...
+      case MoveData(dx, dy):
+          ...
+      case Error(code=c, message=m):
+          ...
+  ```
+  - Supports class patterns (`MoveData(dx, dy)`, `Error(message=m)`),
+    as-patterns (`case Error() as err:`, `case vd.i32() as n:`,
+    `case str() as s:`), OR patterns (`case Idle() | MoveData():` with zero
+    captures), wildcard (`case _:`), and duplicate / missing-arm diagnostics.
+  - For owned unions, `match` binds arm payloads as borrow-checked views
+    (forbidding mutation or move of the scrutinee while the arm is active) or
+    moves out of the scrutinee.
+- **Python 3.11 & static tooling parity:**
+  - `@vd.struct` and `@vd.host` classes define `__match_args__` in field
+    declaration order, and scalar types (`vd.i32`, `vd.f32`, `vd.bool`, ...)
+    support `isinstance` matching in Python mode so `match`/`case` executes
+    identically in Python 3.11 and AOT.
+  - Because every union is a standard Python 3.11 `A | B` alias, Pyright,
+    mypy, and IDE completion check upcasting, narrowing, and match
+    exhaustiveness natively with zero plugins.
 
 ## 4. Unified Compile-Time Parameterization
 
@@ -102,20 +208,21 @@ M = TypeVar("M", bound=Material)
 T = TypeVar("T")
 ```
 
-- **Python 3.11 compatibility:** every construct (`TypeVar`, `Generic`,
-  `Protocol`, `T | None`, `match`/`case`, `Final`, `Annotated`) is native in
-  Python 3.11. PEP 695 bracket syntax (`def f[T](...)` / `class Box[T]:`,
-  introduced in Python 3.12) is intentionally not used or required so every
-  VernonDSL source file runs unchanged on Python 3.11+.
+- **Python 3.11 compatibility:** every construct (`TypeVar`, `Generic[T]`,
+  `Protocol`, `A | B`, `T | None`, `match`/`case`, `Final`, `Annotated`) is
+  native in Python 3.11. PEP 695 bracket syntax (`def f[T](...)` /
+  `class Box[T]:`, introduced in Python 3.12) is intentionally not used or
+  required so every VernonDSL source file runs unchanged on Python 3.11+.
 - **Static tooling:** Pyright and mypy check `Protocol` method names,
   signatures, and generic return inference natively with zero plugins.
 - **Device variants:** `M` is already a unique, hashable Python object with
   `M.__module__` and `M.__name__`, so `variants=[{M: PbrMaterial}]` works
   directly.
 - **Host multi-instantiation:** the same `TypeVar` parameterizes generic
-  functions (`def sort(xs: list[T]) -> None`) and generic classes
-  (`class RingBuffer(Generic[T])`), allowing `RingBuffer[i32]` and
-  `RingBuffer[f32]` to coexist in one program.
+  functions (`def sort(xs: list[T]) -> None`, inferred from argument types
+  without subscript syntax) and generic classes
+  (`class RingBuffer(Generic[T])`, instantiated as `RingBuffer[vd.i32]` and
+  `RingBuffer[vd.f32]` coexisting in one program).
 
 ### 4.2 Value Parameters: Module-Level `vd.const` Only
 

@@ -95,6 +95,7 @@ from .intrinsics import (
     workgroup_uniform,
 )
 from .types import (
+    ConstSpec,
     Feature,
     Interpolation,
     Matrix,
@@ -107,6 +108,7 @@ from .types import (
     attribute,
     bool,
     builtin,
+    const,
     dyn,
     f16,
     f32,
@@ -384,6 +386,8 @@ __all__ = [
     "depth_output",
     "compile_file",
     "compile_source",
+    "const",
+    "ConstSpec",
     "cos",
     "cpu",
     "cross",

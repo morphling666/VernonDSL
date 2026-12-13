@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import ast
 import hashlib
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
+from typing import Any
 
 from ..diagnostics import copy_location, fix_missing_locations
 from ..language.ast_utils import (
@@ -58,8 +59,10 @@ from .model import (
     TypedParameter,
     TypedStatement,
     resource_sampler_modes,
+    variant_member_label,
 )
 from .tensor_shapes import matmul_shape
+from .type_parser import extract_union_alias, split_union_operands
 from .type_rules import is_pure_ssa_value
 from .type_solver import (
     InferenceType,
@@ -70,6 +73,7 @@ from .type_solver import (
     describe,
     element_type,
     literal,
+    resolve_variant_member,
     scalar,
 )
 
@@ -123,15 +127,56 @@ def _shape_rank(value_type: InferenceType) -> int | None:
     return None
 
 
-def _common(left: InferenceType, right: InferenceType, *, division: bool = False) -> InferenceType | None:
-    return common_type(left, right, division=division)
-
-
 def _annotation(value_type: ConcreteType) -> ast.expr:
     if value_type.kind == "scalar":
         return ast.Name(id=value_type.name, ctx=ast.Load())
-    if value_type.kind == "struct":
+    if value_type.kind in {"struct", "handle", "enum", "variant", "str"}:
         return ast.Name(id=value_type.name, ctx=ast.Load())
+    if value_type.kind == "optional":
+        inner = value_type.arguments[0]
+        assert isinstance(inner, ConcreteType)
+        return ast.Subscript(
+            value=ast.Name(id="Optional", ctx=ast.Load()),
+            slice=_annotation(inner),
+            ctx=ast.Load(),
+        )
+    if value_type.kind == "list":
+        element = value_type.arguments[0]
+        assert isinstance(element, ConcreteType)
+        return ast.Subscript(
+            value=ast.Name(id="list", ctx=ast.Load()),
+            slice=_annotation(element),
+            ctx=ast.Load(),
+        )
+    if value_type.kind == "dict":
+        key_ty, val_ty = value_type.arguments
+        assert isinstance(key_ty, ConcreteType) and isinstance(val_ty, ConcreteType)
+        return ast.Subscript(
+            value=ast.Name(id="dict", ctx=ast.Load()),
+            slice=ast.Tuple(elts=[_annotation(key_ty), _annotation(val_ty)], ctx=ast.Load()),
+            ctx=ast.Load(),
+        )
+    if value_type.kind == "tensor_storage":
+        element, shape = value_type.arguments[:2]
+        assert isinstance(element, ConcreteType)
+        assert isinstance(shape, tuple)
+        return ast.Subscript(
+            value=ast.Name(id="TensorStorage", ctx=ast.Load()),
+            slice=ast.Tuple(
+                elts=[
+                    _annotation(element),
+                    ast.Tuple(
+                        elts=[
+                            ast.Name(id="dyn", ctx=ast.Load()) if extent == "?" else ast.Constant(value=extent)
+                            for extent in shape
+                        ],
+                        ctx=ast.Load(),
+                    ),
+                ],
+                ctx=ast.Load(),
+            ),
+            ctx=ast.Load(),
+        )
     if value_type.kind == "tensor":
         element = value_type.arguments[0]
         assert isinstance(element, ConcreteType)
@@ -244,15 +289,93 @@ class CoreInference:
             and isinstance(node, ast.ClassDef)
             and any(decorator_name(item) == "enum" for item in node.decorator_list)
         }
-        self.structs = {
-            node.name: tuple(
+        self.variants: dict[str, tuple[tuple[str, ConcreteType], ...]] = {}
+        self.variant_tags: dict[str, dict[str, int]] = {}
+        union_alias_nodes: list[tuple[str, ast.expr, ast.stmt]] = []
+        if host:
+            for node in module.body:
+                extracted = extract_union_alias(node)
+                if extracted is not None:
+                    alias_name, rhs = extracted
+                    union_alias_nodes.append((alias_name, rhs, node))
+                    self.variants[alias_name] = ()
+                    self.variant_tags[alias_name] = {}
+        struct_nodes = [
+            node
+            for node in module.body
+            if isinstance(node, ast.ClassDef)
+            and node.name not in self.handles
+            and node.name not in self.enums
+            and node.name not in self.variants
+        ]
+        # Register struct names first so forward references between structs and unions resolve.
+        self.structs = {node.name: () for node in struct_nodes}
+        for node in struct_nodes:
+            self.structs[node.name] = tuple(
                 (field.target.id, self.parse_type(field.annotation))
                 for field in node.body
                 if isinstance(field, ast.AnnAssign) and isinstance(field.target, ast.Name)
             )
-            for node in module.body
-            if isinstance(node, ast.ClassDef) and node.name not in self.handles and node.name not in self.enums
-        }
+        raw_union_map = {alias_name: (rhs, stmt) for alias_name, rhs, stmt in union_alias_nodes}
+        resolved_unions: dict[str, tuple[ConcreteType, ...]] = {}
+        resolving_unions: list[str] = []
+
+        def resolve_union_members(alias_name: str) -> tuple[ConcreteType, ...]:
+            if alias_name in resolved_unions:
+                return resolved_unions[alias_name]
+            if alias_name in resolving_unions:
+                _, stmt = raw_union_map[alias_name]
+                raise self.error(stmt, f"union '{alias_name}' cannot contain itself by value")
+            resolving_unions.append(alias_name)
+            try:
+                rhs, stmt = raw_union_map[alias_name]
+                operands = split_union_operands(rhs) or []
+                flat: list[ConcreteType] = []
+                seen: set[ConcreteType] = set()
+                for op in operands:
+                    if (isinstance(op, ast.Constant) and op.value is None) or (
+                        isinstance(op, ast.Name) and op.id == "None"
+                    ):
+                        raise self.error(
+                            op,
+                            f"union '{alias_name}' cannot include None; use '{alias_name} | None' or "
+                            f"'Optional[{alias_name}]' instead",
+                        )
+                    nested = split_union_operands(op)
+                    if nested is not None:
+                        sub_types: list[ConcreteType] = []
+                        for sub in nested:
+                            sub_t = self.parse_type(sub)
+                            if sub_t.kind == "variant" and sub_t.name in raw_union_map:
+                                sub_types.extend(resolve_union_members(sub_t.name))
+                            else:
+                                sub_types.append(sub_t)
+                    else:
+                        member_t = self.parse_type(op)
+                        if member_t.kind == "variant" and member_t.name in raw_union_map:
+                            sub_types = list(resolve_union_members(member_t.name))
+                        else:
+                            sub_types = [member_t]
+                    for item in sub_types:
+                        if item in seen:
+                            raise self.error(
+                                op,
+                                f"union '{alias_name}' contains duplicate member type '{item.spelling}'",
+                            )
+                        seen.add(item)
+                        flat.append(item)
+                if len(flat) < 2:
+                    raise self.error(stmt, f"union '{alias_name}' must declare at least two distinct member types")
+                resolved_unions[alias_name] = tuple(flat)
+                return resolved_unions[alias_name]
+            finally:
+                resolving_unions.pop()
+
+        for alias_name, _, _ in union_alias_nodes:
+            members = resolve_union_members(alias_name)
+            arms = tuple((variant_member_label(m), m) for m in members)
+            self.variants[alias_name] = arms
+            self.variant_tags[alias_name] = {label: tag for tag, (label, _) in enumerate(arms)}
         # The layouts of Host classes, whose `Name()` creates an instance from the field defaults.
         self.host_classes = {
             node.name
@@ -270,11 +393,23 @@ class CoreInference:
                     and (dotted_name(node.annotation.value) or "").split(".")[-1] == "Final"
                 ):
                     self.const_tables[node.target.id] = self.parse_type(node.annotation.slice)
+        self.protocols: Mapping[str, Any] = getattr(module, "_vernon_protocols", {})
         self.generic = {
             name
             for name, node in self.functions.items()
-            if decorator_name(node.decorator_list[0]) == "func"
-            and (any(argument.annotation is None for argument in node.args.args) or node.returns is None)
+            if (
+                decorator_name(node.decorator_list[0]) == "func"
+                and (
+                    any(argument.annotation is None for argument in node.args.args)
+                    or node.returns is None
+                    or bool(getattr(node, "_vernon_generic_typevars", ()))
+                )
+            )
+            or (
+                host
+                and decorator_name(node.decorator_list[0]) == "host"
+                and bool(getattr(node, "_vernon_generic_typevars", ()))
+            )
         }
         self.instances: dict[tuple[str, tuple[ConcreteType, ...], tuple[str, ...]], ast.FunctionDef] = {}
         self.instance_results: dict[tuple[str, tuple[ConcreteType, ...], tuple[str, ...]], ConcreteType | None] = {}
@@ -283,6 +418,7 @@ class CoreInference:
         self.expression_records: dict[int, tuple[ast.expr, InferenceType, str | None]] = {}
         self.statement_merges: dict[int, tuple[BranchMerge, ...]] = {}
         self.exhaustive_matches: set[int] = set()
+        self.match_bindings: dict[int, tuple[tuple[str, ConcreteType], ...]] = {}
         # Each reached `return`'s value type, by node, so a return a declaration rejects is the one diagnosed.
         self.return_types: dict[int, InferenceType | None] = {}
         self.workgroup_storage_bytes = 0
@@ -341,7 +477,7 @@ class CoreInference:
                     param = function.args.args[first_default + offset]
                     expected = environment[param.arg]
                     inferred = self._expression(default_expr, {})
-                    if not can_convert(inferred, expected):
+                    if not self._can_convert(inferred, expected):
                         raise self.error(
                             default_expr,
                             f"default for '{param.arg}' has type {describe(inferred)}, expected {expected.spelling}",
@@ -357,11 +493,12 @@ class CoreInference:
             ):
                 raise self.error(function, f"function '{function.name}' may exit without returning a value")
         reachable = self._reachable_instance_symbols(roots)
+        type_key = (lambda value: value.spelling) if self.host else (lambda value: value.mlir)
         specialization_keys = tuple(
-            (key[0], tuple(value.mlir for value in key[1]), key[2])
+            (key[0], tuple(type_key(value) for value in key[1]), key[2])
             for key in sorted(
                 self.instances,
-                key=lambda value: (value[0], tuple(item.mlir for item in value[1]), value[2]),
+                key=lambda value: (value[0], tuple(type_key(item) for item in value[1]), value[2]),
             )
             if self.instances[key].name in reachable
         )
@@ -370,7 +507,7 @@ class CoreInference:
             self.instances[key]
             for key in sorted(
                 self.instances,
-                key=lambda value: (value[0], tuple(item.mlir for item in value[1]), value[2]),
+                key=lambda value: (value[0], tuple(type_key(item) for item in value[1]), value[2]),
             )
             if self.instances[key].name in reachable
         ]
@@ -405,7 +542,7 @@ class CoreInference:
         for statement, value in reached:
             if statement.value is None or value is None:
                 raise self.error(statement, f"function '{function.name}' requires a return value")
-            if not can_convert(value, expected):
+            if not self._can_convert(value, expected):
                 raise self.error(
                     statement.value, f"unsafe implicit conversion from {describe(value)} to {expected.spelling}"
                 )
@@ -840,7 +977,7 @@ class CoreInference:
             left = self.expression_records.get(id(expression.left))
             right = self.expression_records.get(id(expression.comparators[0]))
             if left is not None and right is not None:
-                common = common_type(left[1], right[1])
+                common = self._common_type(left[1], right[1])
                 if common is not None:
                     concrete = default_type(common)
                     return (concrete, concrete)
@@ -872,6 +1009,12 @@ class CoreInference:
     ) -> tuple[LValue, ...]:
         target: ast.expr | None = None
         value: ast.expr | None = None
+        if isinstance(statement, ast.Match):
+            bound_match: list[LValue] = []
+            for case in statement.cases:
+                for var_name, var_type in self.match_bindings.get(id(case), ()):
+                    bound_match.append(LValue("local", var_name, var_type))
+            return tuple(bound_match)
         if isinstance(statement, ast.With):
             bound: list[LValue] = []
             for item in statement.items:
@@ -889,6 +1032,8 @@ class CoreInference:
             target = statement.targets[0]
             value = statement.value
         elif isinstance(statement, ast.AnnAssign):
+            if isinstance(statement.target, ast.Name):
+                return (LValue("local", statement.target.id, self.parse_type(statement.annotation)),)
             target = statement.target
             value = statement.value
         elif isinstance(statement, ast.AugAssign):
@@ -933,6 +1078,119 @@ class CoreInference:
                     ),
                 )
         return ()
+
+    def _variant_members(self, name: str) -> tuple[ConcreteType, ...]:
+        return tuple(member_type for _, member_type in self.variants.get(name, ()))
+
+    def _can_convert(self, value_type: InferenceType, target: ConcreteType) -> bool:
+        return can_convert(value_type, target, variant_members=self._variant_members)
+
+    def _common_type(
+        self, left: InferenceType, right: InferenceType, *, division: bool = False
+    ) -> InferenceType | None:
+        return common_type(left, right, division=division, variant_members=self._variant_members)
+
+    def _match_variant_arm(
+        self,
+        pattern: ast.pattern,
+        variant_name: str,
+        *,
+        allow_captures: bool,
+    ) -> tuple[int, str, list[tuple[str, int | None, ConcreteType]]]:
+        """Parses one union match arm pattern.
+        Returns `(tag, arm_label, bindings)` where each binding is `(var_name, field_index_or_None, var_type)`."""
+        as_name: str | None = None
+        inner = pattern
+        if isinstance(pattern, ast.MatchAs):
+            if pattern.pattern is None and pattern.name is None:
+                raise self.error(pattern, "wildcard '_' cannot appear inside an OR pattern")
+            if isinstance(pattern.pattern, ast.MatchClass):
+                as_name = pattern.name
+                inner = pattern.pattern
+            else:
+                raise self.error(
+                    pattern,
+                    f"match on union '{variant_name}' requires member type patterns like Type(...) or Type() as x",
+                )
+        if not isinstance(inner, ast.MatchClass):
+            raise self.error(
+                pattern,
+                f"match on union '{variant_name}' requires member type patterns like Type(...) or Type() as x",
+            )
+        matched_type = self.parse_type(inner.cls)
+        arms = self.variants[variant_name]
+        found = next(((idx, label) for idx, (label, mtype) in enumerate(arms) if mtype == matched_type), None)
+        if found is None:
+            raise self.error(
+                pattern,
+                f"type '{matched_type.spelling}' is not a member of union '{variant_name}'",
+            )
+        tag, arm_label = found
+        bindings: list[tuple[str, int | None, ConcreteType]] = []
+        bound_vars: set[str] = set()
+
+        def record_binding(node: ast.AST, var_name: str, field_index: int | None, var_type: ConcreteType) -> None:
+            if not allow_captures:
+                raise self.error(node, "OR patterns over union members cannot bind variables; use '_'")
+            if var_name in bound_vars:
+                raise self.error(node, f"duplicate pattern binding '{var_name}'")
+            bound_vars.add(var_name)
+            bindings.append((var_name, field_index, var_type))
+
+        if matched_type.kind == "struct":
+            fields = self.structs[matched_type.name]
+            field_index_map = {fname: (idx, ftype) for idx, (fname, ftype) in enumerate(fields)}
+            if len(inner.patterns) > len(fields):
+                raise self.error(
+                    inner,
+                    f"'{matched_type.name}' has {len(fields)} field(s), got {len(inner.patterns)} positional pattern(s)",
+                )
+            bound_fields: set[str] = set()
+
+            def bind_sub(sub: ast.pattern, fname: str, fidx: int, ftype: ConcreteType) -> None:
+                if not (isinstance(sub, ast.MatchAs) and sub.pattern is None):
+                    raise self.error(
+                        sub,
+                        f"nested patterns inside '{matched_type.name}' are not supported; bind a variable name or '_'",
+                    )
+                if sub.name is not None:
+                    record_binding(sub, sub.name, fidx, ftype)
+
+            for fidx, ((fname, ftype), sub) in enumerate(zip(fields, inner.patterns, strict=False)):
+                bound_fields.add(fname)
+                bind_sub(sub, fname, fidx, ftype)
+            for attr, sub in zip(inner.kwd_attrs, inner.kwd_patterns, strict=True):
+                if attr not in field_index_map:
+                    raise self.error(sub, f"'{matched_type.name}' has no field '{attr}'")
+                if attr in bound_fields:
+                    raise self.error(sub, f"field '{attr}' matched more than once in '{matched_type.name}'")
+                bound_fields.add(attr)
+                fidx, ftype = field_index_map[attr]
+                bind_sub(sub, attr, fidx, ftype)
+        else:
+            if inner.kwd_attrs:
+                raise self.error(inner, f"type '{matched_type.spelling}' has no fields to match by keyword")
+            if inner.patterns:
+                cls_spelling = dotted_name(inner.cls) or ""
+                if len(inner.patterns) == 1 and cls_spelling in {"str", "int", "float", "bool"}:
+                    sub = inner.patterns[0]
+                    if not (isinstance(sub, ast.MatchAs) and sub.pattern is None):
+                        raise self.error(
+                            sub,
+                            f"nested patterns inside '{cls_spelling}(...)' are not supported; bind a variable name or '_'",
+                        )
+                    if sub.name is not None:
+                        record_binding(sub, sub.name, None, matched_type)
+                else:
+                    raise self.error(
+                        inner,
+                        f"'{ast.unparse(inner.cls)}' takes no positional sub-patterns in Python 3.11; "
+                        f"use 'case {ast.unparse(inner.cls)}() as x:'",
+                    )
+
+        if as_name is not None:
+            record_binding(pattern, as_name, None, matched_type)
+        return tag, arm_label, bindings
 
     def _match_pattern_value(
         self,
@@ -1100,7 +1358,7 @@ class CoreInference:
                 if len(statement.targets) == 1 and isinstance(statement.targets[0], ast.Name):
                     name = statement.targets[0].id
                     previous = environment.get(name)
-                    environment[name] = _common(previous, value_type) if previous is not None else value_type
+                    environment[name] = self._common_type(previous, value_type) if previous is not None else value_type
                     if environment[name] is None:
                         raise self.error(statement, f"local '{name}' has incompatible assignment types")
                     if previous is not None:
@@ -1127,14 +1385,16 @@ class CoreInference:
                     assert isinstance(expected, ConcreteType)
                     if block is not None:
                         self._require_block(statement.value, value_type, block, "store")
-                    elif not can_convert(value_type, expected):
+                    elif not self._can_convert(value_type, expected):
                         raise self.error(statement.value, f"cannot store {describe(value_type)} as {expected.spelling}")
+                    else:
+                        self._constrain_literal(statement.value, expected)
                 else:
                     raise self.error(statement, "assignment target must be a local name or TensorView element")
             elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
-                value_type = self._expression(statement.value, environment)
                 expected = self.parse_type(statement.annotation)
-                if not can_convert(value_type, expected):
+                value_type = self._expression(statement.value, environment, expected=expected)
+                if not self._can_convert(value_type, expected):
                     raise self.error(statement.value, f"cannot infer assignment as {expected.spelling}")
                 self._constrain_literal(statement.value, expected)
                 if isinstance(statement.target, ast.Name):
@@ -1145,7 +1405,7 @@ class CoreInference:
                 target_type = self._expression(statement.target, environment)
                 value_type = self._expression(statement.value, environment)
                 division = isinstance(statement.op, ast.Div)
-                common = _common(target_type, value_type, division=division)
+                common = self._common_type(target_type, value_type, division=division)
                 if common is None:
                     raise self.error(statement, "augmented assignment has incompatible types")
                 if division and default_type(common) != default_type(target_type):
@@ -1170,7 +1430,11 @@ class CoreInference:
             elif isinstance(statement, ast.Return):
                 handled_ret, returned = self._infer_target_return(statement, environment)
                 if not handled_ret:
-                    returned = None if statement.value is None else self._expression(statement.value, environment)
+                    returned = (
+                        None
+                        if statement.value is None
+                        else self._expression(statement.value, environment, expected=self._declared_return)
+                    )
                 self.return_types[id(statement)] = returned
                 returns.append(returned)
                 break
@@ -1206,7 +1470,7 @@ class CoreInference:
                 assigned = assigned_names((*statement.body, *statement.orelse))
                 common_names = set(then_environment.keys()) & set(else_environment.keys()) & assigned
                 for name in sorted(common_names):
-                    merged = _common(then_environment[name], else_environment[name])
+                    merged = self._common_type(then_environment[name], else_environment[name])
                     if merged is None:
                         raise self.error(statement, f"branch local '{name}' has incompatible types")
                     environment[name] = merged
@@ -1232,55 +1496,104 @@ class CoreInference:
                         "values are np.bool_); use if/else",
                     )
                 if not (
-                    subject_type.kind == "enum"
+                    subject_type.kind in {"enum", "variant"}
                     or (subject_type.kind == "scalar" and subject_type.name in {"i32", "u32", "i64", "u64"})
                 ):
                     raise self.error(
                         statement.subject,
-                        f"match subject must be an enum or integer, not {subject_type.spelling}",
+                        f"match subject must be an enum, variant, or integer, not {subject_type.spelling}",
                     )
-                seen_values: set[int] = set()
-                has_wildcard = False
-                for case in statement.cases:
-                    if case.guard is not None:
-                        raise self.error(case.guard, "match case guards are not supported")
-                    if has_wildcard:
-                        raise self.error(case.pattern, "wildcard case '_' must be the last case in match")
-                    if (
-                        isinstance(case.pattern, ast.MatchAs)
-                        and case.pattern.pattern is None
-                        and case.pattern.name is None
-                    ):
-                        has_wildcard = True
-                        continue
-                    alternatives = (
-                        list(case.pattern.patterns) if isinstance(case.pattern, ast.MatchOr) else [case.pattern]
-                    )
-                    for alt in alternatives:
-                        matched = self._match_pattern_value(alt, subject_type, environment)
-                        if matched in seen_values:
-                            raise self.error(alt, f"duplicate match case value {matched}")
-                        seen_values.add(matched)
-                exhaustive = has_wildcard
-                if exhaustive:
+                if subject_type.kind == "variant":
+                    vname = subject_type.name
+                    all_arms = [label for label, _ in self.variants[vname]]
+                    seen_arms: set[str] = set()
+                    has_wildcard = False
+                    for case in statement.cases:
+                        if case.guard is not None:
+                            raise self.error(case.guard, "match case guards are not supported")
+                        if has_wildcard:
+                            raise self.error(case.pattern, "wildcard case '_' must be the last case in match")
+                        if (
+                            isinstance(case.pattern, ast.MatchAs)
+                            and case.pattern.pattern is None
+                            and case.pattern.name is None
+                        ):
+                            has_wildcard = True
+                            self.match_bindings[id(case)] = ()
+                            case._vernon_variant_match = ((), ())  # type: ignore[attr-defined]
+                            continue
+                        if isinstance(case.pattern, ast.MatchOr):
+                            tags: list[int] = []
+                            for alt in case.pattern.patterns:
+                                tag, arm_label, _ = self._match_variant_arm(alt, vname, allow_captures=False)
+                                if arm_label in seen_arms:
+                                    raise self.error(alt, f"duplicate match arm '{arm_label}' in union '{vname}'")
+                                seen_arms.add(arm_label)
+                                tags.append(tag)
+                            self.match_bindings[id(case)] = ()
+                            case._vernon_variant_match = (tuple(tags), ())  # type: ignore[attr-defined]
+                        else:
+                            tag, arm_label, bindings = self._match_variant_arm(case.pattern, vname, allow_captures=True)
+                            if arm_label in seen_arms:
+                                raise self.error(case.pattern, f"duplicate match arm '{arm_label}' in union '{vname}'")
+                            seen_arms.add(arm_label)
+                            self.match_bindings[id(case)] = tuple((vn, vt) for vn, _, vt in bindings)
+                            case._vernon_variant_match = ((tag,), tuple(bindings))  # type: ignore[attr-defined]
+                    missing_arms = [arm for arm in all_arms if arm not in seen_arms]
+                    if not has_wildcard and missing_arms:
+                        raise self.error(
+                            statement,
+                            f"non-exhaustive match on union '{vname}'; missing arm(s): {', '.join(missing_arms)}",
+                        )
+                    exhaustive = True
                     self.exhaustive_matches.add(id(statement))
+                else:
+                    seen_values: set[int] = set()
+                    has_wildcard = False
+                    for case in statement.cases:
+                        if case.guard is not None:
+                            raise self.error(case.guard, "match case guards are not supported")
+                        if has_wildcard:
+                            raise self.error(case.pattern, "wildcard case '_' must be the last case in match")
+                        if (
+                            isinstance(case.pattern, ast.MatchAs)
+                            and case.pattern.pattern is None
+                            and case.pattern.name is None
+                        ):
+                            has_wildcard = True
+                            continue
+                        alternatives = (
+                            list(case.pattern.patterns) if isinstance(case.pattern, ast.MatchOr) else [case.pattern]
+                        )
+                        for alt in alternatives:
+                            matched = self._match_pattern_value(alt, subject_type, environment)
+                            if matched in seen_values:
+                                raise self.error(alt, f"duplicate match case value {matched}")
+                            seen_values.add(matched)
+                    exhaustive = has_wildcard
+                    if exhaustive:
+                        self.exhaustive_matches.add(id(statement))
                 before = environment.copy()
                 case_envs: list[dict[str, InferenceType]] = []
                 all_bodies: list[ast.stmt] = []
+                bound_in_match: set[str] = set()
                 for case in statement.cases:
                     case_env = before.copy()
+                    for var_name, var_type in self.match_bindings.get(id(case), ()):
+                        case_env[var_name] = var_type
+                        bound_in_match.add(var_name)
                     returns.extend(self._statements(case.body, case_env, loop_depth))
                     case_envs.append(case_env)
                     all_bodies.extend(case.body)
                 if not exhaustive:
                     case_envs.append(before.copy())
                 branch_merges = []
-                assigned = assigned_names(all_bodies)
+                assigned = assigned_names(all_bodies) | bound_in_match
                 common_names = set.intersection(*(set(env.keys()) for env in case_envs)) if case_envs else set()
                 for name in sorted(common_names & assigned):
                     merged_type = case_envs[0][name]
                     for env in case_envs[1:]:
-                        next_merged = _common(merged_type, env[name])
+                        next_merged = self._common_type(merged_type, env[name])
                         if next_merged is None:
                             raise self.error(statement, f"match local '{name}' has incompatible types")
                         merged_type = next_merged
@@ -1298,7 +1611,7 @@ class CoreInference:
                     loop_returns = self._statements(statement.body, candidate, loop_depth + 1)
                     merged_environment = before.copy()
                     for name in sorted(before.keys() & candidate.keys() & assigned):
-                        merged = _common(before[name], candidate[name])
+                        merged = self._common_type(before[name], candidate[name])
                         if merged is None:
                             raise self.error(statement, f"loop local '{name}' has incompatible types")
                         merged_environment[name] = merged
@@ -1369,7 +1682,7 @@ class CoreInference:
                     loop_returns = self._statements(statement.body, candidate, loop_depth + 1)
                     merged_environment = before.copy()
                     for name in sorted(before.keys() & candidate.keys() & assigned):
-                        merged = _common(before[name], candidate[name])
+                        merged = self._common_type(before[name], candidate[name])
                         if merged is None:
                             raise self.error(statement, f"loop local '{name}' has incompatible types")
                         merged_environment[name] = merged
@@ -1404,7 +1717,7 @@ class CoreInference:
         else_environment = {name: value for name, value in loop_environment.items() if name != excluded_name}
         else_returns = self._statements(statement.orelse, else_environment, loop_depth)
         for name in sorted(before.keys() & else_environment.keys() & assigned_names(statement.orelse)):
-            merged = _common(loop_environment[name], else_environment[name])
+            merged = self._common_type(loop_environment[name], else_environment[name])
             if merged is None:
                 raise self.error(statement, f"loop-else local '{name}' has incompatible types")
             loop_environment[name] = merged
@@ -1437,7 +1750,7 @@ class CoreInference:
             assert isinstance(element, ConcreteType)
             if isinstance(item, ast.Name):
                 previous = environment.get(item.id)
-                merged = _common(previous, element) if previous is not None else element
+                merged = self._common_type(previous, element) if previous is not None else element
                 if merged is None:
                     raise self.error(item, f"local '{item.id}' has incompatible assignment types")
                 environment[item.id] = merged
@@ -1446,8 +1759,14 @@ class CoreInference:
             else:
                 raise self.error(item, "Tuple destructuring targets must be local names")
 
-    def _expression(self, node: ast.expr, environment: dict[str, InferenceType]) -> InferenceType:
-        result = self._infer_expression(node, environment)
+    def _expression(
+        self,
+        node: ast.expr,
+        environment: dict[str, InferenceType],
+        *,
+        expected: ConcreteType | None = None,
+    ) -> InferenceType:
+        result = self._infer_expression(node, environment, expected=expected)
         operation = self._operation(node)
         self.expression_records[id(node)] = (node, result, operation)
         if isinstance(result, ConcreteType) and isinstance(node, ast.BinOp):
@@ -1455,7 +1774,13 @@ class CoreInference:
             self._constrain_literal(node.right, element_type(result))
         return result
 
-    def _infer_expression(self, node: ast.expr, environment: dict[str, InferenceType]) -> InferenceType:
+    def _infer_expression(
+        self,
+        node: ast.expr,
+        environment: dict[str, InferenceType],
+        *,
+        expected: ConcreteType | None = None,
+    ) -> InferenceType:
         if isinstance(node, ast.Name):
             if node.id in environment:
                 return environment[node.id]
@@ -1481,7 +1806,7 @@ class CoreInference:
                     node,
                     f"cannot apply operator to {describe(left)} and {describe(right)}; narrow with 'is not None' first",
                 )
-            common = _common(left, right, division=isinstance(node.op, ast.Div))
+            common = self._common_type(left, right, division=isinstance(node.op, ast.Div))
             if common is None:
                 raise self.error(node, f"no safe common type for {describe(left)} and {describe(right)}")
             return common
@@ -1524,7 +1849,15 @@ class CoreInference:
                     else_env = {**environment, guard_name: guard_inner}
             then_type = self._expression(node.body, then_env)
             else_type = self._expression(node.orelse, else_env)
-            result = _common(then_type, else_type)
+            result = self._common_type(then_type, else_type)
+            if (
+                result is None
+                and expected is not None
+                and expected.kind == "variant"
+                and self._can_convert(then_type, expected)
+                and self._can_convert(else_type, expected)
+            ):
+                result = expected
             if result is None:
                 raise self.error(node, "conditional expression branches have incompatible types")
             result = default_type(result)
@@ -1536,7 +1869,7 @@ class CoreInference:
             result = _scalar("bool")
             for value in node.comparators:
                 right = self._expression(value, environment)
-                common = _common(left, right)
+                common = self._common_type(left, right)
                 if common is None:
                     raise self.error(node, f"no safe common type for {describe(left)} and {describe(right)}")
                 self._constrain_literal(node.left, common)
@@ -1665,7 +1998,7 @@ class CoreInference:
         shape = tuple(extent(item) for item in items)
         if name == "vd.tensor.full":
             value = self._expression(node.args[2], environment)
-            if not can_convert(value, element):
+            if not self._can_convert(value, element):
                 raise self.error(node.args[2], f"cannot fill a Tensor of {element.spelling} with {describe(value)}")
             self._constrain_literal(node.args[2], element)
         return ConcreteType("tensor", "Tensor", (element, *shape))
@@ -1731,10 +2064,10 @@ class CoreInference:
                 raise self.error(node, f"cannot {what} {describe(value)} into a selection of {block.spelling}")
             value_element = value.arguments[0]
             assert isinstance(value_element, ConcreteType)
-            if not can_convert(value_element, element):
+            if not self._can_convert(value_element, element):
                 raise self.error(node, f"cannot {what} {describe(value)} into a selection of {block.spelling}")
             return
-        if not can_convert(value, element):
+        if not self._can_convert(value, element):
             raise self.error(node, f"cannot {what} {describe(value)} into {block.spelling}")
         self._constrain_literal(node, element)
 
@@ -1794,6 +2127,13 @@ class CoreInference:
             inner = expected.arguments[0]
             assert isinstance(inner, ConcreteType)
             self._constrain_literal(node, inner)
+            return
+        if expected.kind == "variant":
+            record = self.expression_records.get(id(node))
+            if record is not None:
+                member = resolve_variant_member(record[1], expected.name, self._variant_members)
+                if member is not None:
+                    self._constrain_literal(node, member)
             return
         tuple_elements = (
             node.elts
@@ -1900,7 +2240,7 @@ class CoreInference:
             if expected is None:
                 raise self.error(keyword.value, f"{struct.name} has no field '{keyword.arg}'")
             value = self._expression(keyword.value, environment)
-            if not can_convert(value, expected):
+            if not self._can_convert(value, expected):
                 raise self.error(keyword.value, f"cannot pass {describe(value)} as {expected.spelling}")
             self._constrain_literal(keyword.value, expected)
         return struct
@@ -1922,7 +2262,7 @@ class CoreInference:
                 raise self.error(keyword.value, f"{name}(...) sets field '{keyword.arg}' twice")
             named.add(keyword.arg)
             value = self._expression(keyword.value, environment)
-            if not can_convert(value, expected):
+            if not self._can_convert(value, expected):
                 raise self.error(keyword.value, f"cannot pass {describe(value)} as {expected.spelling}")
             self._constrain_literal(keyword.value, expected)
         return named
@@ -2013,7 +2353,7 @@ class CoreInference:
             if len(arguments) != len(parameter_types):
                 raise self.error(node, f"function '{name}' expects {len(parameter_types)} arguments")
             for source, inferred, expected in zip(node.args, arguments, parameter_types, strict=True):
-                if not can_convert(inferred, expected):
+                if not self._can_convert(inferred, expected):
                     raise self.error(node, f"cannot pass {describe(inferred)} as {expected.spelling}")
                 self._constrain_literal(source, expected)
             return ConcreteType("void", "void") if result is None else result
@@ -2027,7 +2367,7 @@ class CoreInference:
                         parameter, f"function '{name}' parameter {parameter.arg!r} requires a type annotation"
                     )
                 expected = self.parse_type(parameter.annotation)
-                if not can_convert(argument, expected):
+                if not self._can_convert(argument, expected):
                     if (
                         isinstance(argument, ConcreteType)
                         and argument.kind == "tensor_view"
@@ -2046,6 +2386,12 @@ class CoreInference:
                 ConcreteType("void", "void")
                 if result is None or (isinstance(result, ast.Constant) and result.value is None)
                 else self.parse_type(result)
+            )
+        if name in self.variants:
+            first_arm = self.variants[name][0][0] if self.variants[name] else "Member"
+            raise self.error(
+                node,
+                f"union '{name}' cannot be constructed directly; construct one of its member types (e.g. {first_arm})",
             )
         if name in self.handles:
             if arguments:
@@ -2082,7 +2428,7 @@ class CoreInference:
             if len(arguments) > len(fields):
                 raise self.error(node, f"{name} constructor requires {len(fields)} arguments")
             for source, inferred, (_, expected) in zip(node.args, arguments, fields, strict=False):
-                if not can_convert(inferred, expected):
+                if not self._can_convert(inferred, expected):
                     raise self.error(node, f"cannot pass {describe(inferred)} as {expected.spelling}")
                 self._constrain_literal(source, expected)
             if node.keywords and not self.host:
@@ -2109,7 +2455,7 @@ class CoreInference:
             condition = default_type(arguments[0])
             if default_type(_element(condition)) != _scalar("bool"):
                 raise self.error(node.args[0], "select condition must be a bool or bool Tensor")
-            result = _common(arguments[1], arguments[2])
+            result = self._common_type(arguments[1], arguments[2])
             if result is None:
                 raise self.error(node, "select values have incompatible types")
             result = default_type(result)
@@ -2148,7 +2494,7 @@ class CoreInference:
             raise self.error(node, requirement)
         result = arguments[0]
         for argument in arguments[1:]:
-            common = _common(result, argument)
+            common = self._common_type(result, argument)
             if common is None:
                 raise self.error(node, f"{name} arguments have incompatible types")
             result = common
@@ -2190,7 +2536,7 @@ class CoreInference:
                 element = _element(values[0])
                 count = 0
                 for value in values:
-                    common = _common(element, _element(value))
+                    common = self._common_type(element, _element(value))
                     if common is None:
                         raise self.error(node, "Vector elements have incompatible types")
                     element = common
@@ -2207,7 +2553,7 @@ class CoreInference:
             # Non-scalar Pure SSA Vector (e.g., Vector[Struct, N], Vector[Tuple, N], Vector[Enum, N]).
             element = values[0]
             for value in values[1:]:
-                common = _common(element, value)
+                common = self._common_type(element, value)
                 if common is None:
                     raise self.error(node, "Vector elements have incompatible types")
                 element = common
@@ -2242,7 +2588,7 @@ class CoreInference:
             raise self.error(node, f"{name} requires a rank-{expected_rank} sequence literal")
         element = self._expression(elements[0], environment)
         for value in elements[1:]:
-            common = _common(element, self._expression(value, environment))
+            common = self._common_type(element, self._expression(value, environment))
             if common is None:
                 raise self.error(node, f"{name} elements have incompatible types")
             element = common
@@ -2258,6 +2604,95 @@ class CoreInference:
             self._constrain_literal(value, element)
         return ConcreteType("tensor", "Tensor", (element, *shape))
 
+    def _unify_typevar(
+        self,
+        annotation: ast.expr,
+        inferred: InferenceType,
+        tv_names: frozenset[str],
+        bindings: dict[str, ConcreteType],
+        call: ast.Call,
+        allow_literal: bool,
+    ) -> None:
+        while (
+            isinstance(annotation, ast.Subscript)
+            and (dotted_name(annotation.value) or "").split(".")[-1] == "Annotated"
+        ):
+            if isinstance(annotation.slice, ast.Tuple) and annotation.slice.elts:
+                annotation = annotation.slice.elts[0]
+            else:
+                break
+        if isinstance(annotation, ast.Name) and annotation.id in tv_names:
+            tv = annotation.id
+            if isinstance(inferred, ConcreteType):
+                existing = bindings.get(tv)
+                if existing is None:
+                    bindings[tv] = inferred
+                elif not self._can_convert(inferred, existing):
+                    raise self.error(
+                        call, f"type variable '{tv}' bound to {existing.spelling}, cannot pass {describe(inferred)}"
+                    )
+            else:
+                existing = bindings.get(tv)
+                if existing is not None:
+                    if not self._can_convert(inferred, existing):
+                        raise self.error(
+                            call, f"type variable '{tv}' bound to {existing.spelling}, cannot pass {describe(inferred)}"
+                        )
+                elif allow_literal:
+                    bindings[tv] = default_type(inferred)
+            return
+        if not isinstance(inferred, ConcreteType):
+            return
+        if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
+            left_none = isinstance(annotation.left, ast.Constant) and annotation.left.value is None
+            right_none = isinstance(annotation.right, ast.Constant) and annotation.right.value is None
+            if (left_none or right_none) and inferred.kind == "optional":
+                inner_ann = annotation.right if left_none else annotation.left
+                inner_ty = inferred.arguments[0]
+                assert isinstance(inner_ty, ConcreteType)
+                self._unify_typevar(inner_ann, inner_ty, tv_names, bindings, call, allow_literal)
+            return
+        if isinstance(annotation, ast.Subscript):
+            head = (dotted_name(annotation.value) or "").split(".")[-1]
+            items = list(annotation.slice.elts) if isinstance(annotation.slice, ast.Tuple) else [annotation.slice]
+            if head == "Optional" and len(items) == 1 and inferred.kind == "optional":
+                inner_ty = inferred.arguments[0]
+                assert isinstance(inner_ty, ConcreteType)
+                self._unify_typevar(items[0], inner_ty, tv_names, bindings, call, allow_literal)
+            elif head == "list" and len(items) == 1 and inferred.kind == "list":
+                elem_ty = inferred.arguments[0]
+                assert isinstance(elem_ty, ConcreteType)
+                self._unify_typevar(items[0], elem_ty, tv_names, bindings, call, allow_literal)
+            elif head == "dict" and len(items) == 2 and inferred.kind == "dict":
+                k_ty, v_ty = inferred.arguments
+                assert isinstance(k_ty, ConcreteType) and isinstance(v_ty, ConcreteType)
+                self._unify_typevar(items[0], k_ty, tv_names, bindings, call, allow_literal)
+                self._unify_typevar(items[1], v_ty, tv_names, bindings, call, allow_literal)
+            elif head in {"Vector", "Matrix", "Tensor"} and items and inferred.kind == "tensor":
+                elem_ty = inferred.arguments[0]
+                assert isinstance(elem_ty, ConcreteType)
+                self._unify_typevar(items[0], elem_ty, tv_names, bindings, call, allow_literal)
+            elif (
+                head in {"TensorView", "TensorStorage"} and items and inferred.kind in {"tensor_view", "tensor_storage"}
+            ):
+                elem_ty = inferred.arguments[0]
+                assert isinstance(elem_ty, ConcreteType)
+                self._unify_typevar(items[0], elem_ty, tv_names, bindings, call, allow_literal)
+            elif head == "Tuple" and inferred.kind == "tuple" and len(items) == len(inferred.arguments):
+                for item, arg_ty in zip(items, inferred.arguments, strict=True):
+                    assert isinstance(arg_ty, ConcreteType)
+                    self._unify_typevar(item, arg_ty, tv_names, bindings, call, allow_literal)
+
+    @staticmethod
+    def _substitute_typevars(node: ast.AST, bindings: Mapping[str, ConcreteType]) -> ast.AST:
+        class _Rewriter(ast.NodeTransformer):
+            def visit_Name(self, item: ast.Name) -> ast.expr:
+                if isinstance(item.ctx, ast.Load) and item.id in bindings:
+                    return copy_location(_annotation(bindings[item.id]), item)
+                return item
+
+        return _Rewriter().visit(node)
+
     def _specialize(
         self,
         name: str,
@@ -2267,12 +2702,41 @@ class CoreInference:
         function = self.functions[name]
         if len(call_types) != len(function.args.args):
             raise self.error(call, f"function '{name}' expects {len(function.args.args)} arguments")
+        tv_names = frozenset(getattr(function, "_vernon_generic_typevars", ()))
+        tv_bounds: Mapping[str, str] = getattr(function, "_vernon_typevar_bounds", {})
+        tv_bindings: dict[str, ConcreteType] = {}
+        if tv_names:
+            for allow_literal in (False, True):
+                for argument, inferred in zip(function.args.args, call_types, strict=True):
+                    if argument.annotation is not None:
+                        self._unify_typevar(argument.annotation, inferred, tv_names, tv_bindings, call, allow_literal)
+            missing_tvs = sorted(tv for tv in tv_names if tv not in tv_bindings)
+            if missing_tvs:
+                raise self.error(call, f"cannot infer type variable '{missing_tvs[0]}' in call to '{name}'")
+            if tv_bounds:
+                from .protocol_check import check_protocol_typed
+
+                for tv_name, proto_name in tv_bounds.items():
+                    if tv_name in tv_bindings and proto_name in self.protocols:
+                        check_protocol_typed(
+                            self.protocols[proto_name],
+                            tv_bindings[tv_name],
+                            at=call,
+                            parse_type=self.parse_type,
+                            structs=self.structs,
+                            method_tables=self.methods,
+                            functions=self.functions,
+                            error=self.error,
+                        )
         resolved_arguments: list[ConcreteType] = []
         for argument, inferred in zip(function.args.args, call_types, strict=True):
-            expected = self.parse_type(argument.annotation) if argument.annotation is not None else None
+            ann = argument.annotation
+            if ann is not None and tv_bindings:
+                ann = self._substitute_typevars(clone_tree(ann), tv_bindings)  # type: ignore[assignment]
+            expected = self.parse_type(ann) if ann is not None else None
             concrete = contextualize(inferred, expected)
             if expected is not None:
-                if not can_convert(concrete, expected):
+                if not self._can_convert(concrete, expected):
                     raise self.error(call, f"cannot pass {describe(inferred)} as {expected.spelling}")
                 concrete = expected
             resolved_arguments.append(concrete)
@@ -2285,16 +2749,24 @@ class CoreInference:
         existing = self.instances.get(key)
         if existing is not None:
             return existing.name, self.instance_results[key]
+        type_key = (lambda value: value.spelling) if self.host else (lambda value: value.mlir)
         digest = hashlib.sha256(
-            repr((name, tuple(value.mlir for value in argument_types), self.enabled_features)).encode("utf-8")
+            repr((name, tuple(type_key(value) for value in argument_types), self.enabled_features)).encode("utf-8")
         ).hexdigest()[:12]
         clone = clone_tree(function)
+        if tv_bindings:
+            self._substitute_typevars(clone, tv_bindings)
         clone.name = f"{name}__{digest}"
         clone._vernon_qualified_name = name
-        shared = [ast.keyword("shared", ast.Constant(True))] if is_shared_function(function) else []
-        clone.decorator_list = [
-            ast.Call(ast.Name(id="func", ctx=ast.Load()), [], shared) if shared else ast.Name(id="func", ctx=ast.Load())
-        ]
+        if decorator_name(function.decorator_list[0]) == "host":
+            clone.decorator_list = [clone_tree(function.decorator_list[0])]
+        else:
+            shared = [ast.keyword("shared", ast.Constant(True))] if is_shared_function(function) else []
+            clone.decorator_list = [
+                ast.Call(ast.Name(id="func", ctx=ast.Load()), [], shared)
+                if shared
+                else ast.Name(id="func", ctx=ast.Load())
+            ]
         for argument, value_type in zip(clone.args.args, argument_types, strict=True):
             argument.annotation = copy_location(_annotation(value_type), argument)
         self.instances[key] = clone
@@ -2314,7 +2786,7 @@ class CoreInference:
                 for statement, inferred in self._reached_returns(clone):
                     if statement.value is None or inferred is None:
                         raise self.error(statement, f"helper '{name}' mixes value and empty returns")
-                    if not can_convert(inferred, result):
+                    if not self._can_convert(inferred, result):
                         raise self.error(
                             statement.value,
                             f"helper '{name}' cannot return {describe(inferred)} as {result.spelling}",
@@ -2329,7 +2801,7 @@ class CoreInference:
             assert result is not None
             for value in returns[1:]:
                 assert value is not None
-                common = _common(result, value)
+                common = self._common_type(result, value)
                 if common is None:
                     raise self.error(function, f"helper '{name}' has incompatible return types")
                 result = common

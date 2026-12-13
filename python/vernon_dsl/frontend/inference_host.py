@@ -18,7 +18,7 @@ from ..language.ast_utils import assigned_names, call_name, clone_tree, dotted_n
 from ..language.slicing import is_slicing
 from ..language.syntax import STORAGE_CREATIONS
 from .model import HOST_STORAGE_MAX_RANK, BranchMerge, ConcreteType, LiteralType
-from .type_solver import InferenceType, can_convert, common_type, default_type, describe, scalar
+from .type_solver import InferenceType, default_type, describe, scalar
 
 if TYPE_CHECKING:
     from .inference_core import CoreInference
@@ -26,10 +26,6 @@ if TYPE_CHECKING:
     _Base = CoreInference
 else:
     _Base = object
-
-
-def _common(left: InferenceType, right: InferenceType, *, division: bool = False) -> InferenceType | None:
-    return common_type(left, right, division=division)
 
 
 class HostInferenceMixin(_Base):
@@ -79,7 +75,7 @@ class HostInferenceMixin(_Base):
             assert isinstance(element, ConcreteType)
             for item in node.elts:
                 item_type = self._expression(item, environment)
-                if not can_convert(item_type, element):
+                if not self._can_convert(item_type, element):
                     raise self.error(
                         item,
                         f"list element has type {describe(item_type)}, expected {element.spelling}",
@@ -93,7 +89,7 @@ class HostInferenceMixin(_Base):
                 raise self.error(node, "dict unpacking (**d) is not supported")
             self._dict_key(key_node, container_type, environment)
             val_type = self._expression(val_node, environment)
-            if not can_convert(val_type, value):
+            if not self._can_convert(val_type, value):
                 raise self.error(
                     val_node,
                     f"dict value has type {describe(val_type)}, expected {value.spelling}",
@@ -118,7 +114,7 @@ class HostInferenceMixin(_Base):
         for cond in gen.ifs:
             self._reject_bool_tensor(cond, self._expression(cond, inner))
         elt_type = self._expression(node.elt, inner)
-        if not can_convert(elt_type, element):
+        if not self._can_convert(elt_type, element):
             raise self.error(
                 node.elt,
                 f"list comprehension element has type {describe(elt_type)}, expected {element.spelling}",
@@ -239,7 +235,7 @@ class HostInferenceMixin(_Base):
             loop_returns = self._statements(statement.body, candidate, loop_depth + 1)
             merged_environment = before.copy()
             for name in sorted(before.keys() & candidate.keys() & assigned):
-                merged = _common(before[name], candidate[name])
+                merged = self._common_type(before[name], candidate[name])
                 if merged is None:
                     raise self.error(statement, f"loop local '{name}' has incompatible types")
                 merged_environment[name] = merged
@@ -252,7 +248,7 @@ class HostInferenceMixin(_Base):
         else_environment = {name: item for name, item in loop_environment.items() if name not in bound}
         else_returns = self._statements(statement.orelse, else_environment, loop_depth)
         for name in sorted(before.keys() & else_environment.keys() & assigned_names(statement.orelse)):
-            merged = _common(loop_environment[name], else_environment[name])
+            merged = self._common_type(loop_environment[name], else_environment[name])
             if merged is None:
                 raise self.error(statement, f"loop-else local '{name}' has incompatible types")
             loop_environment[name] = merged
@@ -271,7 +267,7 @@ class HostInferenceMixin(_Base):
         key = dict_type.arguments[0]
         assert isinstance(key, ConcreteType)
         key_type = self._expression(node, environment)
-        if not can_convert(key_type, key):
+        if not self._can_convert(key_type, key):
             raise self.error(node, f"{dict_type.spelling} has {key.spelling} keys, not {describe(key_type)}")
         self._constrain_literal(node, key)
 
@@ -328,7 +324,7 @@ class HostInferenceMixin(_Base):
             loop_returns = self._statements(statement.body, candidate, loop_depth + 1)
             merged_environment = before.copy()
             for name in sorted(before.keys() & candidate.keys() & assigned):
-                merged = _common(before[name], candidate[name])
+                merged = self._common_type(before[name], candidate[name])
                 if merged is None:
                     raise self.error(statement, f"loop local '{name}' has incompatible types")
                 merged_environment[name] = merged
@@ -341,7 +337,7 @@ class HostInferenceMixin(_Base):
         else_environment = {name: item for name, item in loop_environment.items() if name not in bound}
         else_returns = self._statements(statement.orelse, else_environment, loop_depth)
         for name in sorted(before.keys() & else_environment.keys() & assigned_names(statement.orelse)):
-            merged = _common(loop_environment[name], else_environment[name])
+            merged = self._common_type(loop_environment[name], else_environment[name])
             if merged is None:
                 raise self.error(statement, f"loop-else local '{name}' has incompatible types")
             loop_environment[name] = merged
@@ -470,7 +466,7 @@ class HostInferenceMixin(_Base):
             return ConcreteType("tensor", "Tensor", (element, *extents))
         value = self._expression(node.args[0], environment)
         if method == "fill":
-            if not can_convert(value, element):
+            if not self._can_convert(value, element):
                 raise self.error(node.args[0], f"cannot fill {receiver.spelling} with {describe(value)}")
             self._constrain_literal(node.args[0], element)
             return ConcreteType("void", "void")
@@ -505,6 +501,13 @@ class HostInferenceMixin(_Base):
             copyable = isinstance(source, ConcreteType) and (
                 source.kind in {"list", "dict", "storage"}
                 or (source.kind == "struct" and source.name in self.host_classes)
+                or (
+                    source.kind == "variant"
+                    and any(
+                        mt.kind == "struct" and mt.name in self.host_classes
+                        for _, mt in self.variants.get(source.name, ())
+                    )
+                )
             )
             if not copyable:
                 raise self.error(
@@ -539,7 +542,7 @@ class HostInferenceMixin(_Base):
             return receiver
         if node.func.attr == "append":
             value = self._expression(node.args[0], environment)
-            if not can_convert(value, element):
+            if not self._can_convert(value, element):
                 raise self.error(node.args[0], f"cannot append {describe(value)} to {receiver.spelling}")
             self._constrain_literal(node.args[0], element)
             return ConcreteType("void", "void")
@@ -607,7 +610,7 @@ class HostInferenceMixin(_Base):
         self._dict_key(node.args[0], receiver, environment)
         if len(node.args) == 2:
             default = self._expression(node.args[1], environment)
-            if not can_convert(default, value):
+            if not self._can_convert(default, value):
                 raise self.error(node.args[1], f"the default {describe(default)} is not a {value.spelling}")
             self._constrain_literal(node.args[1], value)
         return value
@@ -731,7 +734,7 @@ class HostInferenceMixin(_Base):
             for name in sorted(common_names):
                 if name == handler.name and name not in before:
                     continue
-                merged = _common(try_env[name], except_env[name])
+                merged = self._common_type(try_env[name], except_env[name])
                 if merged is None:
                     raise self.error(statement, f"try/except local '{name}' has incompatible types")
                 environment[name] = merged
@@ -751,7 +754,7 @@ class HostInferenceMixin(_Base):
             if statement.exc.args:
                 arg_type = self._expression(statement.exc.args[0], environment)
                 i32_type = scalar("i32")
-                if not can_convert(arg_type, i32_type):
+                if not self._can_convert(arg_type, i32_type):
                     raise self.error(statement.exc.args[0], f"HostError status must be i32, got {describe(arg_type)}")
                 self._constrain_literal(statement.exc.args[0], i32_type)
             return True, True
@@ -770,7 +773,7 @@ class HostInferenceMixin(_Base):
             self._dict_key(target.slice, target_type, environment)
             expected = target_type.arguments[1]
             assert isinstance(expected, ConcreteType)
-            if not can_convert(value_type, expected):
+            if not self._can_convert(value_type, expected):
                 raise self.error(statement.value, f"cannot store {describe(value_type)} as {expected.spelling}")
             self._constrain_literal(statement.value, expected)
             return True
@@ -782,14 +785,14 @@ class HostInferenceMixin(_Base):
             expected = self._storage_element(target, storage, environment)
             if expected.kind == "tensor":
                 self._require_block(statement.value, value_type, expected, "store")
-            elif not can_convert(value_type, expected):
+            elif not self._can_convert(value_type, expected):
                 raise self.error(statement.value, f"cannot store {describe(value_type)} as {expected.spelling}")
             else:
                 self._constrain_literal(statement.value, expected)
             return True
         if isinstance(target, ast.Attribute):
             expected = self._expression(target, environment)
-            if not can_convert(value_type, expected):
+            if not self._can_convert(value_type, expected):
                 raise self.error(statement.value, f"cannot store {describe(value_type)} as {describe(expected)}")
             self._constrain_literal(statement.value, expected)
             return True
